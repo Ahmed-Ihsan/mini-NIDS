@@ -22,6 +22,8 @@ python3 -m nids.cli doctor                          # health (CONTRACTS §2)
 python3 -m nids.cli replay PCAP [--eve PATH] [--out DIR]
 python3 -m nids.cli live -i wlp0s20f3 --eve /var/log/suricata/eve.json
 python3 -m nids.cli status --out DIR
+python3 -m nids.cli evaluate --fixtures ROOT [--scenarios S1 S2 S3]
+python3 -m nids.cli refresh-manifest
 ```
 
 Service: see `service/README.md` (systemd **user** unit, no root).
@@ -41,6 +43,8 @@ Service: see `service/README.md` (systemd **user** unit, no root).
 - `nids/aggregation.py` — post-detection Alert Aggregator
   (`incidents.jsonl`, schema in PRODUCT_CONTRACTS §5); detector untouched
   (spec: `docs/superpowers/specs/2026-09-19-alert-aggregation-design.md`).
+- `nids/evaluation.py` — offline aggregation evaluation on the D27
+  benchmark (`evaluate` command); audit tooling, detector untouched.
 - `tests/` — release gates (`test_parity_golden.py`, `test_release_gates.py`).
 
 ## Invariants (release-blocking)

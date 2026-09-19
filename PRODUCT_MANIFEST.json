@@ -84,6 +84,11 @@
         "sha256": "fe688e067f0195197a2351a90555b7cad0f55b2d60a79428bfb74d56a2336663",
         "state": "extracted",
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
+      },
+      "product/v1.9/nids/evaluation.py": {
+        "sha256": "a4daaa17387b3b466db2c19bb4720ec8ea989cdc65aec170e55c73bf37f469a1",
+        "state": "extracted",
+        "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       }
     },
     "baseline_commit": "66b3228addabecccf828e79f4517cdbd06252aac"

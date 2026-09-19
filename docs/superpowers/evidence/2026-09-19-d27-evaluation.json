@@ -1,0 +1,348 @@
+{
+  "tool": "nids.evaluation",
+  "scenarios": {
+    "S1": {
+      "scenario": "S1",
+      "fixtures_verified": true,
+      "run": {
+        "flows": 20360,
+        "route_counts": {
+          "uncertain": 20360
+        },
+        "degraded_teacher": true,
+        "aggregation_run_report": {
+          "raw_attack_decisions": 13887,
+          "incidents": 6637,
+          "reduction_ratio": 0.522071,
+          "open_at_end": 0,
+          "gap_s": 60.0,
+          "max_lifetime_s": 900.0,
+          "by_signature": {
+            "degraded_escalation": 6637
+          }
+        }
+      },
+      "windows_total": 12,
+      "incidents_total": 6637,
+      "attack_verdict_decisions_total": 13887,
+      "recall_decisions": 0.75,
+      "recall_incidents": 0.75,
+      "recall_preservation": 1.0,
+      "incident_precision": 0.002109,
+      "incident_f1": 0.004207,
+      "reduction_ratio": 0.522071,
+      "false_aggregation_count": 0,
+      "false_aggregation_rate": 0.0,
+      "unmatched_incidents_count": 6623,
+      "matched_incidents": 14,
+      "missed_windows": [
+        "W1:PortScan",
+        "W7:PortScan",
+        "W10:SSH-Patator"
+      ],
+      "avg_time_to_first_alert_s": 1.006663,
+      "per_window": [
+        {
+          "id": "W1:PortScan",
+          "start": 1789413048.7211607,
+          "end": 1789413048.786166,
+          "n_decisions": 0,
+          "n_incidents": 0,
+          "detected": false,
+          "time_to_first_alert_s": null,
+          "incident_ids": []
+        },
+        {
+          "id": "W2:WebScan",
+          "start": 1789413390.6497629,
+          "end": 1789413398.3304126,
+          "n_decisions": 6552,
+          "n_incidents": 1,
+          "detected": true,
+          "time_to_first_alert_s": 0.350237,
+          "incident_ids": [
+            "INC-000006"
+          ]
+        },
+        {
+          "id": "W3:SqlInjection",
+          "start": 1789413679.970013,
+          "end": 1789413681.28667,
+          "n_decisions": 98,
+          "n_incidents": 1,
+          "detected": true,
+          "time_to_first_alert_s": 0.029987,
+          "incident_ids": [
+            "INC-000010"
+          ]
+        },
+        {
+          "id": "W4:SSH-Patator",
+          "start": 1789413849.5323763,
+          "end": 1789413850.0973096,
+          "n_decisions": 2,
+          "n_incidents": 1,
+          "detected": true,
+          "time_to_first_alert_s": 0.467624,
+          "incident_ids": [
+            "INC-000012"
+          ]
+        },
+        {
+          "id": "W5:Web-Patator",
+          "start": 1789414198.4794555,
+          "end": 1789414199.495612,
+          "n_decisions": 29,
+          "n_incidents": 1,
+          "detected": true,
+          "time_to_first_alert_s": 0.520545,
+          "incident_ids": [
+            "INC-000019"
+          ]
+        },
+        {
+          "id": "W6:DoS-Slowloris",
+          "start": 1789414447.4213164,
+          "end": 1789414452.4235547,
+          "n_decisions": 3,
+          "n_incidents": 1,
+          "detected": true,
+          "time_to_first_alert_s": 4.578684,
+          "incident_ids": [
+            "INC-000027"
+          ]
+        },
+        {
+          "id": "W7:PortScan",
+          "start": 1789414830.912592,
+          "end": 1789414830.944467,
+          "n_decisions": 0,
+          "n_incidents": 0,
+          "detected": false,
+          "time_to_first_alert_s": null,
+          "incident_ids": []
+        },
+        {
+          "id": "W8:WebScan",
+          "start": 1789414994.3523521,
+          "end": 1789415000.8806584,
+          "n_decisions": 5965,
+          "n_incidents": 6,
+          "detected": true,
+          "time_to_first_alert_s": 0.647648,
+          "incident_ids": [
+            "INC-000466",
+            "INC-001250",
+            "INC-002466",
+            "INC-003487",
+            "INC-004628",
+            "INC-005821"
+          ]
+        },
+        {
+          "id": "W9:SqlInjection",
+          "start": 1789415254.751571,
+          "end": 1789415256.0686703,
+          "n_decisions": 100,
+          "n_incidents": 1,
+          "detected": true,
+          "time_to_first_alert_s": 0.248429,
+          "incident_ids": [
+            "INC-006626"
+          ]
+        },
+        {
+          "id": "W10:SSH-Patator",
+          "start": 1789415726.277886,
+          "end": 1789415726.3419373,
+          "n_decisions": 0,
+          "n_incidents": 0,
+          "detected": false,
+          "time_to_first_alert_s": null,
+          "incident_ids": []
+        },
+        {
+          "id": "W11:Web-Patator",
+          "start": 1789415922.73391,
+          "end": 1789415923.7500958,
+          "n_decisions": 36,
+          "n_incidents": 1,
+          "detected": true,
+          "time_to_first_alert_s": 0.26609,
+          "incident_ids": [
+            "INC-006635"
+          ]
+        },
+        {
+          "id": "W12:DoS-Slowloris",
+          "start": 1789416096.0492756,
+          "end": 1789416101.0522237,
+          "n_decisions": 1,
+          "n_incidents": 1,
+          "detected": true,
+          "time_to_first_alert_s": 1.950724,
+          "incident_ids": [
+            "INC-006637"
+          ]
+        }
+      ],
+      "false_aggregation_detail": [],
+      "notes": [
+        "degraded teacher (replay has no teacher): every flow escalated; verdicts remain gated by fusion_pred",
+        "S4 excluded (failed gate, research-only)",
+        "spec example values are illustrative, never expected results"
+      ]
+    },
+    "S2": {
+      "scenario": "S2",
+      "fixtures_verified": true,
+      "run": {
+        "flows": 6659,
+        "route_counts": {
+          "uncertain": 6659
+        },
+        "degraded_teacher": true,
+        "aggregation_run_report": {
+          "raw_attack_decisions": 261,
+          "incidents": 50,
+          "reduction_ratio": 0.808429,
+          "open_at_end": 0,
+          "gap_s": 60.0,
+          "max_lifetime_s": 900.0,
+          "by_signature": {
+            "degraded_escalation": 50
+          }
+        }
+      },
+      "windows_total": 4,
+      "incidents_total": 50,
+      "attack_verdict_decisions_total": 261,
+      "recall_decisions": 1.0,
+      "recall_incidents": 1.0,
+      "recall_preservation": 1.0,
+      "incident_precision": 0.08,
+      "incident_f1": 0.148148,
+      "reduction_ratio": 0.808429,
+      "false_aggregation_count": 0,
+      "false_aggregation_rate": 0.0,
+      "unmatched_incidents_count": 46,
+      "matched_incidents": 4,
+      "missed_windows": [],
+      "avg_time_to_first_alert_s": 1.927571,
+      "per_window": [
+        {
+          "id": "W1:SqlInjection",
+          "start": 1789413173.4710855,
+          "end": 1789413174.7877426,
+          "n_decisions": 98,
+          "n_incidents": 1,
+          "detected": true,
+          "time_to_first_alert_s": 0.528914,
+          "incident_ids": [
+            "INC-000002"
+          ]
+        },
+        {
+          "id": "W2:DoS-Slowloris",
+          "start": 1789414244.9297311,
+          "end": 1789414249.9319694,
+          "n_decisions": 3,
+          "n_incidents": 1,
+          "detected": true,
+          "time_to_first_alert_s": 4.070269,
+          "incident_ids": [
+            "INC-000017"
+          ]
+        },
+        {
+          "id": "W3:SqlInjection",
+          "start": 1789415108.207266,
+          "end": 1789415109.5243654,
+          "n_decisions": 96,
+          "n_incidents": 1,
+          "detected": true,
+          "time_to_first_alert_s": 0.792734,
+          "incident_ids": [
+            "INC-000037"
+          ]
+        },
+        {
+          "id": "W4:DoS-Slowloris",
+          "start": 1789415554.6816316,
+          "end": 1789415559.6845796,
+          "n_decisions": 5,
+          "n_incidents": 1,
+          "detected": true,
+          "time_to_first_alert_s": 2.318368,
+          "incident_ids": [
+            "INC-000043"
+          ]
+        }
+      ],
+      "false_aggregation_detail": [],
+      "notes": [
+        "degraded teacher (replay has no teacher): every flow escalated; verdicts remain gated by fusion_pred",
+        "S4 excluded (failed gate, research-only)",
+        "spec example values are illustrative, never expected results"
+      ]
+    },
+    "S3": {
+      "scenario": "S3",
+      "fixtures_verified": true,
+      "run": {
+        "flows": 6445,
+        "route_counts": {
+          "uncertain": 6445
+        },
+        "degraded_teacher": true,
+        "aggregation_run_report": {
+          "raw_attack_decisions": 57,
+          "incidents": 46,
+          "reduction_ratio": 0.192982,
+          "open_at_end": 0,
+          "gap_s": 60.0,
+          "max_lifetime_s": 900.0,
+          "by_signature": {
+            "degraded_escalation": 46
+          }
+        }
+      },
+      "windows_total": 1,
+      "incidents_total": 46,
+      "attack_verdict_decisions_total": 57,
+      "recall_decisions": 1.0,
+      "recall_incidents": 1.0,
+      "recall_preservation": 1.0,
+      "incident_precision": 0.021739,
+      "incident_f1": 0.042553,
+      "reduction_ratio": 0.192982,
+      "false_aggregation_count": 0,
+      "false_aggregation_rate": 0.0,
+      "unmatched_incidents_count": 45,
+      "matched_incidents": 1,
+      "missed_windows": [],
+      "avg_time_to_first_alert_s": 4.719538,
+      "per_window": [
+        {
+          "id": "W1:DoS-Slowloris",
+          "start": 1789413735.280462,
+          "end": 1789413740.2827003,
+          "n_decisions": 3,
+          "n_incidents": 1,
+          "detected": true,
+          "time_to_first_alert_s": 4.719538,
+          "incident_ids": [
+            "INC-000008"
+          ]
+        }
+      ],
+      "false_aggregation_detail": [],
+      "notes": [
+        "degraded teacher (replay has no teacher): every flow escalated; verdicts remain gated by fusion_pred",
+        "S4 excluded (failed gate, research-only)",
+        "spec example values are illustrative, never expected results"
+      ]
+    }
+  },
+  "all_fixtures_verified": true
+}
