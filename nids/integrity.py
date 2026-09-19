@@ -232,6 +232,40 @@ def check_p9_dependencies(root, repo, m, report):
     return lock_ok and installed_ok
 
 
+def refresh_manifest(root=None):
+    """Deliberate, LOUD re-pinning of runtime source SHAs (spec
+    2026-09-19-aggregation-evaluation-design.md §8). Guardrails:
+    existing runtime_sources.files[*] entries ONLY — no entries are
+    created, deleted or renamed; immutable_artifacts, config_schema and
+    dependency_lock_hash are structurally never written. Missing
+    sources are reported as errors and left untouched.
+    Returns (changes, errors); each change is (path, old_sha, new_sha)."""
+    root = Path(root) if root else Path(__file__).resolve().parent.parent
+    repo = root.parent.parent
+    m = _load_manifest(root)
+    files = m["runtime_sources"]["files"]
+    changes, errors = [], []
+    for path, rec in files.items():
+        full = repo / path
+        if not full.is_file():
+            errors.append(f"missing runtime source (left untouched): {path}")
+            continue
+        new = sha256(full)
+        old = rec.get("sha256")
+        if new != old:
+            rec["sha256"] = new
+            changes.append((path, old, new))
+    if changes:
+        (root / "PRODUCT_MANIFEST.json").write_text(
+            json.dumps(m, indent=2) + "\n")
+    for path, old, new in changes:
+        print(f"  {path}: {str(old)[:16]}... -> {new[:16]}...")
+    for e in errors:
+        print(f"  ERROR {e}")
+    print(f"refresh-manifest: {len(changes)} updated, {len(errors)} errors")
+    return changes, errors
+
+
 def verify(root=None):
     root = Path(root) if root else Path(__file__).resolve().parent.parent
     repo = root.parent.parent            # repo root (manifest paths are repo-relative)

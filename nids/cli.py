@@ -21,6 +21,9 @@ Usage:
   python3 -m nids.cli status  [--out DIR]
   python3 -m nids.cli doctor  [--out DIR] [--eve PATH]
   python3 -m nids.cli verify
+  python3 -m nids.cli evaluate --fixtures ROOT [--scenarios S1 S2 S3]
+                               [--out DIR] [--tol 0.05]
+  python3 -m nids.cli refresh-manifest
 """
 import argparse
 import json
@@ -78,6 +81,30 @@ def cmd_verify(args):
     return 0 if result["verdict"] == "PASS" else 1
 
 
+def cmd_evaluate(args):
+    from .evaluation import run_evaluation
+    rep = run_evaluation(args.fixtures, args.scenarios, args.out,
+                         tol=args.tol, scorer=_scorer())
+    summary = {}
+    for name, r in rep["scenarios"].items():
+        summary[name] = ({"error": r["error"]} if "error" in r else
+                         {k: r.get(k) for k in
+                          ("recall_decisions", "recall_incidents",
+                           "recall_preservation", "incident_precision",
+                           "incident_f1", "reduction_ratio",
+                           "false_aggregation_count",
+                           "false_aggregation_rate",
+                           "unmatched_incidents_count", "missed_windows")})
+    print(json.dumps(summary, indent=2))
+    return 0 if rep["all_fixtures_verified"] else 1
+
+
+def cmd_refresh_manifest(args):
+    from .integrity import refresh_manifest
+    _, errors = refresh_manifest(PRODUCT)
+    return 0 if not errors else 1
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
         prog="nids", description="V1.9 product CLI (D28 weighted fusion)")
@@ -107,9 +134,23 @@ def main(argv=None):
 
     vf = sub.add_parser("verify", help="product integrity verification (P1-P8)")
 
+    ev = sub.add_parser(
+        "evaluate", help="score aggregation vs D27 truth (S1-S3)")
+    ev.add_argument("--fixtures", required=True,
+                    help="v19-injection-benchmark/out directory")
+    ev.add_argument("--scenarios", nargs="+", default=["S1", "S2", "S3"])
+    ev.add_argument("--out", default=str(PRODUCT / "out" / "eval"))
+    ev.add_argument("--tol", type=float, default=0.05)
+
+    rf = sub.add_parser(
+        "refresh-manifest",
+        help="re-pin runtime source SHAs (loud, existing entries only)")
+
     args = ap.parse_args(argv)
     return {"replay": cmd_replay, "live": cmd_live, "status": cmd_status,
-            "doctor": cmd_doctor, "verify": cmd_verify}[args.cmd](args)
+            "doctor": cmd_doctor, "verify": cmd_verify,
+            "evaluate": cmd_evaluate,
+            "refresh-manifest": cmd_refresh_manifest}[args.cmd](args)
 
 
 if __name__ == "__main__":
