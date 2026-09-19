@@ -399,5 +399,70 @@ class ChannelStopFlush(unittest.TestCase):
                                      "runtime_version"]))
 
 
+class _StubScorer:
+    """Duck-typed scorer for Pipeline integration (no frozen artifacts)."""
+    features = ["f1"]
+    model_set = {"payload_sha256": "stub", "fusion_artifact_sha256": None}
+    load_info = {"stub": True}
+    tau = {}
+
+    def score_row(self, x):
+        fused = 0.0 if x[0] != x[0] else float(x[0])   # NaN-safe
+        pred = fused >= 0.9
+        return {"pcts": {}, "fused": fused, "fusion_pred": pred,
+                "core_alert": pred,
+                "spec_alarms": {"multimodz": fused >= 0.95},
+                "route": "confident_attack" if pred else "confident_normal",
+                "gray": False, "dispersion": 0.0, "ood_frac": 0.0,
+                "scoring_latency_ms": 0.01}
+
+
+def _flow(ts, f1, src="10.0.0.1", dst="10.0.0.2", dport=443):
+    return {"timestamp": ts, "src_ip": src, "src_port": 40000,
+            "dst_ip": dst, "dst_port": dport, "protocol": "tcp", "f1": f1}
+
+
+class PipelineCorrelation(unittest.TestCase):
+    def test_every_decision_submitted_and_report_block(self):
+        with tempfile.TemporaryDirectory() as td:
+            from nids.runtime import AuditWorker, Pipeline
+            p = Pipeline("replay", _StubScorer(), td)
+            p.worker = AuditWorker(p.sink, td)
+            p.worker.start()
+            for i in range(60):     # normal sweep: verdict normal
+                p.handle_flow(_flow(1000.0 + i * 0.001, 0.10,
+                                    dport=10000 + i), "gc")
+            p.handle_flow(_flow(1005.0, 0.95), "gc")    # attack
+            p.handle_flow(_flow(1005.5, 0.95), "gc")    # attack
+            p.handle_flow(_flow(1008.0, 0.10), "gc")    # quiet driver
+            rep = p.run_common_tail({"packets": 0})
+            self.assertEqual(rep["correlation"]["sweep_events"], 1)
+            self.assertEqual(rep["correlation"]["background_tags"], 0)
+            self.assertEqual(rep["correlation"]["params"]["K_V"], 50)
+            lines = [json.loads(l) for l in
+                     (Path(td) / "correlation.jsonl").read_text()
+                     .splitlines()]
+            self.assertEqual(lines[0]["type"], "sweep_event")
+            # end-of-run drain: evidence spans every decision on the key
+            # (60 sweep + 2 attacks + the same-key quiet driver)
+            self.assertEqual(lines[0]["n_distinct_ports"], 61)
+            self.assertEqual(lines[0]["n_decisions"], 63)
+            self.assertEqual(lines[0]["first_ts"], 1000.0)
+            self.assertEqual(lines[0]["last_ts"], 1008.0)
+            incs = [json.loads(l) for l in
+                    (Path(td) / "incidents.jsonl").read_text()
+                    .splitlines()]
+            self.assertEqual(len(incs), 1)   # closed end_of_run
+            # end_of_run incident closes happen BEFORE the channel drain
+            # (run_common_tail order is pinned): no event ids yet.
+            self.assertEqual(incs[0]["correlation"]["sweep_event_ids"], [])
+            self.assertFalse(incs[0]["correlation"]["background_suspect"])
+            dec = [json.loads(l) for l in
+                   (Path(td) / "decisions.jsonl").read_text()
+                   .splitlines()]
+            self.assertEqual(len(dec), 63)   # raw log untouched
+            self.assertEqual(rep["aggregation"]["incidents"], 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

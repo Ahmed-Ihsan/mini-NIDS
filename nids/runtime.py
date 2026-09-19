@@ -27,6 +27,11 @@ Provenance
 #                decision log (nids.aggregation): consumes emitted attack
 #                decisions, never alters a verdict/route/the decision
 #                stream (spec 2026-09-19-alert-aggregation-design.md);
+#            (8) post-detection correlation channel layered after the
+#                decision log (nids.correlation): consumes EVERY emitted
+#                decision and enriches closed incidents additively;
+#                never alters a verdict/route/decision line (spec
+#                2026-09-19-temporal-correlation-design.md);
 """
 import json
 import queue as queue_mod
@@ -39,6 +44,7 @@ from pathlib import Path
 import numpy as np
 
 from .aggregation import AlertAggregator
+from .correlation import CorrelationChannel
 from .alerts import canon
 
 T_TRUST = 0.80        # D2 trusted flag (audit classification only)
@@ -242,8 +248,13 @@ class Pipeline:
         self.record_features = record_features
         self.corr = {}
         self._lock = threading.Lock()
-        self.aggregator = AlertAggregator(self.out_dir / "incidents.jsonl",
-                                          runtime_version=RUNTIME_VERSION)
+        self.correlation = CorrelationChannel(
+            self.out_dir / "correlation.jsonl",
+            runtime_version=RUNTIME_VERSION)
+        self.aggregator = AlertAggregator(
+            self.out_dir / "incidents.jsonl",
+            runtime_version=RUNTIME_VERSION,
+            enrich=self.correlation.enrich_incident)
 
     def sink(self, event: dict):
         jappend(self.events_path, event)
@@ -309,6 +320,9 @@ class Pipeline:
         # the raw log above is already on disk and is never altered.
         if rec["verdict"] == "attack":
             self.aggregator.submit(rec)
+        # Post-detection correlation channel (Step 3, delta 8): consumes
+        # EVERY decision (attack + normal + uncertain); additive only.
+        self.correlation.submit(rec)
 
     def merge_teacher(self, corr: dict, teacher_done_ts: float) -> int:
         n = 0
@@ -349,6 +363,7 @@ class Pipeline:
 
     def run_common_tail(self, stats):
         agg = self.aggregator.stop_flush()
+        correlation = self.correlation.stop_flush()
         teacher_done = time.time()
         self.corr = self.teacher.correlate(self.decisions)
         n_labeled = self.merge_teacher(self.corr, teacher_done)
@@ -370,6 +385,7 @@ class Pipeline:
             "queue": {"n_cases": len(self.worker.cases),
                       "update": self.worker.update_result},
             "aggregation": agg,
+            "correlation": correlation,
             "teacher": {
                 "degraded": bool(getattr(self.teacher, "degraded", False)),
                 "warning": getattr(self.teacher, "warning", None),
