@@ -191,3 +191,116 @@ def calculate_metrics(decisions, incidents, windows, tol=DEFAULT_TOL_S,
         "per_window": per_window,
         "false_aggregation_detail": false_detail,
     }
+
+
+# Pinned read-only research evidence (v19-injection-benchmark/out),
+# recorded 2026-09-19; drift aborts the scenario loudly (never re-pinned
+# silently — parity-gate philosophy).
+PINNED_FIXTURES = {
+    "S1": {
+        "mixed_pcap_sha256":
+            "5e4e8d37a377e84453085cc70f5ad4d93684592fc06088a7eb6e2a5535be36b6",
+        "scenario_json_sha256":
+            "170b7fb1a0ea325f01120ef786c7f636e933d0e040475bece99c350a4b3df092",
+    },
+    "S2": {
+        "mixed_pcap_sha256":
+            "c294630ae9da0c162aa92f5e158b0ece8b1cb50e403b3e86a7ee69c4be7651e0",
+        "scenario_json_sha256":
+            "154e61488fd1a753e02a71616e5580db9ddb477f7d0adfddd0f488f15d8e1541",
+    },
+    "S3": {
+        "mixed_pcap_sha256":
+            "0c1e7c66548b4323c2e3ca4f5653afd92e8790ee62d096718d7973ad8fe64ca4",
+        "scenario_json_sha256":
+            "41e11d8e14daa399d8c722a8a0a155ec8284ca70ec2967b36cd96b81f3773d13",
+    },
+}
+
+EVALUATION_NOTES = [
+    "degraded teacher (replay has no teacher): every flow escalated; "
+    "verdicts remain gated by fusion_pred",
+    "S4 excluded (failed gate, research-only)",
+    "spec example values are illustrative, never expected results",
+]
+
+
+def verify_scenario_fixtures(fixtures_root, scenario):
+    """Both pinned SHAs, before ANY run directory is created."""
+    sdir = Path(fixtures_root) / "scenarios" / scenario
+    pin = PINNED_FIXTURES.get(scenario, {})
+    ok_pc = verify_sha(sdir / "mixed.pcap", pin.get("mixed_pcap_sha256"))
+    ok_sj = verify_sha(sdir / "scenario.json",
+                       pin.get("scenario_json_sha256"))
+    return (ok_pc and ok_sj), (
+        f"fixture sha drift: mixed.pcap ok={ok_pc} "
+        f"scenario.json ok={ok_sj}")
+
+
+def _read_jsonl(path):
+    p = Path(path)
+    if not p.is_file():
+        return []
+    return [json.loads(l) for l in p.read_text().splitlines() if l.strip()]
+
+
+def evaluate_run(run_dir, scenario, tol=DEFAULT_TOL_S):
+    """Score one finished replay run (decisions.jsonl + incidents.jsonl
+    + live_report.json) against the scenario's machine key-truth."""
+    run_dir = Path(run_dir)
+    decisions = _read_jsonl(run_dir / "decisions.jsonl")
+    incidents = _read_jsonl(run_dir / "incidents.jsonl")
+    live = {}
+    lp = run_dir / "live_report.json"
+    if lp.is_file():
+        live = json.loads(lp.read_text())
+    metrics = calculate_metrics(decisions, incidents,
+                                load_windows(scenario), tol,
+                                run_report=live)
+    teacher = live.get("teacher") or {}
+    report = {
+        "scenario": scenario.get("scenario"),
+        "fixtures_verified": True,
+        "run": {
+            "flows": live.get("flows"),
+            "route_counts": live.get("route_counts"),
+            "degraded_teacher": bool(teacher.get("degraded", True)),
+            "aggregation_run_report": live.get("aggregation"),
+        },
+    }
+    report.update(metrics)
+    report["notes"] = list(EVALUATION_NOTES)
+    return report
+
+
+def run_evaluation(fixtures_root, scenarios, out_dir, tol=DEFAULT_TOL_S,
+                   scorer=None):
+    """Fresh replay per scenario (no cache). Fixture verification
+    happens BEFORE creating any run directory; a failed scenario is
+    recorded and never blocks the others."""
+    from .runtime import run_replay
+    root = Path(fixtures_root)
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    merged = {"tool": "nids.evaluation", "scenarios": {}}
+    all_ok = True
+    for name in scenarios:
+        ok, detail = verify_scenario_fixtures(root, name)
+        if not ok:
+            merged["scenarios"][name] = {
+                "scenario": name, "fixtures_verified": False,
+                "error": detail}
+            all_ok = False
+            continue
+        sdir = root / "scenarios" / name
+        run_dir = out_dir / name / "run"
+        run_replay([sdir / "mixed.pcap"], run_dir, scorer)
+        scenario = json.loads((sdir / "scenario.json").read_text())
+        rep = evaluate_run(run_dir, scenario, tol)
+        (out_dir / name / "evaluation.json").write_text(
+            json.dumps(rep, indent=2) + "\n")
+        merged["scenarios"][name] = rep
+    merged["all_fixtures_verified"] = all_ok
+    (out_dir / "evaluation_report.json").write_text(
+        json.dumps(merged, indent=2) + "\n")
+    return merged

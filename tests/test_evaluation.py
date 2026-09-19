@@ -6,6 +6,8 @@ Spec: docs/superpowers/specs/2026-09-19-aggregation-evaluation-design.md
 Spec example values are illustrative ONLY; assertions below are computed
 from the pinned definitions (spec §7).
 """
+import contextlib
+import io
 import json
 import sys
 import tempfile
@@ -199,6 +201,119 @@ class CalculateMetrics(unittest.TestCase):
         self.assertIsNone(m["false_aggregation_rate"])
         self.assertEqual(m["incident_precision"], 0.0)       # 0 matched / 1
         self.assertIsNone(m["incident_f1"])                  # P+R == 0
+
+
+def _flow_pkts(base_t):
+    """4 synthetic TCP flows (scapy): f1/f2 attacks inside W1,
+    f3 attack far outside every window, f4 normal (single packet)."""
+    from scapy.all import Ether, IP, TCP
+
+    def pkt(t, sport):
+        p = Ether() / IP(src="10.0.0.9", dst="10.0.0.2") / \
+            TCP(sport=sport, dport=80, flags="S")
+        p.time = t
+        return p
+
+    t0 = base_t
+    out = []
+    out += [pkt(t0, 44444), pkt(t0 + 1.0, 44444)]            # f1: dur 1.0
+    out += [pkt(t0, 44445), pkt(t0 + 1.1, 44445)]            # f2: dur 1.1
+    out += [pkt(t0 + 200.0, 44446), pkt(t0 + 201.2, 44446)]  # f3 (unmatched)
+    out += [pkt(t0 + 0.5, 44447)]                            # f4: dur 0 normal
+    return out
+
+
+class _FlowDurationScorer:
+    """Duck-typed scorer: attack iff flow_duration >= 0.9 (real contract
+    feature 'flow_duration' from models/feature_contract.json)."""
+    features = ["flow_duration"]
+    model_set = {"payload_sha256": "stub", "fusion_artifact_sha256": None}
+    load_info = {"stub": True}
+    tau = {}
+    ref_fused = [0.0]
+
+    def score_row(self, x):
+        fused = 0.0 if x[0] != x[0] else float(x[0])
+        pred = fused >= 0.9
+        return {"pcts": {}, "fused": fused, "fusion_pred": pred,
+                "core_alert": pred,
+                "spec_alarms": {"multimodz": False},
+                "route": "confident_attack" if pred else "confident_normal",
+                "gray": False, "dispersion": 0.0, "ood_frac": 0.0,
+                "scoring_latency_ms": 0.01}
+
+
+class Orchestration(unittest.TestCase):
+    T0 = 1789413000.0
+
+    def _write_fixture(self, td):
+        from scapy.all import wrpcap
+        base = Path(td)
+        sdir = base / "scenarios" / "S1"
+        sdir.mkdir(parents=True)
+        wrpcap(str(sdir / "mixed.pcap"), _flow_pkts(self.T0))
+        scenario = {"scenario": "S1", "shifted_windows": [
+            {"class": "SqlInjection", "start": self.T0 - 0.5,
+             "end": self.T0 + 2.5,
+             "keys": ["10.0.0.9:44444-10.0.0.2:80-6",
+                      "10.0.0.9:44445-10.0.0.2:80-6"]},
+            {"class": "PortScan", "start": self.T0 + 1000.0,
+             "end": self.T0 + 1002.0,
+             "keys": ["10.0.0.9:99999-10.0.0.2:80-6"]},
+        ]}
+        (sdir / "scenario.json").write_text(json.dumps(scenario))
+        return base
+
+    def test_end_to_end_synthetic(self):
+        from nids.evaluation import PINNED_FIXTURES, run_evaluation
+        with tempfile.TemporaryDirectory() as td:
+            fixtures = self._write_fixture(td)
+            pin = {"mixed_pcap_sha256": sha256_of(fixtures / "scenarios"
+                                                  / "S1" / "mixed.pcap"),
+                   "scenario_json_sha256": sha256_of(
+                       fixtures / "scenarios" / "S1" / "scenario.json")}
+            PINNED_FIXTURES["S1"] = pin
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rep = run_evaluation(fixtures, ["S1"], Path(td) / "out",
+                                         scorer=_FlowDurationScorer())
+            finally:
+                PINNED_FIXTURES.pop("S1", None)
+            self.assertTrue(rep["all_fixtures_verified"])
+            m = rep["scenarios"]["S1"]
+            self.assertEqual(m["windows_total"], 2)
+            self.assertEqual(m["attack_verdict_decisions_total"], 3)
+            self.assertEqual(m["incidents_total"], 2)     # INC(f1,f2), INC(f3)
+            self.assertEqual(m["recall_decisions"], 0.5)
+            self.assertEqual(m["recall_incidents"], 0.5)
+            self.assertEqual(m["recall_preservation"], 1.0)
+            self.assertEqual(m["incident_precision"], 0.5)
+            self.assertEqual(m["unmatched_incidents_count"], 1)
+            self.assertEqual(m["missed_windows"], ["W2:PortScan"])
+            self.assertEqual(m["false_aggregation_count"], 0)
+            self.assertEqual(m["reduction_ratio"], round(1 - 2 / 3, 6))
+            self.assertTrue(m["run"]["degraded_teacher"])
+            self.assertTrue((Path(td) / "out" / "S1" / "evaluation.json")
+                            .is_file())
+            self.assertTrue((Path(td) / "out" / "evaluation_report.json")
+                            .is_file())
+
+    def test_sha_drift_aborts_before_run_dir(self):
+        from nids.evaluation import PINNED_FIXTURES, run_evaluation
+        with tempfile.TemporaryDirectory() as td:
+            fixtures = self._write_fixture(td)
+            PINNED_FIXTURES["S1"] = {
+                "mixed_pcap_sha256": "0" * 64,
+                "scenario_json_sha256": "0" * 64}
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rep = run_evaluation(fixtures, ["S1"], Path(td) / "out",
+                                         scorer=_FlowDurationScorer())
+            finally:
+                PINNED_FIXTURES.pop("S1", None)
+            self.assertFalse(rep["all_fixtures_verified"])
+            self.assertIn("error", rep["scenarios"]["S1"])
+            self.assertFalse((Path(td) / "out" / "S1" / "run").exists())
 
 
 if __name__ == "__main__":
