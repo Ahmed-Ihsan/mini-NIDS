@@ -11,6 +11,12 @@ Provenance
 #           null rules are pinned in the spec (§7); the spec's example
 #           numbers are illustrative only.
 #           Spec: docs/superpowers/specs/2026-09-19-aggregation-evaluation-design.md
+#           V1.9 Step 3: additive correlation section — the one
+#           event<->window join law (decision keys, bidirectional),
+#           sweep/tag metrics, pinned Step 2 regression baselines
+#           (drift fails the run loudly). Missing correlation.jsonl =>
+#           null section + note (backward compatible).
+#           Spec: docs/superpowers/specs/2026-09-19-temporal-correlation-design.md
 """
 import hashlib
 import json
@@ -86,6 +92,36 @@ def is_decision_in_incident(decision, incident):
     if group_key_for(decision) != incident.get("group_key"):
         return False
     return incident["first_seen"] <= ts <= incident["last_seen"]
+
+
+def event_keys_bidirectional(event):
+    """Both orientations of every event decision_key in the benchmark
+    window-key format 'src:port-dst:port-proto' (Step 2 key law). Flow
+    keys are the canonical SORTED 5-tuple + '|ts' (nids.runtime.flow_key
+    via nids.alerts.canon, protocol as number), so the pair order is
+    already normalized: emit the key as-is and reversed."""
+    out = []
+    for k in event.get("decision_keys") or []:
+        p = str(k).rsplit("|", 1)[0].split("|")
+        if len(p) != 5:
+            continue
+        out.append("{}:{}-{}:{}-{}".format(p[0], p[1], p[2], p[3], p[4]))
+        out.append("{}:{}-{}:{}-{}".format(p[2], p[3], p[0], p[1], p[4]))
+    return out
+
+
+def event_matches_window(event, window, tol=DEFAULT_TOL_S):
+    """The ONE event<->window join law (correlation spec section 9):
+    some decision key of the event is a key of the window (bidirectional,
+    Step 2 law) AND the event span [first_ts, last_ts] overlaps
+    [start - tol, end + tol]."""
+    if event.get("first_ts") is None or event.get("last_ts") is None:
+        return False
+    if not (window["end"] + tol >= event["first_ts"]
+            and event["last_ts"] >= window["start"] - tol):
+        return False
+    wkeys = window["keys"]
+    return any(k in wkeys for k in event_keys_bidirectional(event))
 
 
 def find_incident_for(decision, incidents):
@@ -185,12 +221,129 @@ def calculate_metrics(decisions, incidents, windows, tol=DEFAULT_TOL_S,
                                                matched_incidents)),
         "unmatched_incidents_count": incidents_total - matched_incidents,
         "matched_incidents": matched_incidents,
+        "matched_incident_ids": matched_ids,   # Step 3: id list for the
+                                               # correlation tagged split
         "missed_windows": [w["id"] for w in per_window if not w["detected"]],
         "avg_time_to_first_alert_s": (_r(statistics.fmean(ttfas))
                                       if ttfas else None),
         "per_window": per_window,
         "false_aggregation_detail": false_detail,
     }
+
+
+def calculate_correlation_metrics(events, incidents, windows,
+                                  matched_incident_ids,
+                                  tol=DEFAULT_TOL_S):
+    """Correlation section metrics (correlation spec section 9),
+    additive to the Step 2 schema. Sweep-class windows are PortScan
+    only — WebScan is deliberately excluded (single-port rate scan
+    already covered at decision level; counting it would demand a
+    volumetric detector this channel refuses to be)."""
+    sweep = [e for e in events if e.get("type") == "sweep_event"]
+    sweep_windows = [w for w in windows
+                     if w["id"].split(":", 1)[-1] == "PortScan"]
+    class_hits = [e for e in sweep
+                  if any(event_matches_window(e, w, tol)
+                         for w in sweep_windows)]
+    recall_hits = sum(1 for w in sweep_windows
+                      if any(event_matches_window(e, w, tol)
+                             for e in sweep))
+    tagged = [i for i in incidents
+              if (i.get("correlation") or {}).get("background_suspect")]
+    mid = set(matched_incident_ids)
+    tagged_matched = sum(1 for i in tagged if i["incident_id"] in mid)
+    return {
+        "sweep_class_windows": len(sweep_windows),
+        "sweep_events": len(sweep),
+        "sweep_recall": _r(_safe_div(recall_hits, len(sweep_windows))),
+        "sweep_event_precision": _r(_safe_div(len(class_hits),
+                                              len(sweep))),
+        "tagged_incidents": len(tagged),
+        "tagged_matched": tagged_matched,
+        "tagged_unmatched": len(tagged) - tagged_matched,
+        "tag_precision": _r(_safe_div(len(tagged) - tagged_matched,
+                                      len(tagged))),
+    }
+
+
+# Step 2 scalar metric names; every one must stay present and equal its
+# pinned Step 2 value on the sha-pinned fixtures (zero-regression law).
+STEP2_SCALARS = (
+    "windows_total", "incidents_total", "attack_verdict_decisions_total",
+    "recall_decisions", "recall_incidents", "recall_preservation",
+    "incident_precision", "incident_f1", "reduction_ratio",
+    "false_aggregation_count", "false_aggregation_rate",
+    "unmatched_incidents_count", "matched_incidents",
+    "avg_time_to_first_alert_s",
+)
+
+
+def check_regression(metrics, baselines):
+    """Every Step 2 scalar must be present and equal its pinned Step 2
+    value (correlation spec section 9 regression law). Returns the drift
+    dict — empty is clean; any entry fails the run loudly."""
+    drift = {}
+    for k in STEP2_SCALARS:
+        got = metrics.get(k, "<absent>")
+        if got != baselines.get(k):
+            drift[k] = {"pinned": baselines.get(k), "got": got}
+    return drift
+
+
+# Step 2 scalar baselines, read from out/eval/evaluation_report.json
+# (Step 2 run on the sha-pinned fixtures, recorded 2026-09-19). Drift
+# aborts the scenario loudly; never re-pinned silently (parity-gate
+# philosophy, same as PINNED_FIXTURES above).
+PINNED_STEP2_BASELINES = {
+    "S1": {
+        "windows_total": 12,
+        "incidents_total": 6637,
+        "attack_verdict_decisions_total": 13887,
+        "recall_decisions": 0.75,
+        "recall_incidents": 0.75,
+        "recall_preservation": 1.0,
+        "incident_precision": 0.002109,
+        "incident_f1": 0.004207,
+        "reduction_ratio": 0.522071,
+        "false_aggregation_count": 0,
+        "false_aggregation_rate": 0.0,
+        "unmatched_incidents_count": 6623,
+        "matched_incidents": 14,
+        "avg_time_to_first_alert_s": 1.006663,
+    },
+    "S2": {
+        "windows_total": 4,
+        "incidents_total": 50,
+        "attack_verdict_decisions_total": 261,
+        "recall_decisions": 1.0,
+        "recall_incidents": 1.0,
+        "recall_preservation": 1.0,
+        "incident_precision": 0.08,
+        "incident_f1": 0.148148,
+        "reduction_ratio": 0.808429,
+        "false_aggregation_count": 0,
+        "false_aggregation_rate": 0.0,
+        "unmatched_incidents_count": 46,
+        "matched_incidents": 4,
+        "avg_time_to_first_alert_s": 1.927571,
+    },
+    "S3": {
+        "windows_total": 1,
+        "incidents_total": 46,
+        "attack_verdict_decisions_total": 57,
+        "recall_decisions": 1.0,
+        "recall_incidents": 1.0,
+        "recall_preservation": 1.0,
+        "incident_precision": 0.021739,
+        "incident_f1": 0.042553,
+        "reduction_ratio": 0.192982,
+        "false_aggregation_count": 0,
+        "false_aggregation_rate": 0.0,
+        "unmatched_incidents_count": 45,
+        "matched_incidents": 1,
+        "avg_time_to_first_alert_s": 4.719538,
+    },
+}
 
 
 # Pinned read-only research evidence (v19-injection-benchmark/out),
@@ -244,19 +397,25 @@ def _read_jsonl(path):
     return [json.loads(l) for l in p.read_text().splitlines() if l.strip()]
 
 
-def evaluate_run(run_dir, scenario, tol=DEFAULT_TOL_S):
+def evaluate_run(run_dir, scenario, tol=DEFAULT_TOL_S, baseline=None):
     """Score one finished replay run (decisions.jsonl + incidents.jsonl
-    + live_report.json) against the scenario's machine key-truth."""
+    + correlation.jsonl + live_report.json) against the scenario's
+    machine key-truth. A missing correlation.jsonl (pre-Step-3 run) is
+    a null section + note, never a crash."""
     run_dir = Path(run_dir)
     decisions = _read_jsonl(run_dir / "decisions.jsonl")
     incidents = _read_jsonl(run_dir / "incidents.jsonl")
+    events = _read_jsonl(run_dir / "correlation.jsonl")
     live = {}
     lp = run_dir / "live_report.json"
     if lp.is_file():
         live = json.loads(lp.read_text())
-    metrics = calculate_metrics(decisions, incidents,
-                                load_windows(scenario), tol,
+    windows = load_windows(scenario)
+    metrics = calculate_metrics(decisions, incidents, windows, tol,
                                 run_report=live)
+    corr = calculate_correlation_metrics(events, incidents, windows,
+                                         metrics["matched_incident_ids"],
+                                         tol)
     teacher = live.get("teacher") or {}
     report = {
         "scenario": scenario.get("scenario"),
@@ -269,6 +428,19 @@ def evaluate_run(run_dir, scenario, tol=DEFAULT_TOL_S):
         },
     }
     report.update(metrics)
+    # Regression law guards the DETECTION pipeline and applies whenever
+    # a pinned baseline exists — independent of the correlation section
+    # (a pre-Step-3 run must still match its Step 2 values).
+    if baseline is not None:
+        report["regression_drift"] = check_regression(report, baseline)
+    if (run_dir / "correlation.jsonl").is_file():
+        report["correlation"] = corr
+    else:
+        report["correlation"] = None
+        report["notes"] = list(EVALUATION_NOTES) + [
+            "correlation.jsonl absent — pre-Step-3 run; correlation "
+            "section is null (backward compatible)"]
+        return report
     report["notes"] = list(EVALUATION_NOTES)
     return report
 
@@ -296,7 +468,11 @@ def run_evaluation(fixtures_root, scenarios, out_dir, tol=DEFAULT_TOL_S,
         run_dir = out_dir / name / "run"
         run_replay([sdir / "mixed.pcap"], run_dir, scorer)
         scenario = json.loads((sdir / "scenario.json").read_text())
-        rep = evaluate_run(run_dir, scenario, tol)
+        rep = evaluate_run(run_dir, scenario, tol,
+                           baseline=PINNED_STEP2_BASELINES.get(name))
+        # Regression drift fails the SCENARIO loudly (regression_failed
+        # in its report); fixture verification semantics of all_ok are
+        # untouched — a drifted metric is not a drifted fixture.
         (out_dir / name / "evaluation.json").write_text(
             json.dumps(rep, indent=2) + "\n")
         merged["scenarios"][name] = rep

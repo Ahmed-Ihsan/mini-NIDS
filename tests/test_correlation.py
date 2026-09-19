@@ -22,6 +22,9 @@ from nids.correlation import (  # noqa: E402
     MAX_KEYS_EVIDENCE, MAX_PORTS_SAMPLE, CorrelationChannel,
     SweepCorrelator)
 from nids.aggregation import AlertAggregator  # noqa: E402
+from nids.evaluation import (  # noqa: E402
+    STEP2_SCALARS, calculate_correlation_metrics, check_regression,
+    event_matches_window, evaluate_run)
 
 
 def _sweep_rec(ts, dport, src="10.0.0.9", dst="10.0.0.2", proto="tcp",
@@ -462,6 +465,174 @@ class PipelineCorrelation(unittest.TestCase):
                    .splitlines()]
             self.assertEqual(len(dec), 63)   # raw log untouched
             self.assertEqual(rep["aggregation"]["incidents"], 1)
+
+
+_WIN_KEYS = {"1.1.1.1:5-2.2.2.2:80-6", "9.9.9.9:7-8.8.8.8:9-17"}
+
+
+def _win(wid, start, end, keys=None):
+    return {"id": wid, "start": start, "end": end,
+            "keys": _WIN_KEYS if keys is None else keys}
+
+
+def _ev(first, last, keys):
+    return {"type": "sweep_event", "src_ip": "1.1.1.1",
+            "first_ts": first, "last_ts": last, "decision_keys": keys}
+
+
+class JoinLaw(unittest.TestCase):
+    W = _win("W1:PortScan", 100.0, 100.5)
+
+    def test_both_orientations_match(self):
+        fwd = _ev(100.0, 100.2, ["1.1.1.1|5|2.2.2.2|80|6|100.1"])
+        rev = _ev(100.0, 100.2, ["2.2.2.2|80|1.1.1.1|5|6|100.1"])
+        self.assertTrue(event_matches_window(fwd, self.W))
+        self.assertTrue(event_matches_window(rev, self.W))
+
+    def test_tol_edges(self):
+        k = ["1.1.1.1|5|2.2.2.2|80|6|100.1"]
+        self.assertTrue(event_matches_window(
+            _ev(99.0, 99.95, k), self.W))       # last == start - tol
+        self.assertFalse(event_matches_window(
+            _ev(99.0, 99.949, k), self.W))      # just outside
+        self.assertTrue(event_matches_window(
+            _ev(100.55, 101.0, k), self.W))     # first == end + tol
+        self.assertFalse(event_matches_window(
+            _ev(100.551, 101.0, k), self.W))    # just outside
+
+    def test_key_mismatch_and_malformed_keys(self):
+        self.assertFalse(event_matches_window(
+            _ev(100.0, 100.2, ["1.1.1.1|5|2.2.2.2|81|6|100.1"]), self.W))
+        self.assertFalse(event_matches_window(
+            _ev(100.0, 100.2, ["garbage", "a|b"]), self.W))
+
+
+class CorrelationMetrics(unittest.TestCase):
+    def test_portscan_only_and_tagged_split(self):
+        windows = [_win("W1:PortScan", 100.0, 100.5),
+                   _win("W2:WebScan", 200.0, 200.5,
+                        {"3.3.3.3:5-4.4.4.4:80-6"})]
+        events = [_ev(100.0, 100.2, ["1.1.1.1|5|2.2.2.2|80|6|100.1"]),
+                  _ev(200.0, 200.2, ["3.3.3.3|5|4.4.4.4|80|6|200.1"]),
+                  _ev(300.0, 300.2, ["5.5.5.5|5|6.6.6.6|80|6|300.1"])]
+        inc_hit = {"incident_id": "INC-000001", "group_key": "g",
+                   "correlation": {"background_suspect": True}}
+        inc_miss = {"incident_id": "INC-000002", "group_key": "h",
+                    "correlation": {"background_suspect": True}}
+        inc_clean = {"incident_id": "INC-000003", "group_key": "i",
+                     "correlation": {"background_suspect": False}}
+        m = calculate_correlation_metrics(
+            events, [inc_hit, inc_miss, inc_clean], windows,
+            ["INC-000001"])
+        self.assertEqual(m["sweep_class_windows"], 1)   # WebScan excluded
+        self.assertEqual(m["sweep_events"], 3)
+        self.assertEqual(m["sweep_recall"], 1.0)
+        self.assertEqual(m["sweep_event_precision"],
+                         round(1 / 3, 6))   # WebScan-only hit not counted
+        self.assertEqual(m["tagged_incidents"], 2)
+        self.assertEqual(m["tagged_matched"], 1)
+        self.assertEqual(m["tagged_unmatched"], 1)
+        self.assertEqual(m["tag_precision"], 0.5)
+
+    def test_null_rules(self):
+        windows = [_win("W1:PortScan", 100.0, 100.5)]
+        m = calculate_correlation_metrics([], [], windows, [])
+        self.assertEqual(m["sweep_events"], 0)
+        self.assertEqual(m["sweep_recall"], 0.0)
+        self.assertIsNone(m["sweep_event_precision"])   # zero events
+        self.assertEqual(m["tagged_incidents"], 0)
+        self.assertIsNone(m["tag_precision"])           # zero tagged
+        m2 = calculate_correlation_metrics([], [], [], [])
+        self.assertEqual(m2["sweep_class_windows"], 0)
+        self.assertIsNone(m2["sweep_recall"])           # zero sweep windows
+
+
+class RegressionLaw(unittest.TestCase):
+    def test_clean_when_equal(self):
+        m = {k: 1.0 for k in STEP2_SCALARS}
+        self.assertEqual(check_regression(m, m), {})
+
+    def test_drift_reports_pinned_and_got(self):
+        base = {k: 1.0 for k in STEP2_SCALARS}
+        got = dict(base)
+        got["recall_decisions"] = 0.9
+        self.assertEqual(check_regression(got, base),
+                         {"recall_decisions": {"pinned": 1.0,
+                                               "got": 0.9}})
+
+    def test_absent_metric_fails_loudly(self):
+        base = {k: 1.0 for k in STEP2_SCALARS}
+        self.assertEqual(check_regression({}, base),
+                         {k: {"pinned": 1.0, "got": "<absent>"}
+                          for k in STEP2_SCALARS})
+
+
+class EvaluateRunSections(unittest.TestCase):
+    SC = {"scenario": "T",
+          "shifted_windows": [{"class": "PortScan",
+                               "start": 100.0, "end": 100.5,
+                               "keys": ["1.1.1.1:5-2.2.2.2:80-6"]}]}
+
+    def _run_dir(self, td, correlation_line=None):
+        rd = Path(td)
+        (rd / "decisions.jsonl").write_text("")
+        (rd / "incidents.jsonl").write_text("")
+        (rd / "live_report.json").write_text("{}")
+        if correlation_line is not None:
+            (rd / "correlation.jsonl").write_text(
+                json.dumps(correlation_line) + "\n")
+        return rd
+
+    def test_missing_correlation_jsonl_null_section(self):
+        with tempfile.TemporaryDirectory() as td:
+            rep = evaluate_run(self._run_dir(td), self.SC)
+            self.assertIsNone(rep["correlation"])
+            self.assertTrue(any("correlation.jsonl absent" in n
+                                for n in rep["notes"]))
+            self.assertNotIn("regression_drift", rep)
+
+    def test_correlation_section_present(self):
+        event = {"type": "sweep_event", "event_id": "COR-000001",
+                 "kind": "sweep_vertical", "src_ip": "1.1.1.1",
+                 "dst_ip": "2.2.2.2", "protocol": "6",
+                 "first_ts": 100.0, "last_ts": 100.2,
+                 "n_distinct_ports": 50, "n_distinct_ips": None,
+                 "sample_ports": [], "n_decisions": 50,
+                 "verdict_mix": {"attack": 0, "normal": 50,
+                                 "uncertain": 0},
+                 "decision_keys": ["1.1.1.1|5|2.2.2.2|80|6|100.1"],
+                 "keys_truncated": False, "runtime_version": "V1.9"}
+        with tempfile.TemporaryDirectory() as td:
+            rep = evaluate_run(self._run_dir(td, event), self.SC)
+            c = rep["correlation"]
+            self.assertEqual(c["sweep_events"], 1)
+            self.assertEqual(c["sweep_class_windows"], 1)
+            self.assertEqual(c["sweep_recall"], 1.0)
+            self.assertEqual(c["sweep_event_precision"], 1.0)
+            self.assertEqual(c["tagged_incidents"], 0)
+            self.assertIsNone(c["tag_precision"])
+
+    def test_regression_block_via_baseline(self):
+        # Step 2 null rules for this synthetic run: 1 window, 0 attacks
+        # => recall 0.0 (0 hits / 1 window), preservation None (no
+        # recall_decisions), rate None (0 matched incidents -> 0/0).
+        full = {"windows_total": 1, "incidents_total": 0,
+                "attack_verdict_decisions_total": 0,
+                "recall_decisions": 0.0, "recall_incidents": 0.0,
+                "recall_preservation": None, "incident_precision": None,
+                "incident_f1": None, "reduction_ratio": None,
+                "false_aggregation_count": 0,
+                "false_aggregation_rate": None,
+                "unmatched_incidents_count": 0, "matched_incidents": 0,
+                "avg_time_to_first_alert_s": None}
+        with tempfile.TemporaryDirectory() as td:
+            rd = self._run_dir(td)
+            rep = evaluate_run(rd, self.SC, baseline=full)
+            self.assertEqual(rep["regression_drift"], {})
+            rep2 = evaluate_run(rd, self.SC,
+                                baseline=dict(full, windows_total=999))
+            self.assertEqual(rep2["regression_drift"],
+                             {"windows_total": {"pinned": 999, "got": 1}})
 
 
 if __name__ == "__main__":
