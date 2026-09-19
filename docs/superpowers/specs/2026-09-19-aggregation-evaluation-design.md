@@ -34,8 +34,9 @@ python -m nids.cli evaluate --fixtures ROOT
 - `--fixtures` REQUIRED: path to `v19-injection-benchmark/out`
   (machine-specific; no default baked into the tree).
 - Default scenarios: `S1 S2 S3`. Default tol: `0.05` (same as D27).
-- Per scenario: verify pinned SHAs → fail loudly on drift (abort that
-  scenario, record error, continue others) → fresh replay into
+- Per scenario: verify pinned SHAs **before creating the run directory
+  or starting replay** → fail loudly on drift (abort that scenario,
+  record error, continue the remaining scenarios) → fresh replay into
   `<out>/<scenario>/run` via `run_replay` (degraded teacher — replay
   has no teacher; documented in every report) → evaluate artifacts.
 - Writes `<out>/<scenario>/evaluation.json` + merged
@@ -67,6 +68,9 @@ Module constants pin, per scenario: `mixed_pcap` sha256 and
 
 ## 6. Report schema (per scenario; superset of owner schema)
 
+> Example numeric values are illustrative only and MUST NOT be used as
+> expected results or test assertions.
+
 ```json
 {
   "scenario": "S2",
@@ -90,23 +94,32 @@ Module constants pin, per scenario: `mixed_pcap` sha256 and
      "n_decisions": 0, "n_incidents": 0, "detected": true,
      "time_to_first_alert_s": 0.1, "incident_ids": ["INC-000001"]}
   ],
-  "false_aggregation_detail": [],
+  "false_aggregation_detail": [
+    {"incident_id": "INC-000007", "window_ids": ["W2:PortScan", "W4:SqlInjection"],
+     "decision_count": 42}
+  ],
   "notes": ["degraded teacher (replay); S4 excluded (failed gate)"]
 }
 ```
+
+`incidents_total` counts ALL produced incidents — matched AND
+unmatched (the precision denominator).
 
 ## 7. Strict definitions (owner's 5 rules, made exact)
 
 - **Window decision**: an attack-verdict decision with key membership
   in window W (either orientation) and `ts` in `[start-tol, end+tol]`.
 - **Matched incident**: contains ≥1 window decision (via the join of
-  §5). An incident may match >1 window.
+  §5). An incident may match >1 window, yet still counts ONCE as a
+  matched incident (incidents are counted, never incident-window
+  pairs).
 - **False Aggregation**: ONE incident containing decisions from ≥2
   DISTINCT ground-truth windows. Multiple flows/decisions from the
   SAME window never count.
 - **Unmatched incident**: contains no window decision. Counted
-  separately; NEVER added to false aggregation. (Expected > 0 on
-  benign anomaly spikes — acceptable and recorded.)
+  separately; NEVER added to false aggregation — but ALWAYS included
+  in `incidents_total`. (Expected > 0 on benign anomaly spikes —
+  acceptable and recorded.)
 - **recall_decisions**: windows_with_≥1_window_decision / windows_total.
 - **recall_incidents**: windows_with_≥1_matched_incident / windows_total.
 - **recall_preservation**: recall_incidents / recall_decisions;
@@ -115,9 +128,21 @@ Module constants pin, per scenario: `mixed_pcap` sha256 and
 - **incident_precision**: matched_incidents / incidents_total
   (null when incidents_total == 0).
 - **incident_f1**: 2PR/(P+R); null when either input is null or P+R==0.
+- **false_aggregation_rate**: false_aggregation_count /
+  matched_incidents — NOT / incidents_total (unmatched incidents are
+  not false aggregation). **null** when matched_incidents == 0.
+- **reduction_ratio**: `1 - incidents_total /
+  attack_verdict_decisions_total`, where the denominator is the count
+  of `verdict == "attack"` lines in the run's `decisions.jsonl`
+  (computed by the evaluator; the run report's own
+  `aggregation.reduction_ratio` is recorded in `run` for
+  cross-checking). **null** when the denominator is 0.
 - **time_to_first_alert_s** (per window): min ts of window decisions
-  − window.start. Aggregate field = mean over detected windows
-  (null if none detected).
+  − window.start. This is the RAW event-time delta — it may be
+  negative when `tol` admitted a decision from before the window
+  start, and is NEVER clamped (clamping would hide the tolerance's
+  effect). Aggregate field = mean over detected windows (null if none
+  detected).
 
 ## 8. Module layout
 
@@ -130,10 +155,13 @@ fresh `run_replay` per scenario, no cache).
 
 `nids/cli.py` — `evaluate` subcommand wiring only.
 
-`nids/cli.py` also gains `refresh-manifest`: recompute and update
-`runtime_sources.files[*].sha256` for EXISTING files ONLY; refuses to
-touch `immutable_artifacts`, `config_schema`, `dependency_lock_hash`;
-prints every changed sha (loud, deliberate re-pinning).
+`nids/cli.py` also gains `refresh-manifest`. Guardrails (all pinned):
+- recomputes sha256 for EXISTING `runtime_sources.files[*]` entries
+  ONLY — no new entries, no deletions, no renames;
+- NEVER touches `immutable_artifacts`, `config_schema`, or
+  `dependency_lock_hash`;
+- prints `old sha → new sha` for every changed file (loud, deliberate
+  re-pinning; a silent manifest change is a defect).
 
 ## 9. Manifest impact
 
@@ -153,7 +181,10 @@ dependency, no long runtimes):
 3. False aggregation fires ONLY for ≥2 distinct windows, never for
    many decisions/flows of one window.
 4. `recall_preservation` == null when `recall_decisions == 0` (and
-   when windows_total == 0); precision/f1 null rules.
+   when windows_total == 0); precision/f1 null rules;
+   `false_aggregation_rate` uses `matched_incidents` as denominator
+   and is null when there are no matched incidents;
+   `reduction_ratio` uses the `verdict == "attack"` line count.
 5. Unmatched incidents counted separately from false aggregation.
 6. tol edge: decision at exactly `end + tol` in, `end + tol + ε` out.
 7. `verify_sha`: match passes, drift aborts scenario (recorded error).
