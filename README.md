@@ -53,6 +53,30 @@ Service: see `service/README.md` (systemd **user** unit, no root).
    logged for owner review only.
 4. **The teacher is metadata/degraded-state support, never a detector.**
 
+## Known limitations
+
+v1.9 models are validated on external-topology traffic (CICIDS manifold).
+Loopback (127.0.0.1) self-directed traffic is currently treated as OOD and
+will yield high false positives. Real-interface validation is required for
+production FP rate assessment.
+
+Measured evidence (2026-09-19 live loopback session, artifact
+`out/live_runs/realtest`): 20/20 baseline normal flows (successful HTTP /
+echo sessions on 127.0.0.1) were flagged `attack`, while attack recall on
+the same session (nmap sweep / -sV / -A, nikto, request flood) was
+6999/7018 flows (99.7%). This is a documented limitation of the frozen
+model manifold, not a defect — thresholds and artifacts MUST NOT be
+altered to suppress it (see Invariants).
+
+Follow-up real-topology session (same date, docker bridge, distinct
+IPs/MACs, artifact `out/live_runs/realiface`): interactive client
+sessions were STILL 15/15 false positives (short/fast HTTP+echo flows are
+OOD regardless of addressing), while bare closed-port scan probes
+(2-packet SYN/RST flows) flipped to 6894/6896 scored `normal` — the
+per-flow D28 detector does not see raw port-sweep behavior; deep service
+probes and request floods remained detected (92–99%). Real-interface
+FP/FN assessment therefore must cover both regimes.
+
 ## Explicitly out of scope for V1.9
 
 Docker/containers · Kubernetes · GUI · database · REST API · SIEM · cloud ·

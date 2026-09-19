@@ -162,3 +162,28 @@ Binding statements:
   `attack_type`, `correlation_score` are deliberately absent).
 - **Raw decisions are never deleted or filtered**; `incidents.jsonl` is
   strictly additive evidence.
+
+## 6. Known Limitations (v1.9)
+
+v1.9 models are validated on external-topology traffic (CICIDS manifold).
+Loopback (127.0.0.1) self-directed traffic is currently treated as OOD and
+will yield high false positives. Real-interface validation is required for
+production FP rate assessment.
+
+Binding statements:
+
+- This limitation is documented, not repaired: the frozen model artifacts,
+  weights, thresholds and feature contract MUST NOT be altered to suppress
+  loopback false positives (no in-field tuning path exists, §3).
+- Loopback evidence (recorded 2026-09-19, live session on `lo`, artifact
+  `out/live_runs/realtest`): 20/20 baseline normal flows escalated to
+  `attack`; 6999/7018 (99.7%) of attack-window flows flagged on the same
+  session. Evidence only — not a validation gate.
+- Real-topology evidence (recorded 2026-09-19, docker bridge with distinct
+  IPs/MACs, artifact `out/live_runs/realiface`): baseline interactive
+  sessions still 15/15 false positives; bare closed-port sweep probes
+  (2-packet SYN/RST flows) scored `normal` in 6894/6896 cases (per-flow
+  detector is blind to raw sweep behavior — volume-level scan detection is
+  out of scope for the per-flow D28 contract); service probes / floods
+  stayed detected at 92–99%. Both regimes are part of the documented
+  limitation; neither authorizes artifact/threshold changes.
