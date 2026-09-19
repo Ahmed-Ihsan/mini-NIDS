@@ -20,6 +20,7 @@ sys.path.insert(0, str(PRODUCT))
 
 from nids.correlation import (  # noqa: E402
     MAX_KEYS_EVIDENCE, MAX_PORTS_SAMPLE, SweepCorrelator)
+from nids.aggregation import AlertAggregator  # noqa: E402
 
 
 def _sweep_rec(ts, dport, src="10.0.0.9", dst="10.0.0.2", proto="tcp",
@@ -217,6 +218,57 @@ class SweepHorizontal(unittest.TestCase):
         c.submit(_sweep_rec(373.0, 443, src="9.9.9.9"), events.append)
         self.assertEqual(len(events), 2)
         self.assertEqual(events[1]["kind"], "sweep_horizontal")
+
+
+class AggregatorEnrich(unittest.TestCase):
+    SCHEMA_KEYS = ["type", "incident_id", "group_key", "src_ip", "dst_ip",
+                   "protocol", "signature", "first_seen", "last_seen",
+                   "duration_s", "n_decisions", "n_flows_unique", "score",
+                   "routes", "specialist_alarms", "dst_ports_seen",
+                   "ports_truncated", "decision_keys", "keys_truncated",
+                   "degraded", "close_reason", "runtime_version"]
+
+    def _attack(self, ts, key):
+        return {"type": "decision", "verdict": "attack", "ts": str(ts),
+                "decision_wall_ts": 9000.0, "route": "confident_attack",
+                "fused": 0.97, "degraded": False,
+                "reason": "core_threshold", "key": key,
+                "specialist_alarms": {},
+                "attrs": {"src_ip": "10.0.0.1", "src_port": "40000",
+                          "dst_ip": "10.0.0.2", "dst_port": "443",
+                          "protocol": "tcp"}}
+
+    def test_enrich_none_record_schema_unchanged(self):
+        with tempfile.TemporaryDirectory() as td:
+            a = AlertAggregator(Path(td) / "incidents.jsonl")
+            a.submit(self._attack(100.0, "A"))
+            a.stop_flush()
+            rec = json.loads(
+                (Path(td) / "incidents.jsonl").read_text().splitlines()[0])
+            self.assertEqual(sorted(rec.keys()), sorted(self.SCHEMA_KEYS))
+
+    def test_enrich_dict_merged_additively(self):
+        seen = []
+
+        def enrich(inc):
+            seen.append(inc)
+            return {"correlation": {"background_suspect": False,
+                                    "rule": None, "sweep_event_ids": []}}
+
+        with tempfile.TemporaryDirectory() as td:
+            a = AlertAggregator(Path(td) / "incidents.jsonl", enrich=enrich)
+            a.submit(self._attack(100.0, "A"))
+            a.stop_flush()
+            rec = json.loads(
+                (Path(td) / "incidents.jsonl").read_text().splitlines()[0])
+            self.assertEqual(sorted(rec.keys()),
+                             sorted(self.SCHEMA_KEYS + ["correlation"]))
+            self.assertEqual(rec["correlation"],
+                             {"background_suspect": False, "rule": None,
+                              "sweep_event_ids": []})
+            # enrich sees the FINAL record, before the line is written
+            self.assertEqual(seen[0]["close_reason"], "end_of_run")
+            self.assertIn("first_seen", seen[0])
 
 
 if __name__ == "__main__":

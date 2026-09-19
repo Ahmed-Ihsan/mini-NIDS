@@ -12,6 +12,11 @@ Provenance
 #           end-of-run flush. Wall-clock is never a time source.
 #           Spec: docs/superpowers/specs/2026-09-19-alert-aggregation-design.md
 #           Incident schema: PRODUCT_CONTRACTS.md section 5.
+#           V1.9 Step 3: optional enrich callback (default None) is
+#           called with the closed record BEFORE the line is written;
+#           its returned dict is merged additively. Absent => the
+#           record is byte-identical to Step 1 (correlation spec
+#           section 5).
 """
 import json
 import math
@@ -80,11 +85,13 @@ class AlertAggregator:
     """
 
     def __init__(self, incidents_path, gap_s=INACTIVITY_GAP_S,
-                 max_lifetime_s=MAX_LIFETIME_S, runtime_version="V1.9"):
+                 max_lifetime_s=MAX_LIFETIME_S, runtime_version="V1.9",
+                 enrich=None):
         self.path = Path(incidents_path)
         self.gap_s = float(gap_s)
         self.max_lifetime_s = float(max_lifetime_s)
         self.runtime_version = str(runtime_version)
+        self.enrich = enrich                  # Step 3: additive incident
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.unlink(missing_ok=True)     # one run owns this file
         self._lock = threading.Lock()
@@ -207,6 +214,10 @@ class AlertAggregator:
             "close_reason": reason,
             "runtime_version": self.runtime_version,
         }
+        if self.enrich is not None:
+            extra = self.enrich(out)
+            if extra:
+                out.update(extra)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with open(self.path, "a") as f:
             f.write(json.dumps(out) + "\n")
