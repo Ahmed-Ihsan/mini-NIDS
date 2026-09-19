@@ -210,3 +210,109 @@ class SweepCorrelator:
         semantics, mirroring the aggregator's stop_flush). Idempotent:
         armed state is cleared on emit."""
         self._emit_due(emit, final=True)
+
+
+class CorrelationChannel:
+    """Owns correlation.jsonl, the COR-/TAG- id sequences, and a
+    threading.Lock around file appends (spec section 3). Sweep submits
+    run under the channel's lock; incident closes run under the
+    AGGREGATOR's lock and reach the channel only through
+    enrich_incident, which takes the channel lock (lock order:
+    aggregator -> channel; the channel never calls back into the
+    aggregator). Event-driven and event-time: no sweeper thread,
+    byte-deterministic replay."""
+
+    def __init__(self, path, runtime_version="V1.9"):
+        self.path = Path(path)
+        self.runtime_version = str(runtime_version)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.unlink(missing_ok=True)      # one run owns this file
+        self.path.touch(exist_ok=True)  # exists even with 0 records, so
+        # a wired run's empty file is distinguishable from a pre-Step-3
+        # run's absent file (evaluation harness null-section rule)
+        self._lock = threading.Lock()
+        self._corr = SweepCorrelator(runtime_version)
+        self._tag_seq = 0
+        self._n_events = 0
+        self._n_tags = 0
+        self._events = []          # emitted sweep events (enrich joins)
+        self._bg = {}              # group_key -> {"last_seens","first_seen"}
+        self._stopped = False
+
+    def submit(self, rec):
+        """Feed one decision record (EVERY decision, spec section 7)."""
+        with self._lock:
+            if self._stopped:
+                return
+            self._corr.submit(rec, self._emit_locked)
+
+    def _emit_locked(self, event):
+        self._append_locked(event)
+        self._events.append(event)
+        self._n_events += 1
+
+    def _append_locked(self, obj):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.path, "a") as f:
+            f.write(json.dumps(obj) + "\n")
+
+    # -- D30 BackgroundTagger -----------------------------------------
+    def enrich_incident(self, incident):
+        """Called by AlertAggregator BEFORE the incident line is written;
+        the returned dict is merged into the record (additive). Two v1
+        rules per group_key; the FIRST match records the tag (spec
+        section 5):
+        1. burst_repeat — >= N_BG incidents of the group closed with
+           last_seen inside [t - W_BG, t] (t = this close's last_seen);
+        2. long_persistent — t - first_incident_first_seen >= L_BG.
+        The "correlation" object is returned for EVERY incident closed
+        while the channel is wired (uniform shape; background_suspect
+        true iff a rule matched)."""
+        with self._lock:
+            sweep_ids = [e["event_id"] for e in self._events
+                         if e["src_ip"] == incident["src_ip"]
+                         and e["first_ts"] <= incident["last_seen"]
+                         and incident["first_seen"] <= e["last_ts"]]
+            st = self._bg.setdefault(incident["group_key"],
+                                     {"last_seens": [],
+                                      "first_seen": incident["first_seen"]})
+            st["first_seen"] = min(st["first_seen"],
+                                   incident["first_seen"])
+            t = incident["last_seen"]
+            st["last_seens"] = [x for x in st["last_seens"]
+                                if x >= t - W_BG_S]
+            st["last_seens"].append(t)
+            rule = None
+            if len(st["last_seens"]) >= N_BG:
+                rule = "burst_repeat"
+            elif t - st["first_seen"] >= L_BG_S:
+                rule = "long_persistent"
+            suspect = rule is not None
+            if suspect:
+                self._tag_seq += 1
+                self._n_tags += 1
+                self._append_locked({
+                    "type": "background_tag",
+                    "tag_id": "TAG-%06d" % self._tag_seq,
+                    "incident_id": incident["incident_id"],
+                    "group_key": incident["group_key"],
+                    "rule": rule,
+                    "ts": t,
+                })
+            return {"correlation": {"background_suspect": suspect,
+                                    "rule": rule,
+                                    "sweep_event_ids": sweep_ids}}
+
+    def stop_flush(self):
+        """Idempotent: drain armed sweeps (end_of_run), stop accepting,
+        return the live_report summary block (spec section 6)."""
+        with self._lock:
+            if not self._stopped:
+                self._corr.drain(self._emit_locked)
+                self._stopped = True
+            return {"sweep_events": self._n_events,
+                    "background_tags": self._n_tags,
+                    "params": {"T_V_s": T_V_S, "T_H_s": T_H_S,
+                               "K_V": K_V, "K_H": K_H,
+                               "N_BG": N_BG, "W_BG_s": W_BG_S,
+                               "L_BG_s": L_BG_S, "QUIET_s": QUIET_S}}

@@ -19,7 +19,8 @@ PRODUCT = HERE.parent
 sys.path.insert(0, str(PRODUCT))
 
 from nids.correlation import (  # noqa: E402
-    MAX_KEYS_EVIDENCE, MAX_PORTS_SAMPLE, SweepCorrelator)
+    MAX_KEYS_EVIDENCE, MAX_PORTS_SAMPLE, CorrelationChannel,
+    SweepCorrelator)
 from nids.aggregation import AlertAggregator  # noqa: E402
 
 
@@ -269,6 +270,133 @@ class AggregatorEnrich(unittest.TestCase):
             # enrich sees the FINAL record, before the line is written
             self.assertEqual(seen[0]["close_reason"], "end_of_run")
             self.assertIn("first_seen", seen[0])
+
+
+def _incident(inc_id, gk, src="10.0.0.1", first=100.0, last=110.0):
+    return {"incident_id": inc_id, "group_key": gk, "src_ip": src,
+            "first_seen": first, "last_seen": last}
+
+
+class BackgroundTagger(unittest.TestCase):
+    GK = "10.0.0.1|10.0.0.2|core_threshold|tcp"
+
+    def test_burst_repeat_fifth_incident_tags(self):
+        with tempfile.TemporaryDirectory() as td:
+            ch = CorrelationChannel(Path(td) / "correlation.jsonl")
+            outs = [ch.enrich_incident(
+                _incident("INC-%06d" % i, self.GK,
+                          first=100.0 * i, last=100.0 * i))
+                for i in range(1, 6)]
+            self.assertFalse(outs[0]["correlation"]["background_suspect"])
+            self.assertFalse(outs[3]["correlation"]["background_suspect"])
+            self.assertTrue(outs[4]["correlation"]["background_suspect"])
+            self.assertEqual(outs[4]["correlation"]["rule"],
+                             "burst_repeat")
+            tags = [json.loads(l) for l in
+                    (Path(td) / "correlation.jsonl").read_text()
+                    .splitlines()]
+            self.assertEqual(len(tags), 1)
+            self.assertEqual(tags[0]["type"], "background_tag")
+            self.assertEqual(tags[0]["tag_id"], "TAG-000001")
+            self.assertEqual(tags[0]["incident_id"], "INC-000005")
+            self.assertEqual(tags[0]["group_key"], self.GK)
+            self.assertEqual(tags[0]["rule"], "burst_repeat")
+            self.assertEqual(tags[0]["ts"], 500.0)
+
+    def test_four_incidents_in_window_no_tag(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "correlation.jsonl"
+            ch = CorrelationChannel(p)
+            for i in range(1, 5):
+                out = ch.enrich_incident(
+                    _incident("INC-%06d" % i, self.GK,
+                              first=100.0 * i, last=100.0 * i))
+                self.assertFalse(out["correlation"]["background_suspect"])
+                self.assertIsNone(out["correlation"]["rule"])
+            self.assertEqual(p.read_text(), "")
+
+    def test_long_persistent_at_L_BG(self):
+        with tempfile.TemporaryDirectory() as td:
+            ch = CorrelationChannel(Path(td) / "correlation.jsonl")
+            ch.enrich_incident(_incident("INC-000001", self.GK,
+                                         first=0.0, last=0.0))
+            out = ch.enrich_incident(_incident("INC-000002", self.GK,
+                                               first=1800.0, last=1800.0))
+            self.assertEqual(out["correlation"]["rule"],
+                             "long_persistent")
+            self.assertTrue(out["correlation"]["background_suspect"])
+
+    def test_w4_w11_shape_never_tagged(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "correlation.jsonl"
+            ch = CorrelationChannel(p)
+            o1 = ch.enrich_incident(_incident("INC-000001", self.GK,
+                                              first=100.0, last=100.0))
+            o2 = ch.enrich_incident(_incident("INC-000002", self.GK,
+                                              first=300.0, last=300.0))
+            self.assertFalse(o1["correlation"]["background_suspect"])
+            self.assertFalse(o2["correlation"]["background_suspect"])
+            self.assertEqual(o2["correlation"],
+                             {"background_suspect": False, "rule": None,
+                              "sweep_event_ids": []})
+            self.assertEqual(p.read_text(), "")
+
+    def test_sweep_event_ids_overlap_join(self):
+        with tempfile.TemporaryDirectory() as td:
+            ch = CorrelationChannel(Path(td) / "correlation.jsonl")
+            for i in range(60):
+                ch.submit(_sweep_rec(1000.0 + i * 0.001, i + 1,
+                                     src="10.0.0.9"))
+            ch.submit(_sweep_rec(1006.0, 80, src="9.9.9.9"))  # quiet emit
+            hit = ch.enrich_incident(_incident("INC-000001", "g",
+                                               src="10.0.0.9",
+                                               first=999.5, last=1001.0))
+            self.assertEqual(hit["correlation"]["sweep_event_ids"],
+                             ["COR-000001"])
+            miss = ch.enrich_incident(_incident("INC-000002", "g",
+                                                src="8.8.8.8",
+                                                first=999.5, last=1001.0))
+            self.assertEqual(miss["correlation"]["sweep_event_ids"], [])
+
+
+class ChannelStopFlush(unittest.TestCase):
+    def test_stop_flush_drains_idempotent_and_freezes(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "correlation.jsonl"
+            ch = CorrelationChannel(p)
+            for i in range(60):       # armed, never quiet before stop
+                ch.submit(_sweep_rec(1000.0 + i * 0.001, i + 1))
+            s1 = ch.stop_flush()
+            self.assertEqual(s1["sweep_events"], 1)
+            self.assertEqual(s1["background_tags"], 0)
+            self.assertEqual(s1["params"]["K_V"], 50)
+            self.assertEqual(s1["params"]["QUIET_s"], 5.0)
+            lines = [json.loads(l) for l in p.read_text().splitlines()]
+            self.assertEqual(len(lines), 1)
+            self.assertEqual(lines[0]["type"], "sweep_event")
+            s2 = ch.stop_flush()
+            self.assertEqual(s1, s2)  # idempotent
+            self.assertEqual(len(p.read_text().splitlines()), 1)
+            ch.submit(_sweep_rec(1100.0, 81))    # after stop: ignored
+            self.assertEqual(len(p.read_text().splitlines()), 1)
+
+    def test_record_schemas_exact(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "correlation.jsonl"
+            ch = CorrelationChannel(p)
+            for i in range(60):
+                ch.submit(_sweep_rec(1000.0 + i * 0.001, i + 1))
+            ch.submit(_sweep_rec(1006.0, 80, src="9.9.9.9"))
+            lines = [json.loads(l) for l in p.read_text().splitlines()]
+            self.assertEqual(len(lines), 1)
+            self.assertEqual(sorted(lines[0].keys()),
+                             sorted(["type", "event_id", "kind", "src_ip",
+                                     "dst_ip", "protocol", "first_ts",
+                                     "last_ts", "n_distinct_ports",
+                                     "n_distinct_ips", "sample_ports",
+                                     "n_decisions", "verdict_mix",
+                                     "decision_keys", "keys_truncated",
+                                     "runtime_version"]))
 
 
 if __name__ == "__main__":
