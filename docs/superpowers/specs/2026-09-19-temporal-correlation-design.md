@@ -46,11 +46,15 @@ remain complete evidence streams.
   - `SweepCorrelator` (D29) — consumes EVERY decision line.
   - `BackgroundTagger` (D30) — consumes CLOSED incidents.
   - `CorrelationChannel` — owns `correlation.jsonl`, the id sequences,
-    one sweeper thread (5 s wall-clock tick, following the existing
-    LiveTeacher/AlertAggregator pattern; wall-clock is only the polling
-    mechanism — every decision is event-time), and a `threading.Lock`
-    around file appends (decisions arrive on the flow thread, incident
-    closes on the aggregator sweeper thread).
+    and a `threading.Lock` around file appends (incident closes run
+    under the aggregator's lock; decision submits under the channel's).
+  **Thread-free by design (amendment, 2026-09-19):** the shipped
+  `AlertAggregator` itself runs no sweeper thread — closes are
+  opportunistic inside `submit()` plus `stop_flush()` (aggregation.py
+  "closing" section). The channel follows that REAL sibling pattern:
+  all state transitions are event-driven and event-time, giving byte-
+  deterministic replay with zero wall-clock coupling. Wall-clock is
+  never a source of truth.
 - All window math is **event-time** on `rec["ts"]` (epoch seconds,
   `str(float)`) — replay determinism as in Step 1 §6.
 - Per-decision work is O(1) amortized (deque prune + set insert), same
@@ -67,12 +71,18 @@ normal (the measured 6896-flow case).
   `(ts, port)` + lazy prune at `ts < watermark - T_v`).
 - **Horizontal key** `src_ip`: counts DISTINCT `dst_ip` values in `T_h`,
   same mechanics.
-- **Fire:** when a key's distinct count reaches its threshold, ONE
-  `sweep_event` is emitted (`sweep_vertical` / `sweep_horizontal`).
-- **Cooldown (pinned):** after firing, the key is silent for its window
-  period (`T_V` vertical / `T_H` horizontal, event-time from the fire);
-  the next threshold crossing after cooldown opens a NEW event (episode
-  semantics — mirrors incident re-open).
+- **Fire (amended, 2026-09-19 — deferred-quiet emission):** a key whose
+  distinct count reaches its threshold becomes ARMED; it emits ONE
+  `sweep_event` when it goes quiet for `QUIET_S` (event-time), or when
+  its emission period (`T_V`/`T_H`) expires while still armed, checked
+  opportunistically on every decision and at `stop_flush`. This is what
+  makes the event carry the FULL burst evidence (§6 example:
+  n_decisions 202 / n_distinct_ports 200) instead of a threshold-
+  crossing prefix, with unchanged determinism (event-time only).
+- **Cooldown (pinned):** after emitting, the key is silent for its
+  window period (`T_V` vertical / `T_H` horizontal, event-time from the
+  emit); the next threshold crossing after cooldown arms a NEW event
+  (episode semantics — mirrors incident re-open).
 - **Recorded evidence per event:** contributing decision count, distinct
   count reached, `verdict_mix` over contributing decisions
   (`attack/normal/uncertain`), `decision_keys` capped at 256 with
@@ -172,6 +182,7 @@ of what was demoted and why.
 | `N_BG` | 5 incidents | true-attack groups produce 1–2; substrate groups far exceed |
 | `W_BG` | 600 s | S1 substrate recurs across the full hour |
 | `L_BG` | 1800 s | half the 1-hour substrate session |
+| `QUIET_S` | 5 s | burst-quiescence before a crossed key emits (§4) |
 
 These are operational constants of a NEW post-detection channel (the
 frozen-thresholds rule is not engaged — same argument as the aggregator's
