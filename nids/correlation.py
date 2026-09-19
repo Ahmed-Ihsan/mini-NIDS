@@ -132,6 +132,7 @@ class SweepCorrelator:
     def __init__(self, runtime_version="V1.9"):
         self.runtime_version = str(runtime_version)
         self._vert = {}      # (src, dst, proto) -> _SweepKey
+        self._horiz = {}     # (src,) -> _SweepKey
         self._watermark = None
         self._seq = 0
 
@@ -148,6 +149,8 @@ class SweepCorrelator:
         self._feed(self._vert, (src, dst, proto), T_V_S, K_V, ts,
                    str(a.get("dst_port")), rec,
                    {"src_ip": src, "dst_ip": dst, "protocol": proto})
+        self._feed(self._horiz, (src,), T_H_S, K_H, ts, dst, rec,
+                   {"src_ip": src, "dst_ip": None, "protocol": None})
         self._emit_due(emit)
 
     def _feed(self, table, keyid, window_s, threshold, ts, val, rec, meta):
@@ -168,14 +171,17 @@ class SweepCorrelator:
         w = self._watermark
         if w is None:
             return
-        for sk in self._vert.values():
-            if sk.armed_since is None:
-                continue
-            if (final or w - sk.last_ts >= QUIET_S
-                    or w - sk.armed_since >= T_V_S):
-                emit(self._record(sk, "sweep_vertical"))
-                sk.cooldown_until = w + T_V_S   # event-time from emit
-                sk.reset_episode()
+        for table, kind, window_s in (
+                (self._vert, "sweep_vertical", T_V_S),
+                (self._horiz, "sweep_horizontal", T_H_S)):
+            for sk in table.values():
+                if sk.armed_since is None:
+                    continue
+                if (final or w - sk.last_ts >= QUIET_S
+                        or w - sk.armed_since >= window_s):
+                    emit(self._record(sk, kind))
+                    sk.cooldown_until = w + window_s   # event-time emit
+                    sk.reset_episode()
 
     def _record(self, sk, kind):
         self._seq += 1

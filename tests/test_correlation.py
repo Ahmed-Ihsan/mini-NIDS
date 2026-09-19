@@ -171,5 +171,53 @@ class SweepVertical(unittest.TestCase):
         self.assertEqual(len(a), 1)
 
 
+class SweepHorizontal(unittest.TestCase):
+    def test_horizontal_fires_on_many_dst_ips_only(self):
+        c = SweepCorrelator()
+        events = []
+        for i in range(60):       # one src -> 60 distinct dst_ips, 1 port
+            c.submit(_sweep_rec(100.0 + i * 0.001, 443,
+                                dst="10.1.0.%d" % (i + 1)), events.append)
+        self.assertEqual(events, [])
+        c.submit(_sweep_rec(110.0, 443, src="9.9.9.9"), events.append)
+        self.assertEqual([e["kind"] for e in events], ["sweep_horizontal"])
+        e = events[0]
+        self.assertIsNone(e["dst_ip"])
+        self.assertIsNone(e["protocol"])
+        self.assertEqual(e["n_distinct_ips"], 60)
+        self.assertIsNone(e["n_distinct_ports"])
+        self.assertEqual(e["sample_ports"],
+                         ["10.1.0.%d" % (i + 1) for i in range(60)])
+        self.assertEqual(e["verdict_mix"],
+                         {"attack": 0, "normal": 60, "uncertain": 0})
+
+    def test_vertical_and_horizontal_independent(self):
+        c = SweepCorrelator()
+        events = []
+        for i in range(60):       # 60 ports, ONE dst: vertical only
+            c.submit(_sweep_rec(200.0 + i * 0.001, 100 + i), events.append)
+        c.submit(_sweep_rec(210.0, 80, src="9.9.9.9"), events.append)
+        self.assertEqual([e["kind"] for e in events], ["sweep_vertical"])
+
+    def test_horizontal_cooldown_episode(self):
+        c = SweepCorrelator()
+        events = []
+        for i in range(60):
+            c.submit(_sweep_rec(300.0 + i * 0.001, 443,
+                                dst="10.2.0.%d" % (i + 1)), events.append)
+        c.submit(_sweep_rec(306.0, 443, src="9.9.9.9"), events.append)
+        self.assertEqual(len(events), 1)
+        for i in range(60):       # inside T_H cooldown: silent
+            c.submit(_sweep_rec(310.0 + i * 0.001, 443,
+                                dst="10.3.0.%d" % (i + 1)), events.append)
+        c.submit(_sweep_rec(366.0, 443, src="9.9.9.9"), events.append)
+        self.assertEqual(len(events), 1)
+        c.submit(_sweep_rec(367.0, 443, dst="10.3.0.1"),
+                 events.append)   # after cooldown: re-arms
+        c.submit(_sweep_rec(373.0, 443, src="9.9.9.9"), events.append)
+        self.assertEqual(len(events), 2)
+        self.assertEqual(events[1]["kind"], "sweep_horizontal")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
