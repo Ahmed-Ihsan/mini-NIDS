@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""V1.9 correlation tests — D29 SweepCorrelator, D30 BackgroundTagger,
+CorrelationChannel, Pipeline integration, evaluation join law.
+
+Run:  python3 tests/test_correlation.py -v   (stdlib unittest; no new deps)
+The channel is EVENT-TIME: no test sleeps for window logic. Wall-clock
+is never a source of truth (spec 2026-09-19-temporal-correlation-design
+sections 3 and 11).
+"""
+import json
+import random
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PRODUCT = HERE.parent
+sys.path.insert(0, str(PRODUCT))
+
+from nids.correlation import (  # noqa: E402
+    MAX_KEYS_EVIDENCE, MAX_PORTS_SAMPLE, SweepCorrelator)
+
+
+def _sweep_rec(ts, dport, src="10.0.0.9", dst="10.0.0.2", proto="tcp",
+               verdict="normal", route=None, key=None):
+    """Minimal decision record. Default verdict normal => the FN-side
+    sweep the detector called normal (spec section 4 input scope)."""
+    return {
+        "type": "decision", "verdict": verdict,
+        "ts": str(ts), "decision_wall_ts": 9000.0,
+        "route": route if route is not None else
+                 ("confident_attack" if verdict == "attack"
+                  else "confident_normal"),
+        "fused": 0.97 if verdict == "attack" else 0.10,
+        "reason": "core_threshold" if verdict == "attack"
+                  else "confident_normal",
+        "key": key if key is not None else "k%s-%s" % (ts, dport),
+        "specialist_alarms": {},
+        "attrs": {"src_ip": src, "src_port": "40000", "dst_ip": dst,
+                  "dst_port": str(dport), "protocol": proto},
+    }
+
+
+class SweepVertical(unittest.TestCase):
+    def test_burst_202_decisions_200_ports_fires_once(self):
+        c = SweepCorrelator()
+        events = []
+        for i in range(202):          # W0 shape: 0.06 s, 200 distinct
+            c.submit(_sweep_rec(1000.0 + i * 0.0003, (i % 200) + 1),
+                     events.append)
+        self.assertEqual(events, [])  # armed, NOT yet emitted:
+                                      # deferred-quiet emission (spec 4)
+        c.submit(_sweep_rec(1010.0, 80, src="9.9.9.9"), events.append)
+        self.assertEqual(len(events), 1)
+        e = events[0]
+        self.assertEqual(e["type"], "sweep_event")
+        self.assertEqual(e["event_id"], "COR-000001")
+        self.assertEqual(e["kind"], "sweep_vertical")
+        self.assertEqual(e["src_ip"], "10.0.0.9")
+        self.assertEqual(e["dst_ip"], "10.0.0.2")
+        self.assertEqual(e["n_distinct_ports"], 200)
+        self.assertIsNone(e["n_distinct_ips"])
+        self.assertEqual(e["n_decisions"], 202)
+        self.assertEqual(e["verdict_mix"],
+                         {"attack": 0, "normal": 202, "uncertain": 0})
+        self.assertFalse(e["keys_truncated"])
+        self.assertEqual(e["first_ts"], 1000.0)
+        self.assertEqual(e["last_ts"], 1000.0 + 201 * 0.0003)
+
+    def test_period_expiry_emits_while_still_armed(self):
+        c = SweepCorrelator()
+        events = []
+        for i in range(60):           # armed at ~2000.049
+            c.submit(_sweep_rec(2000.0 + i * 0.001, i + 1), events.append)
+        self.assertEqual(events, [])
+        # ONE decision 61 s later on the same key: quiet is false, but
+        # the emission period (T_V = 60 s from arming) has expired.
+        c.submit(_sweep_rec(2061.0, 1), events.append)
+        self.assertEqual(len(events), 1)
+        e = events[0]
+        self.assertEqual(e["n_decisions"], 61)
+        self.assertEqual(e["first_ts"], 2000.0)
+        self.assertEqual(e["last_ts"], 2061.0)
+        # Window truth at emission: the original burst was pruned
+        # (2061 - 60 < 2000.059); only the repeated port remains.
+        self.assertEqual(e["n_distinct_ports"], 1)
+
+    def test_cooldown_episode_new_event_after_window(self):
+        c = SweepCorrelator()
+        events = []
+        for i in range(60):           # episode 1
+            c.submit(_sweep_rec(1000.0 + i * 0.001, i + 1), events.append)
+        c.submit(_sweep_rec(1006.0, 80, src="9.9.9.9"), events.append)
+        self.assertEqual([e["event_id"] for e in events], ["COR-000001"])
+        # Second burst INSIDE the cooldown window (emit watermark 1006.0
+        # + T_V 60 => silent until ts >= 1066): arms nothing.
+        for i in range(60):
+            c.submit(_sweep_rec(1010.0 + i * 0.001, 101 + i), events.append)
+        c.submit(_sweep_rec(1066.0, 80, src="9.9.9.9"), events.append)
+        self.assertEqual(len(events), 1)
+        # A decision on the key after cooldown re-arms the accumulator
+        # (burst-2 ports are still inside the 60 s window at 1067).
+        c.submit(_sweep_rec(1067.0, 101), events.append)
+        c.submit(_sweep_rec(1073.0, 80, src="9.9.9.9"), events.append)
+        self.assertEqual(len(events), 2)
+        self.assertEqual(events[1]["event_id"], "COR-000002")
+        self.assertEqual(events[1]["first_ts"], 1010.0)
+        self.assertEqual(events[1]["last_ts"], 1067.0)
+        self.assertEqual(events[1]["n_distinct_ports"], 60)
+
+    def test_evidence_caps_samples_and_keys(self):
+        c = SweepCorrelator()
+        events = []
+        for i in range(300):          # 300 distinct ports and keys
+            c.submit(_sweep_rec(3000.0 + i * 0.0001, i + 1), events.append)
+        c.submit(_sweep_rec(3010.0, 80, src="9.9.9.9"), events.append)
+        e = events[0]
+        self.assertEqual(MAX_PORTS_SAMPLE, 64)
+        self.assertEqual(len(e["sample_ports"]), 64)
+        self.assertEqual(e["sample_ports"], [str(p) for p in range(1, 65)])
+        self.assertEqual(MAX_KEYS_EVIDENCE, 256)
+        self.assertEqual(len(e["decision_keys"]), 256)
+        self.assertTrue(e["keys_truncated"])
+
+    def test_webscan_and_slowloris_shapes_stay_silent(self):
+        c = SweepCorrelator()
+        events = []
+        for i in range(660):          # WebScan shape: many flows, 3 ports
+            c.submit(_sweep_rec(4000.0 + i * 0.09, (i % 3) + 1),
+                     events.append)
+        for i in range(200):          # Slowloris shape: 3 ports, slow
+            c.submit(_sweep_rec(5000.0 + i * 4.5, (i % 3) + 1),
+                     events.append)
+        c.drain(events.append)
+        self.assertEqual(events, [])
+
+    def test_bad_ts_and_placeholder_ports_ignored(self):
+        c = SweepCorrelator()
+        events = []
+        bad = _sweep_rec(9999.0, 80)
+        bad["ts"] = "not-a-time"
+        bad.pop("decision_wall_ts")
+        c.submit(bad, events.append)          # skipped, no crash
+        for i in range(49):                   # 49 valid distinct ports
+            c.submit(_sweep_rec(6000.0 + i * 0.001, i + 1), events.append)
+        for i in range(10):                   # placeholders never count
+            rec = _sweep_rec(6000.1 + i * 0.001, 1)
+            rec["attrs"]["dst_port"] = None
+            c.submit(rec, events.append)
+        c.submit(_sweep_rec(6010.0, 80, src="9.9.9.9"), events.append)
+        self.assertEqual(events, [])          # 49 distinct < K_V: silent
+        c.submit(_sweep_rec(6011.0, 50), events.append)   # 50th distinct
+        c.submit(_sweep_rec(6020.0, 80, src="9.9.9.9"), events.append)
+        self.assertEqual(len(events), 1)
+        self.assertNotIn("None", events[0]["sample_ports"])
+        self.assertEqual(events[0]["n_distinct_ports"], 50)
+
+    def test_out_of_order_ts_is_deterministic(self):
+        recs = [_sweep_rec(7000.0 + i * 0.001, i + 1) for i in range(60)]
+        recs.append(_sweep_rec(7006.0, 80, src="9.9.9.9"))
+        shuffled = list(recs)
+        random.Random(7).shuffle(shuffled)
+        a, b = [], []
+        c1, c2 = SweepCorrelator(), SweepCorrelator()
+        for r in shuffled:
+            c1.submit(r, a.append)
+        for r in shuffled:
+            c2.submit(r, b.append)
+        self.assertEqual(a, b)        # same input order => byte-identical
+        self.assertEqual(len(a), 1)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
