@@ -1,0 +1,14 @@
+[Unit]
+Description=V1.9 NIDS - D28 weighted fusion, live inline (user service)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment="PYTHONPATH=/home/ahmed/Documents/myProject/MazeGame/test 10/product/v1.9"
+ExecStart=/usr/bin/python3 -m nids.cli live -i wlp0s20f3 --eve /var/log/suricata/eve.json --out "/home/ahmed/Documents/myProject/MazeGame/test 10/product/v1.9/out/live_runs/service"
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

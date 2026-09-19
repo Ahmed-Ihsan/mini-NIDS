@@ -1,0 +1,204 @@
+{
+  "version": "V1.9",
+  "manifest_schema": 1,
+  "status": "released",
+  "generated_utc": "2026-09-17T21:22:41Z",
+  "immutable_artifacts": {
+    "live_trial.pkl": {
+      "state": "promoted",
+      "research_path": "v18-live-trial/out/models/live_trial.pkl",
+      "expected_sha256_research": "ea10661acbc6718b6b65cdf6f313caef1bbb5e45e5d1fdc0334ab33e59c9140d",
+      "promoted_path": "product/v1.9/models/live_trial.pkl",
+      "promoted_sha256": "ea10661acbc6718b6b65cdf6f313caef1bbb5e45e5d1fdc0334ab33e59c9140d"
+    },
+    "d28_fusion.json": {
+      "state": "promoted",
+      "research_path": "v20-weighted-fusion/out/d28_fusion.json",
+      "expected_sha256_research": "0553b3fae1968bc919acffeb47c0a27565b397814f54238051ea5bfb58204873",
+      "promoted_path": "product/v1.9/models/d28_fusion.json",
+      "promoted_sha256": "0553b3fae1968bc919acffeb47c0a27565b397814f54238051ea5bfb58204873"
+    },
+    "feature_contract.json": {
+      "state": "defined",
+      "path": "models/feature_contract.json",
+      "sha256": "2b1f8d61ea2afbdaa31c4e30c9db9993a389db1ff200783463af052fdd7beb60",
+      "contract_id": "v1",
+      "feature_count": 59,
+      "source_payload_sha256": "ea10661acbc6718b6b65cdf6f313caef1bbb5e45e5d1fdc0334ab33e59c9140d"
+    }
+  },
+  "runtime_sources": {
+    "rule": "see PRODUCT_CONTRACTS.md \u00a74 (provenance headers; SHAs recorded at extraction, verified release-blocking)",
+    "files": {
+      "product/v1.9/nids/fusion.py": {
+        "sha256": "a2f41dc53d8f9b409a9d022515dd1b6645b24c3172bad2a74c7aeb2743c9b4fb",
+        "state": "extracted",
+        "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
+      },
+      "product/v1.9/nids/features.py": {
+        "sha256": "26e1ce276eb652dbc21f9c2f2040c02f33103e44463765c60f6d40cf7f8a1f74",
+        "state": "extracted",
+        "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
+      },
+      "product/v1.9/nids/scoring.py": {
+        "sha256": "fdc7f2914ff384abbe5a04315ae15b99f38c21babba84b0a4d59e0dba1bb3245",
+        "state": "extracted",
+        "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
+      },
+      "product/v1.9/nids/flow.py": {
+        "sha256": "62660fda647add39a28cd8c401cfb26c76fcb26d31486d7d503aa2fef1341e88",
+        "state": "extracted",
+        "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
+      },
+      "product/v1.9/nids/capture.py": {
+        "sha256": "ce041c391e6d38b2ee510d39567dca2b1500151cab07b12b5748abe675191654",
+        "state": "extracted",
+        "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
+      },
+      "product/v1.9/nids/alerts.py": {
+        "sha256": "ba38b9e0af03f9adaa1b35355fcd6b0c5330aa466ed4b6c396410f6ae331e961",
+        "state": "extracted",
+        "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
+      },
+      "product/v1.9/nids/runtime.py": {
+        "sha256": "668050e3fd4b4bd2253d83a7bb07b346a242ad25d4bc6547c064922b288420da",
+        "state": "extracted",
+        "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
+      },
+      "product/v1.9/nids/integrity.py": {
+        "sha256": "f4bcfdea1b5efe416fec06dfc71cffe8356ac57c5ab9402732cc7699e376ae30",
+        "state": "extracted",
+        "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
+      },
+      "product/v1.9/nids/health.py": {
+        "sha256": "0e205db55c4741f11801ff47857c196507c939e115ff6a67b904d1eafb3553ae",
+        "state": "extracted",
+        "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
+      },
+      "product/v1.9/nids/cli.py": {
+        "sha256": "6798d75b227462e34f5fdc9a638a7761376e38ea1e882ce94a9f81d8eaea0cfd",
+        "state": "extracted",
+        "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
+      },
+      "product/v1.9/nids/aggregation.py": {
+        "sha256": "fe688e067f0195197a2351a90555b7cad0f55b2d60a79428bfb74d56a2336663",
+        "state": "extracted",
+        "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
+      }
+    },
+    "baseline_commit": "66b3228addabecccf828e79f4517cdbd06252aac"
+  },
+  "config_schema": {
+    "version": "v1",
+    "path": "config/config.schema.json",
+    "sha256": "d921b10a570c4a5b5ca901967e182319370ca3a431fc2dd08758c134f45493f9",
+    "operational_keys_only": true,
+    "forbidden_categories_rejected": true
+  },
+  "decision_log_schema": {
+    "version": "v1",
+    "defined_in": "PRODUCT_CONTRACTS.md \u00a71"
+  },
+  "health_status_schema": {
+    "version": "v1",
+    "defined_in": "PRODUCT_CONTRACTS.md \u00a72",
+    "states": [
+      "healthy",
+      "degraded",
+      "failed"
+    ]
+  },
+  "dependency_lock_hash": "e575b1fc990fc72881a82a3bd4b94a90243274b45e7a7979755616900cd9891e",
+  "dependency_lock_note": "populated at the dependency-configuration step; never before",
+  "evidence": {
+    "note": "research evidence references only \u2014 never runtime configuration, never runtime limits",
+    "v18_acceptance": {
+      "source": "v20-weighted-fusion/out/fusion_gate.json",
+      "sha256": "e2bd3205a78f870d6a8eb7aa20ad3247387870d210b06a30eb49b015837e71c8",
+      "verdict": "PASS"
+    },
+    "algorithmic_parity": {
+      "gate": "G4/P9 + parity-golden (tests/test_parity_golden.py)",
+      "status": "PASS",
+      "recorded_utc": "2026-09-17T20:52:42Z",
+      "p9_fit_sorted": {
+        "max_abs_delta": 0.0,
+        "tolerance": 1e-09,
+        "members": [
+          "lof",
+          "gmm_5",
+          "gmm_50",
+          "gmm_10",
+          "multimodz"
+        ],
+        "note": "bitwise under the v18-identical full-matrix batch composition"
+      },
+      "parity_golden": {
+        "fixture": "v20 S2 (6659 flows, sha-pinned)",
+        "max_abs_delta_percentiles": 1.11e-16,
+        "max_abs_delta_fused": 1.11e-16,
+        "verdict_columns": "exact (core_alert/multimodz_alarm/alert)"
+      },
+      "step5_note": "first P9 run FAILED at 1.14e-9 (lof) \u2014 root-caused to test batch-composition measurement error (fit-subsample vs v18 full-matrix scoring), product code was bitwise-exact; test corrected and documented, runtime code unchanged"
+    },
+    "artifact_parity": {
+      "gate": "Concept B (research sha == promoted sha == V1.8 record)",
+      "status": "PASS",
+      "recorded_utc": "2026-09-17T20:58:23Z",
+      "promoted_runtime_check": "D28Scorer loaded from product/v1.9/models (no symlinks); S2 golden: pct/fused max|d|=1.11e-16, verdicts exact"
+    },
+    "dependencies": {
+      "requirements": "product/v1.9/requirements.txt",
+      "status": "PASS"
+    },
+    "release_gate_run": {
+      "recorded_utc": "2026-09-17T21:45:07Z",
+      "integrity_p1_p8_p13": "PASS",
+      "algorithmic_parity_p9_golden": "PASS",
+      "runtime_gates_p10_p18": "PASS",
+      "overall": "PASS",
+      "deferred": {
+        "G6_clean_machine": "Step 12",
+        "G6_user_service_capability": "PASS (recorded Step 10)",
+        "release_review": "Step 14"
+      }
+    },
+    "clean_machine_install": {
+      "status": "PASS",
+      "recorded_utc": "2026-09-17T22:16:04Z",
+      "environment": "fresh python3.14.7 venv (isolated site-packages; user-site invisible)",
+      "installed_from": "product/v1.9/requirements.txt (exact pins + resolved transitives)",
+      "isolation_proof": "research-only packages (pandas, rrcf) NOT importable in the venv",
+      "gates_in_venv": {
+        "integrity_P1_P8_P13": "PASS (15 checks)",
+        "cli_verify_exit": 0,
+        "doctor": "healthy / ready (exit 0)"
+      },
+      "notes": "same host/OS/python-minor \u2014 clean-machine scope is the package environment; one transient PyPI stall on the first attempt, resolved on retry (slow-network environment)"
+    },
+    "clean_machine_runtime_capture": {
+      "status": "PASS",
+      "recorded_utc": "2026-09-17T22:28:19Z",
+      "environment": "the Step 12 clean venv (+ declared test-scope pandas 3.0.5, tests/requirements-tests.txt \u2014 never imported by nids/ runtime)",
+      "parity_gate_in_clean_env": "PASS (P9 bitwise + golden 1.11e-16)",
+      "replay_in_clean_env": "PASS (smoke twin, 100 flows, degraded-teacher escalation, audit-only update denial)",
+      "live_capture_in_clean_env": "PASS (wlp0s20f3, 997 pkts -> 76 flows [63 normal / 13 uncertain], p99 4.42ms, teacher live, clean SIGINT exit 0)"
+    },
+    "release_certification": {
+      "certified_utc": "2026-09-17T22:38:02Z",
+      "head": "c8f8421",
+      "tree_clean": true,
+      "integrity": "PASS",
+      "parity": "PASS",
+      "runtime_gates": "PASS",
+      "verdict": "PASS"
+    }
+  },
+  "provenance": {
+    "baseline_commit": "66b3228addabecccf828e79f4517cdbd06252aac",
+    "provenance_commit": "b92dde2",
+    "scaffold_commit": "d59a636",
+    "research_tree": "read-only after baseline (execution contract rule 1)",
+    "v14_pcap_sidecar": "provenance/v14-organic-captures.json"
+  }
+}

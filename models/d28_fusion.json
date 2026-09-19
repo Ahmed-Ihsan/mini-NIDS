@@ -1,0 +1,93 @@
+{
+  "version": "V1.8",
+  "decision": "D28",
+  "weights": {
+    "lof": 0.35,
+    "gmm_5": 0.25,
+    "gmm_50": 0.2,
+    "gmm_10": 0.2
+  },
+  "fusion": "weighted mean of ECDF percentiles (D17 scale), accumulation order lof, gmm_5, gmm_50, gmm_10",
+  "tau_deployed": 0.99,
+  "tau_norm": 0.95,
+  "ood_cut": 0.05,
+  "dispersion": "reported, not gated (the D18 disp threshold was calibrated for the 5-pool scale; re-pin deferred)",
+  "specialists": {
+    "multimodz": {
+      "status": "pinned",
+      "target_class": "SqlInjection",
+      "tau": 0.9920124251164855,
+      "tau_rule": "ceil(n_fit*(1-0.008))/n_fit = ceil(4507*0.992)/4507",
+      "fit_flag_rate_at_tau": 0.007988,
+      "fpr_profile_source": "measured substrate FPR @0.99 in v19 (S1/S2/S3): [0.0081, 0.0081, 0.0082] \u2014 the pinned 0.8% profile"
+    },
+    "rrcf_native": {
+      "status": "disabled",
+      "target_class": "DoS-Slowloris",
+      "gate": {
+        "metric": "auroc",
+        "threshold": 0.9,
+        "scenario": "S4",
+        "note": "conditional on a denser Slowloris capture (hundreds of flows; n=7 today)",
+        "capture_command": "sudo -g wireshark -u ahmed python3 capture-tools/capture_attack.py --durations DoS-Slowloris=60"
+      },
+      "reported_today": "rrcf_native AUROC (attack vs substrate) is measured per scenario in scenarios/*/report.json \u2014 reported, never gated, until S4 lands"
+    }
+  },
+  "frozen_models": {
+    "path": "/home/ahmed/Documents/myProject/MazeGame/test 10/v18-live-trial/out/models/live_trial.pkl",
+    "sha256": "ea10661acbc6718b6b65cdf6f313caef1bbb5e45e5d1fdc0334ab33e59c9140d"
+  },
+  "pool_integrity": {
+    "frozen_pool_size": 32,
+    "members_used": [
+      "lof",
+      "gmm_5",
+      "gmm_50",
+      "gmm_10",
+      "multimodz",
+      "rrcf_native"
+    ],
+    "all_in_frozen_pool": true,
+    "features_pinned": 59,
+    "ecdf_source": "payload fit_sorted (frozen; NO recalibration \u2014 D6 amendment is a separate future decision)",
+    "fit": "no new fit: states rebuilt per D16 seeds via zoo_detectors.fit_model on payload fit_X (v19/v13 chain convention)"
+  },
+  "fit": {
+    "n_fit": 4507,
+    "scaler": "payload scaler min/span (D19 refit on the organic hour)"
+  },
+  "legacy": {
+    "mean32_tau_att": 0.8248125138673176,
+    "note": "the dead D17 mean-of-32 fusion's threshold; kept for context, unused by D28 scoring"
+  },
+  "inputs": {
+    "scenarios": {
+      "S1": {
+        "mixed_pcap": "/home/ahmed/Documents/myProject/MazeGame/test 10/v19-injection-benchmark/out/scenarios/S1/mixed.pcap",
+        "mixed_pcap_sha256": "5e4e8d37a377e84453085cc70f5ad4d93684592fc06088a7eb6e2a5535be36b6",
+        "substrate_sha256": "f859c30fa0a588c1d9ad0a6b213424f4f8f4e2d2b16b0ba5a2b6f686b29db486",
+        "v19_flows_csv_sha256": "95086aeae8dd00d413fc290302e109a34d3c2e1582f01188222d1272eea14279",
+        "v19_scores_csv_sha256": "956f363f121734c31501d223bcd14bc3ab4b673541ef4fbe3ac5f0e1f2175432",
+        "injected_keys_total": 10536
+      },
+      "S2": {
+        "mixed_pcap": "/home/ahmed/Documents/myProject/MazeGame/test 10/v19-injection-benchmark/out/scenarios/S2/mixed.pcap",
+        "mixed_pcap_sha256": "c294630ae9da0c162aa92f5e158b0ece8b1cb50e403b3e86a7ee69c4be7651e0",
+        "substrate_sha256": "f859c30fa0a588c1d9ad0a6b213424f4f8f4e2d2b16b0ba5a2b6f686b29db486",
+        "v19_flows_csv_sha256": "57acd019ceda868433db9907fd295b7293ac5f359aedf1c357b038de58d60881",
+        "v19_scores_csv_sha256": "296155fb493e7108a8227ca34343040381529a8cb6d516eda6b3970b9bd22701",
+        "injected_keys_total": 196
+      },
+      "S3": {
+        "mixed_pcap": "/home/ahmed/Documents/myProject/MazeGame/test 10/v19-injection-benchmark/out/scenarios/S3/mixed.pcap",
+        "mixed_pcap_sha256": "0c1e7c66548b4323c2e3ca4f5653afd92e8790ee62d096718d7973ad8fe64ca4",
+        "substrate_sha256": "f859c30fa0a588c1d9ad0a6b213424f4f8f4e2d2b16b0ba5a2b6f686b29db486",
+        "v19_flows_csv_sha256": "520b15bb01028b9732907dc54fdf9686d11792c50228dffe1eb6080fcd83bb7b",
+        "v19_scores_csv_sha256": "8e9aab9f4967321e9a1eb33540014f62a18e1e237dbeda4f2a5c3dc41706795b",
+        "injected_keys_total": 7
+      }
+    },
+    "preview_reference": "/home/ahmed/Documents/myProject/MazeGame/test 10/v19-injection-benchmark/out/fusion_preview.json"
+  }
+}

@@ -1,0 +1,16 @@
+# V1.9 product dependencies — pinned to the versions the validated V1.8/D28
+# behavior was measured with (owner machine, Python 3.14). Exact pins: the
+# D28 ECDFs/verdicts are float-sensitive and sklearn-version-sensitive
+# (P9/P13 gates enforce installed == pinned).
+#
+# Direct product imports only (nids/):
+#   numpy        — scoring/features/runtime math
+#   scikit-learn — LocalOutlierFactor + GaussianMixture (D16 detector math)
+#   scapy        — PcapReader (replay + live stream parsing)
+#   cicflowmeter — FlowSession flow extraction (0.5.0 pinned: known-good;
+#                  the product uses FlowSession directly, V0.1 path)
+# Transitive deps (scipy, joblib, threadpoolctl…) resolve from these pins.
+numpy==2.5.2
+scikit-learn==1.9.0
+scapy==2.7.0
+cicflowmeter==0.5.0

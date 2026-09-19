@@ -1,0 +1,66 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "V1.9 product operational configuration schema",
+  "version": "v1",
+  "description": "Operational configuration ONLY. Detection configuration (weights, thresholds, feature ordering, model identity) lives exclusively in the promoted immutable artifacts (d28_fusion.json, live_trial payload, feature_contract.json) and is verified against PRODUCT_MANIFEST — never configured here. Validated performance budgets are evidence (PRODUCT_MANIFEST.evidence), never runtime configuration.",
+  "x-forbidden-categories": [
+    "thresholds",
+    "fusion weights",
+    "model selection",
+    "feature ordering",
+    "model hashes",
+    "D28 algorithm parameters",
+    "validated acceptance/performance budgets",
+    "training/retraining parameters",
+    "update/promotion controls"
+  ],
+  "type": "object",
+  "properties": {
+    "interface": {
+      "type": "string",
+      "description": "capture interface for live mode, e.g. wlp0s20f3 (single interface; multi-interface out of scope)"
+    },
+    "pcap_stream": {
+      "type": ["string", "null"],
+      "description": "optional FIFO path replacing dumpcap (D21 unprivileged producer); null = dumpcap on interface"
+    },
+    "eve_path": {
+      "type": "string",
+      "description": "Suricata eve.json path tailed by the live teacher (D20)"
+    },
+    "out_dir": {
+      "type": "string",
+      "description": "runtime output directory for decisions.jsonl / loop_events.jsonl / live_report.json"
+    },
+    "logging": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "rotation": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "max_bytes": {"type": "integer", "minimum": 1},
+            "keep_files": {"type": "integer", "minimum": 1}
+          }
+        },
+        "retention_days": {"type": "integer", "minimum": 1}
+      }
+    },
+    "alert_sink": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["jsonl"],
+          "description": "V1.9 supports the jsonl evidence sink only; syslog/SIEM are out of scope"
+        },
+        "path": {"type": "string"}
+      },
+      "required": ["kind"]
+    }
+  },
+  "additionalProperties": false,
+  "required": ["interface", "out_dir"]
+}

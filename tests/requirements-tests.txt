@@ -1,0 +1,4 @@
+# V1.9 TEST-SCOPE dependencies (never imported by nids/ runtime).
+# The product lock is requirements.txt; these are needed only to RUN the
+# release gate tests (parity fixtures use pandas for CSV + rank math).
+pandas==3.0.5
