@@ -197,6 +197,20 @@
       "parity": "PASS",
       "runtime_gates": "PASS",
       "verdict": "PASS"
+    },
+    "environment_restoration_2026-09-19": {
+      "status": "RESOLVED",
+      "recorded_utc": "2026-09-19T14:02:12Z",
+      "incident": "P13 FAIL on owner machine: installed numpy 2.1.3 / scikit-learn 1.6.1 != pins 2.5.2 / 1.9.0 (Python 3.13.5, shared anaconda base env). Requirements.txt, dependency_lock_hash and all gates were left untouched.",
+      "drift_impact_measured": "parity-golden FAIL under the drifted env: P9 fit_sorted [lof] max|d|=3.72e+09; percentiles max|d|<=0.146; fused_core max|d|=0.0291 — BUT verdict columns exact on the S2 golden corpus (6659 rows), rowwise path 0 mismatches (50 sampled). No decision flipped on any measured corpus.",
+      "decision": "owner-approved: restore the validated environment by installing the exact pins (wheels cp313: numpy-2.5.2, scikit-learn-1.9.0; scipy resolved to 1.18.1) — re-pinning around a failing gate was rejected (never weaken a gate).",
+      "post_restore": {
+        "parity_gate": "PASS bitwise (P9 max|d|=0 all 5 members; percentiles/fused 1.11e-16 == recorded evidence; verdict columns exact; rowwise 0 mismatches)",
+        "integrity": "PASS (15 checks, incl. both P13 sub-checks)",
+        "tests": "pytest 38/38 PASS",
+        "step2_evaluation_rerun": "S1-S3 re-measured under the restored env: byte-identical to the committed Step 2 report (0 differences across every metric; tree stayed clean)"
+      },
+      "side_effects": "outside product scope: shared anaconda env research-only packages numba 0.61.0 (requires numpy<2.2) and sklearn-compat 0.1.3 (requires scikit-learn<1.7) now report pip conflicts; product deps are requirements.txt only"
     }
   },
   "provenance": {
