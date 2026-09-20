@@ -183,6 +183,14 @@ class SweepCorrelator:
             emit(self._record(sk, kind))
             sk.cooldown_until = ts + sk.window  # event-time from emit
             sk.reset_episode()
+        if sk.armed_since is None and sk.first_ts is not None \
+                and ts - sk.first_ts > sk.window:
+            # Unarmed accumulator gone stale: its span exceeded the
+            # window without ever crossing the threshold — reset so a
+            # later burst arms into a fresh episode instead of
+            # inheriting ancient evidence (and pushing that episode's
+            # keys past the evidence cap).
+            sk.reset_episode()
         sk.prune(ts - sk.window)
         sk.observe(ts, val, rec)
         if sk.armed_since is None and len(sk.vals) >= sk.threshold and (

@@ -182,6 +182,24 @@ class SweepVertical(unittest.TestCase):
         self.assertEqual(e["first_ts"], 1000.0)
         self.assertEqual(e["last_ts"], 1000.0 + 59 * 0.001)
 
+    def test_unarmed_stale_accumulator_never_pollutes_a_burst(self):
+        # An unarmed key's evidence pool must not grow forever: if its
+        # span exceeds the window without ever crossing the threshold,
+        # it resets, so a later burst arms into a FRESH episode
+        # (measured S1 case: a 24-min-old pool swallowed the W7 burst
+        # and pushed its keys past the 256-key evidence cap).
+        c = SweepCorrelator()
+        events = []
+        c.submit(_sweep_rec(100.0, 443), events.append)   # lone early
+        for i in range(60):           # burst 15 min later
+            c.submit(_sweep_rec(1000.0 + i * 0.001, i + 1), events.append)
+        c.submit(_sweep_rec(1010.0, 1), events.append)    # quiet trigger
+        self.assertEqual(len(events), 1)
+        e = events[0]
+        self.assertEqual(e["first_ts"], 1000.0)   # burst only, no relic
+        self.assertEqual(e["n_decisions"], 60)
+        self.assertEqual(e["n_distinct_ports"], 60)
+
     def test_out_of_order_ts_is_deterministic(self):
         recs = [_sweep_rec(7000.0 + i * 0.001, i + 1) for i in range(60)]
         recs.append(_sweep_rec(7006.0, 1))
