@@ -25,6 +25,7 @@ Provenance
 #           Spec: docs/superpowers/specs/2026-09-19-temporal-correlation-design.md
 #           Schema: PRODUCT_CONTRACTS.md section 7.
 """
+import heapq
 import json
 import threading
 from collections import deque
@@ -80,10 +81,10 @@ class _SweepKey:
             self.vals.add(val)
             if len(self.samples) < MAX_PORTS_SAMPLE:
                 self.samples.append(val)
-        if self.first_ts is None:
-            self.first_ts = ts
+        if self.first_ts is None or ts < self.first_ts:
+            self.first_ts = ts     # episode truth: earliest decision
         if self.last_ts is None or ts > self.last_ts:
-            self.last_ts = ts
+            self.last_ts = ts      # episode truth: latest decision
         self.n_decisions += 1
         if rec.get("verdict") == "attack":
             self.verdict_mix["attack"] += 1
@@ -146,6 +147,9 @@ class SweepCorrelator:
         self.runtime_version = str(runtime_version)
         self._vert = {}      # (src, dst, proto) -> _SweepKey
         self._horiz = {}     # (src,) -> _SweepKey
+        self._due = []       # heap of (due_ts, kind, keyid, armed_since):
+                             # armed keys awaiting proof of quiet/period
+                             # in event time (live-mode liveness)
         self._seq = 0
 
     def submit(self, rec, emit):
@@ -163,6 +167,7 @@ class SweepCorrelator:
         self._feed(emit, self._horiz, "sweep_horizontal",
                    (src,), T_H_S, K_H, ts, dst, rec,
                    {"src_ip": src, "dst_ip": None, "protocol": None})
+        self._emit_due(emit, ts)
 
     def _feed(self, emit, table, kind, keyid, window_s, threshold, ts,
               val, rec, meta):
@@ -196,6 +201,24 @@ class SweepCorrelator:
         if sk.armed_since is None and len(sk.vals) >= sk.threshold and (
                 sk.cooldown_until is None or ts >= sk.cooldown_until):
             sk.armed_since = ts
+            heapq.heappush(self._due,
+                           (min(sk.last_ts + QUIET_S,
+                                sk.armed_since + sk.window),
+                            kind, keyid, ts))
+
+    def _emit_due(self, emit, ts):
+        """Pop armed keys whose quiet/period is proven by ANY decision
+        at event time ts (live-mode liveness; stale entries — keys
+        emitted/reset/re-armed since — are skipped by identity)."""
+        while self._due and self._due[0][0] <= ts:
+            _, kind, keyid, since = heapq.heappop(self._due)
+            table = self._vert if kind == "sweep_vertical" else self._horiz
+            sk = table.get(keyid)
+            if sk is None or sk.armed_since != since:
+                continue
+            emit(self._record(sk, kind))
+            sk.cooldown_until = ts + sk.window  # event-time from emit
+            sk.reset_episode()
 
     def _record(self, sk, kind):
         self._seq += 1
@@ -222,7 +245,7 @@ class SweepCorrelator:
     def drain(self, emit):
         """End-of-run flush: every still-armed key emits (end_of_run
         semantics, mirroring the aggregator's stop_flush). Idempotent:
-        armed state is cleared on emit."""
+        armed state and the due heap are cleared on emit."""
         for table, kind in ((self._vert, "sweep_vertical"),
                             (self._horiz, "sweep_horizontal")):
             for sk in table.values():
@@ -230,6 +253,7 @@ class SweepCorrelator:
                     emit(self._record(sk, kind))
                     sk.cooldown_until = None
                     sk.reset_episode()
+        self._due = []
 
 
 class CorrelationChannel:

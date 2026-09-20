@@ -433,6 +433,8 @@ def evaluate_run(run_dir, scenario, tol=DEFAULT_TOL_S, baseline=None):
     # (a pre-Step-3 run must still match its Step 2 values).
     if baseline is not None:
         report["regression_drift"] = check_regression(report, baseline)
+        if report["regression_drift"]:
+            report["regression_failed"] = True
     if (run_dir / "correlation.jsonl").is_file():
         report["correlation"] = corr
     else:
@@ -477,6 +479,8 @@ def run_evaluation(fixtures_root, scenarios, out_dir, tol=DEFAULT_TOL_S,
             json.dumps(rep, indent=2) + "\n")
         merged["scenarios"][name] = rep
     merged["all_fixtures_verified"] = all_ok
+    merged["regression_failed"] = any(
+        r.get("regression_failed") for r in merged["scenarios"].values())
     (out_dir / "evaluation_report.json").write_text(
         json.dumps(merged, indent=2) + "\n")
     return merged

@@ -182,6 +182,42 @@ class SweepVertical(unittest.TestCase):
         self.assertEqual(e["first_ts"], 1000.0)
         self.assertEqual(e["last_ts"], 1000.0 + 59 * 0.001)
 
+    def test_armed_key_emits_on_foreign_key_decision_midrun(self):
+        # Live-mode liveness: an armed key must emit as soon as ANY
+        # decision proves its quiet (or its period) in event time —
+        # not only when its own key speaks again or at shutdown.
+        c = SweepCorrelator()
+        events = []
+        for i in range(60):
+            c.submit(_sweep_rec(1000.0 + i * 0.001, i + 1), events.append)
+        self.assertEqual(events, [])
+        c.submit(_sweep_rec(1010.0, 443, src="8.8.8.8"), events.append)
+        self.assertEqual(len(events), 1)      # mid-run, no drain
+        e = events[0]
+        self.assertEqual(e["n_distinct_ports"], 60)
+        self.assertEqual(e["n_decisions"], 60)
+
+    def test_future_stamped_stray_cannot_distort_episode_truth(self):
+        # A same-key decision stamped in the future of the burst must
+        # not erase the burst's span: first_ts/last_ts are the EPISODE
+        # truth (min/max over its decisions), never arrival order, so
+        # the join law always sees the real burst span. (The future
+        # stray also blocks a quiet claim — known activity at 1200 —
+        # so the episode emits at period/drain, not mid-run.)
+        c = SweepCorrelator()
+        events = []
+        c.submit(_sweep_rec(1200.0, 443), events.append)   # future stray
+        for i in range(60):
+            c.submit(_sweep_rec(1000.0 + i * 0.001, i + 1), events.append)
+        self.assertEqual(events, [])   # quiet not claimable: future activity
+        c.drain(events.append)
+        self.assertEqual(len(events), 1)
+        e = events[0]
+        self.assertEqual(e["first_ts"], 1000.0)
+        self.assertEqual(e["last_ts"], 1200.0)
+        self.assertEqual(e["n_distinct_ports"], 61)
+        self.assertEqual(e["n_decisions"], 61)
+
     def test_unarmed_stale_accumulator_never_pollutes_a_burst(self):
         # An unarmed key's evidence pool must not grow forever: if its
         # span exceeds the window without ever crossing the threshold,
@@ -489,19 +525,20 @@ class PipelineCorrelation(unittest.TestCase):
                      (Path(td) / "correlation.jsonl").read_text()
                      .splitlines()]
             self.assertEqual(lines[0]["type"], "sweep_event")
-            # end-of-run drain: evidence spans every decision on the key
-            # (60 sweep + 2 attacks + the same-key quiet driver)
+            # the 1008 driver PROVES quiet and emits the episode BEFORE
+            # joining it: evidence = 60 sweep + 2 attack decisions
             self.assertEqual(lines[0]["n_distinct_ports"], 61)
-            self.assertEqual(lines[0]["n_decisions"], 63)
+            self.assertEqual(lines[0]["n_decisions"], 62)
             self.assertEqual(lines[0]["first_ts"], 1000.0)
-            self.assertEqual(lines[0]["last_ts"], 1008.0)
+            self.assertEqual(lines[0]["last_ts"], 1005.5)
             incs = [json.loads(l) for l in
                     (Path(td) / "incidents.jsonl").read_text()
                     .splitlines()]
             self.assertEqual(len(incs), 1)   # closed end_of_run
-            # end_of_run incident closes happen BEFORE the channel drain
-            # (run_common_tail order is pinned): no event ids yet.
-            self.assertEqual(incs[0]["correlation"]["sweep_event_ids"], [])
+            # the sweep event emitted MID-RUN (quiet proven at 1008), so
+            # the incident — closed later — back-joins its id
+            self.assertEqual(incs[0]["correlation"]["sweep_event_ids"],
+                             ["COR-000001"])
             self.assertFalse(incs[0]["correlation"]["background_suspect"])
             dec = [json.loads(l) for l in
                    (Path(td) / "decisions.jsonl").read_text()
@@ -654,6 +691,63 @@ class EvaluateRunSections(unittest.TestCase):
             self.assertEqual(c["sweep_event_precision"], 1.0)
             self.assertEqual(c["tagged_incidents"], 0)
             self.assertIsNone(c["tag_precision"])
+
+    def test_regression_fails_the_scenario_and_the_cli(self):
+        # spec section 9: drift "fails the run loudly" — the scenario
+        # report carries regression_failed and the evaluation command's
+        # exit path must see it (a regressed detector cannot exit 0).
+        full = {"windows_total": 1, "incidents_total": 0,
+                "attack_verdict_decisions_total": 0,
+                "recall_decisions": 0.0, "recall_incidents": 0.0,
+                "recall_preservation": None, "incident_precision": None,
+                "incident_f1": None, "reduction_ratio": None,
+                "false_aggregation_count": 0,
+                "false_aggregation_rate": None,
+                "unmatched_incidents_count": 0, "matched_incidents": 0,
+                "avg_time_to_first_alert_s": None}
+        with tempfile.TemporaryDirectory() as td:
+            rd = self._run_dir(td)
+            clean = evaluate_run(rd, self.SC, baseline=dict(full))
+            self.assertNotIn("regression_failed", clean)
+            drifted = evaluate_run(rd, self.SC,
+                                   baseline=dict(full, windows_total=999))
+            self.assertTrue(drifted["regression_failed"])
+
+            import nids.evaluation as ev_mod
+            from nids.runtime import run_replay as _unused  # noqa: F401
+            orig_verify = ev_mod.verify_scenario_fixtures
+
+            def fake_replay(pcaps, run_dir, scorer, teacher=None):
+                run_dir = Path(run_dir)
+                run_dir.mkdir(parents=True, exist_ok=True)
+                (run_dir / "decisions.jsonl").write_text("")
+                (run_dir / "incidents.jsonl").write_text("")
+                (run_dir / "live_report.json").write_text("{}")
+
+            ev_mod.verify_scenario_fixtures = lambda *a, **k: (True, "")
+            sdir = Path(td) / "fx" / "scenarios" / "SX"
+            sdir.mkdir(parents=True)
+            (sdir / "scenario.json").write_text(json.dumps(self.SC))
+            (sdir / "mixed.pcap").write_bytes(b"")
+            import nids.runtime as rt_mod
+            orig_replay = rt_mod.run_replay
+            orig_base = ev_mod.PINNED_STEP2_BASELINES
+            rt_mod.run_replay = fake_replay
+            ev_mod.PINNED_STEP2_BASELINES = {
+                "SX": dict(full, windows_total=999)}
+            try:
+                merged = ev_mod.run_evaluation(
+                    Path(td) / "fx", ["SX"], Path(td) / "out",
+                    scorer=_StubScorer())
+            finally:
+                ev_mod.verify_scenario_fixtures = orig_verify
+                rt_mod.run_replay = orig_replay
+                ev_mod.PINNED_STEP2_BASELINES = orig_base
+            self.assertTrue(merged["regression_failed"])
+            self.assertTrue(
+                merged["scenarios"]["SX"]["regression_failed"])
+            # the CLI's exit law reads exactly these flags
+            self.assertFalse(merged["all_fixtures_verified"] is False)
 
     def test_regression_block_via_baseline(self):
         # Step 2 null rules for this synthetic run: 1 window, 0 attacks

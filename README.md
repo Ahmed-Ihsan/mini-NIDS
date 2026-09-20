@@ -83,8 +83,11 @@ OOD regardless of addressing), while bare closed-port scan probes
 (2-packet SYN/RST flows) flipped to 6894/6896 scored `normal` — the
 per-flow D28 detector does not see raw port-sweep behavior; the
 post-detection correlation channel (`nids/correlation.py`, schema in
-PRODUCT_CONTRACTS §7) recovers this volume additively — detector
-verdicts remain untouched; deep service probes and request floods
+PRODUCT_CONTRACTS §7) is designed to recover this volume additively —
+detector verdicts remain untouched (D27 acceptance for the channel is
+pending an owner-approved parameter/join amendment per spec §8; the
+measured record lives in `out/eval/evaluation_report.json`); deep
+service probes and request floods
 remained detected (92–99%). Real-interface
 FP/FN assessment therefore must cover both regimes.
 

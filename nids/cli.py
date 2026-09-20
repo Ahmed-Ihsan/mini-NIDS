@@ -94,9 +94,11 @@ def cmd_evaluate(args):
                            "incident_f1", "reduction_ratio",
                            "false_aggregation_count",
                            "false_aggregation_rate",
-                           "unmatched_incidents_count", "missed_windows")})
+                           "unmatched_incidents_count", "missed_windows",
+                           "regression_drift", "regression_failed")})
     print(json.dumps(summary, indent=2))
-    return 0 if rep["all_fixtures_verified"] else 1
+    return 0 if (rep["all_fixtures_verified"]
+                 and not rep.get("regression_failed")) else 1
 
 
 def cmd_refresh_manifest(args):
