@@ -56,7 +56,9 @@ class SweepVertical(unittest.TestCase):
                      events.append)
         self.assertEqual(events, [])  # armed, NOT yet emitted:
                                       # deferred-quiet emission (spec 4)
-        c.submit(_sweep_rec(1010.0, 80, src="9.9.9.9"), events.append)
+        # same-key decision 10 s later: quiet trigger (per-key event
+        # time) emits the completed episode BEFORE it joins
+        c.submit(_sweep_rec(1010.0, 1), events.append)
         self.assertEqual(len(events), 1)
         e = events[0]
         self.assertEqual(e["type"], "sweep_event")
@@ -81,45 +83,44 @@ class SweepVertical(unittest.TestCase):
         self.assertEqual(events, [])
         # ONE decision 61 s later on the same key: quiet is false, but
         # the emission period (T_V = 60 s from arming) has expired.
+        # The trigger runs BEFORE the decision joins/prunes, so the
+        # emitted episode carries its COMPLETE burst evidence.
         c.submit(_sweep_rec(2061.0, 1), events.append)
         self.assertEqual(len(events), 1)
         e = events[0]
-        self.assertEqual(e["n_decisions"], 61)
+        self.assertEqual(e["n_decisions"], 60)
         self.assertEqual(e["first_ts"], 2000.0)
-        self.assertEqual(e["last_ts"], 2061.0)
-        # Window truth at emission: the original burst was pruned
-        # (2061 - 60 < 2000.059); only the repeated port remains.
-        self.assertEqual(e["n_distinct_ports"], 1)
+        self.assertEqual(e["last_ts"], 2000.0 + 59 * 0.001)
+        self.assertEqual(e["n_distinct_ports"], 60)
 
     def test_cooldown_episode_new_event_after_window(self):
         c = SweepCorrelator()
         events = []
         for i in range(60):           # episode 1
             c.submit(_sweep_rec(1000.0 + i * 0.001, i + 1), events.append)
-        c.submit(_sweep_rec(1006.0, 80, src="9.9.9.9"), events.append)
+        c.submit(_sweep_rec(1006.0, 1), events.append)
         self.assertEqual([e["event_id"] for e in events], ["COR-000001"])
         # Second burst INSIDE the cooldown window (emit watermark 1006.0
         # + T_V 60 => silent until ts >= 1066): arms nothing.
         for i in range(60):
             c.submit(_sweep_rec(1010.0 + i * 0.001, 101 + i), events.append)
-        c.submit(_sweep_rec(1066.0, 80, src="9.9.9.9"), events.append)
+        c.submit(_sweep_rec(1066.0, 101), events.append)  # re-arms
         self.assertEqual(len(events), 1)
-        # A decision on the key after cooldown re-arms the accumulator
-        # (burst-2 ports are still inside the 60 s window at 1067).
-        c.submit(_sweep_rec(1067.0, 101), events.append)
-        c.submit(_sweep_rec(1073.0, 80, src="9.9.9.9"), events.append)
+        c.submit(_sweep_rec(1073.0, 102), events.append)  # quiet
         self.assertEqual(len(events), 2)
         self.assertEqual(events[1]["event_id"], "COR-000002")
-        self.assertEqual(events[1]["first_ts"], 1010.0)
-        self.assertEqual(events[1]["last_ts"], 1067.0)
-        self.assertEqual(events[1]["n_distinct_ports"], 60)
+        # episode 2 = the 1006 driver + burst2 + the 1066 re-arm
+        self.assertEqual(events[1]["first_ts"], 1006.0)
+        self.assertEqual(events[1]["last_ts"], 1066.0)
+        self.assertEqual(events[1]["n_decisions"], 62)
+        self.assertEqual(events[1]["n_distinct_ports"], 61)
 
     def test_evidence_caps_samples_and_keys(self):
         c = SweepCorrelator()
         events = []
         for i in range(300):          # 300 distinct ports and keys
             c.submit(_sweep_rec(3000.0 + i * 0.0001, i + 1), events.append)
-        c.submit(_sweep_rec(3010.0, 80, src="9.9.9.9"), events.append)
+        c.submit(_sweep_rec(3010.0, 1), events.append)
         e = events[0]
         self.assertEqual(MAX_PORTS_SAMPLE, 64)
         self.assertEqual(len(e["sample_ports"]), 64)
@@ -156,14 +157,34 @@ class SweepVertical(unittest.TestCase):
         c.submit(_sweep_rec(6010.0, 80, src="9.9.9.9"), events.append)
         self.assertEqual(events, [])          # 49 distinct < K_V: silent
         c.submit(_sweep_rec(6011.0, 50), events.append)   # 50th distinct
-        c.submit(_sweep_rec(6020.0, 80, src="9.9.9.9"), events.append)
+        c.submit(_sweep_rec(6020.0, 1), events.append)    # quiet
         self.assertEqual(len(events), 1)
         self.assertNotIn("None", events[0]["sample_ports"])
         self.assertEqual(events[0]["n_distinct_ports"], 50)
 
+    def test_late_burst_after_watermark_jump_still_fires(self):
+        # Measured S1 disorder (910 backward ts steps, median 147 s): a
+        # burst arriving LATE in file order, older than any global
+        # watermark, must still arm and emit its FULL evidence — the
+        # window and triggers live in the KEY's own event time, never
+        # in a global arrival-order watermark.
+        c = SweepCorrelator()
+        events = []
+        c.submit(_sweep_rec(1200.0, 443, src="8.8.8.8"), events.append)
+        for i in range(60):           # the burst, ts 1000, arrives late
+            c.submit(_sweep_rec(1000.0 + i * 0.001, i + 1), events.append)
+        self.assertEqual(events, [])  # armed, not yet emitted
+        c.submit(_sweep_rec(1010.0, 1), events.append)   # quiet trigger
+        self.assertEqual(len(events), 1)
+        e = events[0]
+        self.assertEqual(e["n_distinct_ports"], 60)
+        self.assertEqual(e["n_decisions"], 60)
+        self.assertEqual(e["first_ts"], 1000.0)
+        self.assertEqual(e["last_ts"], 1000.0 + 59 * 0.001)
+
     def test_out_of_order_ts_is_deterministic(self):
         recs = [_sweep_rec(7000.0 + i * 0.001, i + 1) for i in range(60)]
-        recs.append(_sweep_rec(7006.0, 80, src="9.9.9.9"))
+        recs.append(_sweep_rec(7006.0, 1))
         shuffled = list(recs)
         random.Random(7).shuffle(shuffled)
         a, b = [], []
@@ -172,6 +193,8 @@ class SweepVertical(unittest.TestCase):
             c1.submit(r, a.append)
         for r in shuffled:
             c2.submit(r, b.append)
+        c1.drain(a.append)
+        c2.drain(b.append)
         self.assertEqual(a, b)        # same input order => byte-identical
         self.assertEqual(len(a), 1)
 
@@ -184,7 +207,8 @@ class SweepHorizontal(unittest.TestCase):
             c.submit(_sweep_rec(100.0 + i * 0.001, 443,
                                 dst="10.1.0.%d" % (i + 1)), events.append)
         self.assertEqual(events, [])
-        c.submit(_sweep_rec(110.0, 443, src="9.9.9.9"), events.append)
+        c.submit(_sweep_rec(110.0, 443, src="10.0.0.9", dst="10.9.9.9"),
+                 events.append)
         self.assertEqual([e["kind"] for e in events], ["sweep_horizontal"])
         e = events[0]
         self.assertIsNone(e["dst_ip"])
@@ -201,7 +225,7 @@ class SweepHorizontal(unittest.TestCase):
         events = []
         for i in range(60):       # 60 ports, ONE dst: vertical only
             c.submit(_sweep_rec(200.0 + i * 0.001, 100 + i), events.append)
-        c.submit(_sweep_rec(210.0, 80, src="9.9.9.9"), events.append)
+        c.submit(_sweep_rec(210.0, 100), events.append)
         self.assertEqual([e["kind"] for e in events], ["sweep_vertical"])
 
     def test_horizontal_cooldown_episode(self):
@@ -210,16 +234,17 @@ class SweepHorizontal(unittest.TestCase):
         for i in range(60):
             c.submit(_sweep_rec(300.0 + i * 0.001, 443,
                                 dst="10.2.0.%d" % (i + 1)), events.append)
-        c.submit(_sweep_rec(306.0, 443, src="9.9.9.9"), events.append)
+        c.submit(_sweep_rec(306.0, 443, src="10.0.0.9", dst="10.9.9.9"),
+                 events.append)
         self.assertEqual(len(events), 1)
         for i in range(60):       # inside T_H cooldown: silent
             c.submit(_sweep_rec(310.0 + i * 0.001, 443,
                                 dst="10.3.0.%d" % (i + 1)), events.append)
-        c.submit(_sweep_rec(366.0, 443, src="9.9.9.9"), events.append)
-        self.assertEqual(len(events), 1)
-        c.submit(_sweep_rec(367.0, 443, dst="10.3.0.1"),
+        c.submit(_sweep_rec(366.0, 443, src="10.0.0.9", dst="10.3.0.1"),
                  events.append)   # after cooldown: re-arms
-        c.submit(_sweep_rec(373.0, 443, src="9.9.9.9"), events.append)
+        self.assertEqual(len(events), 1)
+        c.submit(_sweep_rec(373.0, 443, src="10.0.0.9", dst="10.9.9.9"),
+                 events.append)   # quiet
         self.assertEqual(len(events), 2)
         self.assertEqual(events[1]["kind"], "sweep_horizontal")
 
@@ -350,7 +375,7 @@ class BackgroundTagger(unittest.TestCase):
             for i in range(60):
                 ch.submit(_sweep_rec(1000.0 + i * 0.001, i + 1,
                                      src="10.0.0.9"))
-            ch.submit(_sweep_rec(1006.0, 80, src="9.9.9.9"))  # quiet emit
+            ch.submit(_sweep_rec(1006.0, 80, src="10.0.0.9"))
             hit = ch.enrich_incident(_incident("INC-000001", "g",
                                                src="10.0.0.9",
                                                first=999.5, last=1001.0))
@@ -389,7 +414,7 @@ class ChannelStopFlush(unittest.TestCase):
             ch = CorrelationChannel(p)
             for i in range(60):
                 ch.submit(_sweep_rec(1000.0 + i * 0.001, i + 1))
-            ch.submit(_sweep_rec(1006.0, 80, src="9.9.9.9"))
+            ch.submit(_sweep_rec(1006.0, 1))
             lines = [json.loads(l) for l in p.read_text().splitlines()]
             self.assertEqual(len(lines), 1)
             self.assertEqual(sorted(lines[0].keys()),

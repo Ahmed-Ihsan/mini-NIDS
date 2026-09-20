@@ -14,7 +14,11 @@ Provenance
 #           remain complete evidence streams. All window math is
 #           event-time on decision ts; wall-clock is never a source of
 #           truth; per-decision work is O(1) amortized (deque prune +
-#           set insert). Thread-free by design: decision submits run
+#           set insert). Window and emission triggers run in the KEY's
+#           OWN event time (per-key quiet/period), never a global
+#           arrival-order watermark: measured replay files carry large
+#           backward ts jumps that would prune a late burst before it
+#           could arm. Thread-free by design: decision submits run
 #           under the channel's lock; incident closes run under the
 #           AGGREGATOR's lock and reach the channel only through
 #           enrich_incident (lock order: aggregator -> channel).
@@ -41,16 +45,18 @@ MAX_PORTS_SAMPLE = 64      # sample cap on the counted dimension
 
 
 class _SweepKey:
-    """One sweep-tracking key. Event-time only: a sliding window of
-    (ts, value) stamps lazily pruned at ts < watermark - window, with
-    per-value reference counts so distinct-count maintenance is
+    """One sweep-tracking key. Event-time only — the KEY's own event
+    time, never a global arrival-order watermark: a sliding window of
+    (ts, value) stamps lazily pruned at ts < key_decision_ts - window,
+    with per-value reference counts so distinct-count maintenance is
     amortized O(1) per decision."""
-    __slots__ = ("window", "threshold", "meta", "stamps", "counts",
-                 "vals", "samples", "n_decisions", "verdict_mix",
+    __slots__ = ("kind", "window", "threshold", "meta", "stamps",
+                 "counts", "vals", "samples", "n_decisions", "verdict_mix",
                  "keys", "key_list", "first_ts", "last_ts",
                  "armed_since", "cooldown_until")
 
-    def __init__(self, window_s, threshold, meta):
+    def __init__(self, kind, window_s, threshold, meta):
+        self.kind = kind             # "sweep_vertical"|"sweep_horizontal"
         self.window = float(window_s)
         self.threshold = int(threshold)
         self.meta = meta             # {"src_ip", "dst_ip", "protocol"}
@@ -91,8 +97,9 @@ class _SweepKey:
             if len(self.key_list) < MAX_KEYS_EVIDENCE:
                 self.key_list.append(k)
 
-    def prune(self, watermark):
-        horizon = watermark - self.window
+    def prune(self, horizon):
+        """Lazy prune at the given event-time horizon (the calling
+        decision's ts minus the window)."""
         while self.stamps and self.stamps[0][0] < horizon:
             _, val = self.stamps.popleft()
             c = self.counts.get(val, 0) - 1
@@ -121,67 +128,66 @@ class _SweepKey:
 class SweepCorrelator:
     """D29 — consumes EVERY decision record (attack + normal +
     uncertain; spec section 4). Vertical key (src_ip, dst_ip, protocol)
-    counts DISTINCT dst_port in T_V. A key whose distinct count reaches
-    K_V ARMS and emits ONE sweep_event when it goes quiet for QUIET_S
-    (event-time: watermark - last_ts) or when its emission period (T_V)
-    expires while still armed — checked on every submit and in drain().
-    After emitting, the key is silent for its window period (cooldown,
-    event-time from the emit); the next threshold crossing after
-    cooldown arms a NEW episode. O(1) amortized per submit."""
+    counts DISTINCT dst_port in T_V; horizontal key (src_ip) counts
+    DISTINCT dst_ip in T_H. A key whose distinct count reaches its
+    threshold ARMS and emits ONE sweep_event when IT goes quiet for
+    QUIET_S of its own event time (a later decision of the same key
+    arrives >= QUIET_S after its last) or when its emission period
+    (T_V/T_H) expires while still armed — checked opportunistically on
+    every decision and in drain(). After emitting, the key is silent
+    for its window period (cooldown, event-time from the emit); the
+    next threshold crossing after cooldown arms a NEW episode.
+    Per-key event time (never a global arrival-order watermark) keeps
+    bursts visible under out-of-order arrival — measured replay files
+    carry large backward ts jumps, and a global watermark prunes a late
+    burst before it can arm. O(1) amortized per submit."""
 
     def __init__(self, runtime_version="V1.9"):
         self.runtime_version = str(runtime_version)
         self._vert = {}      # (src, dst, proto) -> _SweepKey
         self._horiz = {}     # (src,) -> _SweepKey
-        self._watermark = None
         self._seq = 0
 
     def submit(self, rec, emit):
         ts = parse_ts(rec.get("ts"), fallback=rec.get("decision_wall_ts"))
         if ts is None:
             return
-        if self._watermark is None or ts > self._watermark:
-            self._watermark = ts
         a = rec.get("attrs") or {}
         src = str(a.get("src_ip"))
         dst = str(a.get("dst_ip"))
         proto = canonical_token(a.get("protocol", ""))
-        self._feed(self._vert, (src, dst, proto), T_V_S, K_V, ts,
+        self._feed(emit, self._vert, "sweep_vertical",
+                   (src, dst, proto), T_V_S, K_V, ts,
                    str(a.get("dst_port")), rec,
                    {"src_ip": src, "dst_ip": dst, "protocol": proto})
-        self._feed(self._horiz, (src,), T_H_S, K_H, ts, dst, rec,
+        self._feed(emit, self._horiz, "sweep_horizontal",
+                   (src,), T_H_S, K_H, ts, dst, rec,
                    {"src_ip": src, "dst_ip": None, "protocol": None})
-        self._emit_due(emit)
 
-    def _feed(self, table, keyid, window_s, threshold, ts, val, rec, meta):
+    def _feed(self, emit, table, kind, keyid, window_s, threshold, ts,
+              val, rec, meta):
         # Placeholder values (missing attrs) are not ports or peers and
         # must never count toward a distinct threshold.
         if val in ("", "None"):
             return
         sk = table.get(keyid)
         if sk is None:
-            sk = table[keyid] = _SweepKey(window_s, threshold, meta)
-        sk.prune(self._watermark)
+            sk = table[keyid] = _SweepKey(kind, window_s, threshold, meta)
+        # Episode triggers (spec section 4) run BEFORE the incoming
+        # decision joins the accumulator: the completed episode emits
+        # with its full evidence, then the decision starts/continues
+        # the next episode fresh.
+        if sk.armed_since is not None and (
+                ts - sk.last_ts >= QUIET_S
+                or ts - sk.armed_since >= sk.window):
+            emit(self._record(sk, kind))
+            sk.cooldown_until = ts + sk.window  # event-time from emit
+            sk.reset_episode()
+        sk.prune(ts - sk.window)
         sk.observe(ts, val, rec)
         if sk.armed_since is None and len(sk.vals) >= sk.threshold and (
                 sk.cooldown_until is None or ts >= sk.cooldown_until):
             sk.armed_since = ts
-
-    def _emit_due(self, emit, final=False):
-        w = self._watermark
-        if w is None:
-            return
-        for table, kind, window_s in (
-                (self._vert, "sweep_vertical", T_V_S),
-                (self._horiz, "sweep_horizontal", T_H_S)):
-            for sk in table.values():
-                if sk.armed_since is None:
-                    continue
-                if (final or w - sk.last_ts >= QUIET_S
-                        or w - sk.armed_since >= window_s):
-                    emit(self._record(sk, kind))
-                    sk.cooldown_until = w + window_s   # event-time emit
-                    sk.reset_episode()
 
     def _record(self, sk, kind):
         self._seq += 1
@@ -209,7 +215,13 @@ class SweepCorrelator:
         """End-of-run flush: every still-armed key emits (end_of_run
         semantics, mirroring the aggregator's stop_flush). Idempotent:
         armed state is cleared on emit."""
-        self._emit_due(emit, final=True)
+        for table, kind in ((self._vert, "sweep_vertical"),
+                            (self._horiz, "sweep_horizontal")):
+            for sk in table.values():
+                if sk.armed_since is not None:
+                    emit(self._record(sk, kind))
+                    sk.cooldown_until = None
+                    sk.reset_episode()
 
 
 class CorrelationChannel:
