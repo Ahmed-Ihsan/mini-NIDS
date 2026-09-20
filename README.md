@@ -45,6 +45,10 @@ Service: see `service/README.md` (systemd **user** unit, no root).
   (spec: `docs/superpowers/specs/2026-09-19-alert-aggregation-design.md`).
 - `nids/evaluation.py` — offline aggregation evaluation on the D27
   benchmark (`evaluate` command); audit tooling, detector untouched.
+- `nids/correlation.py` — post-detection correlation channel
+  (`correlation.jsonl` + additive incident `correlation` object; schema
+  in PRODUCT_CONTRACTS §7); detector verdicts untouched (spec:
+  `docs/superpowers/specs/2026-09-19-temporal-correlation-design.md`).
 - `tests/` — release gates (`test_parity_golden.py`, `test_release_gates.py`).
 
 ## Invariants (release-blocking)
@@ -77,8 +81,11 @@ IPs/MACs, artifact `out/live_runs/realiface`): interactive client
 sessions were STILL 15/15 false positives (short/fast HTTP+echo flows are
 OOD regardless of addressing), while bare closed-port scan probes
 (2-packet SYN/RST flows) flipped to 6894/6896 scored `normal` — the
-per-flow D28 detector does not see raw port-sweep behavior; deep service
-probes and request floods remained detected (92–99%). Real-interface
+per-flow D28 detector does not see raw port-sweep behavior; the
+post-detection correlation channel (`nids/correlation.py`, schema in
+PRODUCT_CONTRACTS §7) recovers this volume additively — detector
+verdicts remain untouched; deep service probes and request floods
+remained detected (92–99%). Real-interface
 FP/FN assessment therefore must cover both regimes.
 
 ## Explicitly out of scope for V1.9

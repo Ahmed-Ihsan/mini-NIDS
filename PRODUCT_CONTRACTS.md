@@ -187,3 +187,50 @@ Binding statements:
   out of scope for the per-flow D28 contract); service probes / floods
   stayed detected at 92–99%. Both regimes are part of the documented
   limitation; neither authorizes artifact/threshold changes.
+
+## 7. Correlation Channel Schema (v1)
+
+Post-detection temporal/event correlation (Step 3). Additive only: no
+verdict is created, altered, or suppressed; `decisions.jsonl` and
+`incidents.jsonl` remain complete evidence streams. Spec:
+`docs/superpowers/specs/2026-09-19-temporal-correlation-design.md`
+(decision numbers D29 SweepCorrelator, D30 BackgroundTagger).
+
+- `correlation.jsonl` — one JSON line per record, exactly two types:
+
+  `sweep_event` (D29, one per emitted sweep episode): `type`,
+  `event_id` (`COR-%06d`), `kind` (`sweep_vertical|sweep_horizontal`),
+  `src_ip`, `dst_ip` (`null` for horizontal), `protocol` (`null` for
+  horizontal), `first_ts`, `last_ts` (event-time epoch floats),
+  `n_distinct_ports` / `n_distinct_ips` (distinct values in the key's
+  sliding window at emission; the non-counted dimension is `null`),
+  `sample_ports` (≤ 64 first-seen samples of the counted dimension:
+  dst ports for vertical, dst IPs for horizontal), `n_decisions`,
+  `verdict_mix` (`{attack, normal, uncertain}` over contributing
+  decisions; a decision counts as `uncertain` iff `route ==
+  "uncertain"`), `decision_keys` (≤ 256), `keys_truncated`,
+  `runtime_version`.
+
+  `background_tag` (D30, audit trail of each demotion): `type`,
+  `tag_id` (`TAG-%06d`), `incident_id`, `group_key`, `rule`
+  (`burst_repeat|long_persistent`), `ts` (event-time epoch float).
+
+- `incidents.jsonl` gains exactly one additive key when the channel is
+  wired: `"correlation": {"background_suspect": bool, "rule":
+  <rule|null>, "sweep_event_ids": [...]}` — present on EVERY incident
+  closed while the channel is wired (`background_suspect` true iff a
+  rule matched). Without the channel (`enrich=None`) the record is
+  byte-identical to §5. Nothing is ever deleted from `incidents.jsonl`.
+
+- Distilled consumer rule (SOC view): `correlation.jsonl` ∪ {incidents
+  with `background_suspect != true`}. Suppression is non-promotion;
+  `background_tag` records are the audit trail of what was demoted.
+
+- Parameters (spec §8, pinned; changing ANY requires an owner-approved
+  spec amendment): `T_V = T_H = 60 s`, `K_V = K_H = 50`, `N_BG = 5`,
+  `W_BG = 600 s`, `L_BG = 1800 s`, `QUIET_S = 5 s`.
+  Margin guard, measured 2026-09-19 on the existing S1 run decisions
+  (substrate = decisions outside ±60 s of any ground-truth window; raw
+  loopback max 200 IS the PortScan attack): substrate max distinct dst
+  ports per (src, dst) in any 60 s = **6** ≪ `K_V = 50`. Reaching
+  `K_V` is a STOP — owner amendment required, never a silent retune.

@@ -61,7 +61,7 @@
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
       "product/v1.9/nids/runtime.py": {
-        "sha256": "668050e3fd4b4bd2253d83a7bb07b346a242ad25d4bc6547c064922b288420da",
+        "sha256": "a6333cf62d9371b1d79006fb4f7a70bf4781bb633bcecb67c8380a9763241bc4",
         "state": "extracted",
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
@@ -81,12 +81,17 @@
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
       "product/v1.9/nids/aggregation.py": {
-        "sha256": "fe688e067f0195197a2351a90555b7cad0f55b2d60a79428bfb74d56a2336663",
+        "sha256": "44eab11e0d3c5b50fe7c283a5b40a08531e28904390347e4cf2608c9db09d856",
         "state": "extracted",
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
       "product/v1.9/nids/evaluation.py": {
-        "sha256": "a4daaa17387b3b466db2c19bb4720ec8ea989cdc65aec170e55c73bf37f469a1",
+        "sha256": "bbc30eccaf44c009c6e33eecb364eef4dfe5f262474d6662e026d206db0ca6f5",
+        "state": "extracted",
+        "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
+      },
+      "product/v1.9/nids/correlation.py": {
+        "sha256": "4d5cc79a93f5b2d34b9fd8063b59688c03297316799e1b87fa1f5678cad72029",
         "state": "extracted",
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       }
@@ -202,8 +207,8 @@
       "status": "RESOLVED",
       "recorded_utc": "2026-09-19T14:02:12Z",
       "incident": "P13 FAIL on owner machine: installed numpy 2.1.3 / scikit-learn 1.6.1 != pins 2.5.2 / 1.9.0 (Python 3.13.5, shared anaconda base env). Requirements.txt, dependency_lock_hash and all gates were left untouched.",
-      "drift_impact_measured": "parity-golden FAIL under the drifted env: P9 fit_sorted [lof] max|d|=3.72e+09; percentiles max|d|<=0.146; fused_core max|d|=0.0291 — BUT verdict columns exact on the S2 golden corpus (6659 rows), rowwise path 0 mismatches (50 sampled). No decision flipped on any measured corpus.",
-      "decision": "owner-approved: restore the validated environment by installing the exact pins (wheels cp313: numpy-2.5.2, scikit-learn-1.9.0; scipy resolved to 1.18.1) — re-pinning around a failing gate was rejected (never weaken a gate).",
+      "drift_impact_measured": "parity-golden FAIL under the drifted env: P9 fit_sorted [lof] max|d|=3.72e+09; percentiles max|d|<=0.146; fused_core max|d|=0.0291 \u2014 BUT verdict columns exact on the S2 golden corpus (6659 rows), rowwise path 0 mismatches (50 sampled). No decision flipped on any measured corpus.",
+      "decision": "owner-approved: restore the validated environment by installing the exact pins (wheels cp313: numpy-2.5.2, scikit-learn-1.9.0; scipy resolved to 1.18.1) \u2014 re-pinning around a failing gate was rejected (never weaken a gate).",
       "post_restore": {
         "parity_gate": "PASS bitwise (P9 max|d|=0 all 5 members; percentiles/fused 1.11e-16 == recorded evidence; verdict columns exact; rowwise 0 mismatches)",
         "integrity": "PASS (15 checks, incl. both P13 sub-checks)",
