@@ -28,6 +28,25 @@ python3 -m nids.cli refresh-manifest
 
 Service: see `service/README.md` (systemd **user** unit, no root).
 
+## Run lifecycle (P0 hardening)
+
+- **Evidence is never deleted at startup.** `decisions.jsonl`,
+  `incidents.jsonl`, `correlation.jsonl` survive crash/restart untouched
+  (append-only across runs).
+- **Every live run gets a fresh `run-<id>` directory** under the runs root
+  (`--out`, default `out/live_runs`) plus a `latest.json` pointer;
+  `status`/`doctor` resolve through it. `replay` with an explicit `--out`
+  remains an exact directory (evaluation/gates contract).
+- **One bad flow cannot stop the run (P0-2):** NaN/malformed scoring
+  yields a structured `ingest_error` event + an audit-escalated error
+  decision (`verdict: "error"`, `route: "uncertain"`) and counters
+  (`ingest_errors` in the report) — never hidden, never scored normal.
+- **Artifacts are verified before load (P0-3):** sha256 of
+  `live_trial.pkl` and `d28_fusion.json` is checked against
+  PRODUCT_MANIFEST pins BEFORE unpickling; any mismatch refuses startup.
+  Contract details: `PRODUCT_CONTRACTS.md §1.1`; tests:
+  `tests/test_p0_hardening.py`.
+
 ## Layout
 
 - `nids/` — runtime package. Every module carries a provenance header

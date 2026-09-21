@@ -33,6 +33,34 @@ logger MUST emit (no invention of values here — the logger is a later step):
 Teacher fields (`teacher_label`, `teacher_confidence`) MAY be back-filled as
 **metadata**; the teacher is never a detector input.
 
+### 1.1 P0 Hardening Addendum (V1.9)
+
+Three owner-approved hardening deltas extend this contract without touching
+the frozen detector (weights/thresholds/calibration/artifacts unchanged):
+
+1. **Run lifecycle (P0-1).** Startup NEVER deletes evidence: `decisions.jsonl`,
+   `incidents.jsonl`, `correlation.jsonl` are append-only across restarts.
+   Every live run (and default replay) is allocated a fresh `run-<id>`
+   directory under the runs root with a `latest.json` pointer
+   (`run_id`, `run_dir`, `mode`, `started_utc`, `pid`); `status` and
+   `doctor` resolve through the pointer. An explicit `--out` with
+   `replay` remains an exact directory (evaluation/gates contract); the
+   `live` subcommand always allocates a fresh run directory under its
+   `--out` runs root.
+2. **Per-flow fault isolation (P0-2).** A flow whose feature validation or
+   scoring fails yields ONE error decision (`route: "uncertain"` — audit-
+   escalated, never normal; `verdict: "error"` — never aggregated as an
+   attack; `reason: "ingest_error"`; `fused: null`; `ingest_error: {class:
+   nan_feature|scoring_error, message}`), ONE structured
+   `ingest_error` event in `loop_events.jsonl`, and increments
+   `ingest_errors_total` / `nan_feature_errors` / `scoring_errors`
+   (reported as `ingest_errors` in the run report). Ingestion continues.
+3. **Artifact-bound startup (P0-3).** Before any `pickle.load`, the payload
+   and the fusion artifact are sha256-verified against their
+   `immutable_artifacts` pins in PRODUCT_MANIFEST.json; missing manifest,
+   missing pin, or mismatch REFUSES startup
+   (`ArtifactIntegrityError`).
+
 ## 2. Health / Status Schema (v1)
 
 Health reports distinguish exactly three states:

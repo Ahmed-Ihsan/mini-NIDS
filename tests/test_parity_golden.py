@@ -118,7 +118,12 @@ def main():
         (tmp / "d28_fusion.json").symlink_to(FIXTURES["artifact"])
         (tmp / "feature_contract.json").symlink_to(
             PRODUCT / "models" / "feature_contract.json")
-        scorer = D28Scorer(models_dir=tmp)
+        scorer = D28Scorer(models_dir=tmp,
+                           # P0-3: research-parity harness loads the
+                           # sha-pinned research fixtures through
+                           # symlinks — bind them to the product
+                           # manifest (fixture sha == promoted pin)
+                           manifest_path=PRODUCT / "PRODUCT_MANIFEST.json")
         info = scorer.load()
         print(f"  scorer loaded (refit {info['refit_s']}s, n_fit {info['n_fit']})")
         check("feature contract matched at load",

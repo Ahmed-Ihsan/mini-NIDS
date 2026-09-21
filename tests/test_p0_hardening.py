@@ -1,0 +1,470 @@
+"""V1.9 P0 hardening verification suite.
+
+P0-1 run lifecycle  : evidence is never deleted at startup; every run
+                      gets a run_id dir; `latest` is a pointer.
+P0-2 fault isolation: one bad flow (NaN / scoring error) produces a
+                      structured, auditable error decision + event and
+                      counters — the run continues.
+P0-3 artifact bound : manifest SHA-256 verification happens BEFORE
+                      pickle.load; any mismatch refuses startup.
+
+Hardening only: no detector logic, weights, thresholds, calibration or
+frozen artifact is modified by these fixes or proven here.
+"""
+import contextlib
+import hashlib
+import io
+import json
+import pickle
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+PRODUCT = Path(__file__).resolve().parent.parent
+
+
+def _sha(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _jsonl(path):
+    p = Path(path)
+    if not p.is_file():
+        return []
+    return [json.loads(l) for l in p.read_text().splitlines() if l.strip()]
+
+
+# ---------------------------------------------------------------- P0-1
+
+
+class P01RunLifecycle(unittest.TestCase):
+    def _run_flows(self, td, tag_ts):
+        """One pipeline 'run' writing evidence into td (no graceful close:
+        a crash-restart simulation only re-constructs the pipeline).
+        60 sweep-probe flows + 1 attack -> decisions + 1 incident +
+        1 drained sweep event, all three evidence files non-empty."""
+        from nids.runtime import AuditWorker, Pipeline
+
+        class _Scorer:
+            features = ["f1"]
+            model_set = {"payload_sha256": "stub",
+                         "fusion_artifact_sha256": None}
+            load_info = {"stub": True}
+            tau = {}
+
+            def score_row(self, x):
+                pred = float(x[0]) >= 0.9
+                return {"pcts": {}, "fused": float(x[0]),
+                        "fusion_pred": pred, "core_alert": pred,
+                        "spec_alarms": {"multimodz": False},
+                        "route": "confident_attack" if pred
+                        else "confident_normal",
+                        "gray": False, "dispersion": 0.0, "ood_frac": 0.0,
+                        "scoring_latency_ms": 0.01}
+
+        p = Pipeline("replay", _Scorer(), td)
+        p.worker = AuditWorker(p.sink, td)
+        p.worker.start()
+        for i in range(60):
+            p.handle_flow({"timestamp": tag_ts + i * 0.001,
+                           "src_ip": "10.0.0.1", "src_port": 40000,
+                           "dst_ip": "10.0.0.2", "dst_port": 10000 + i,
+                           "protocol": "tcp", "f1": 0.10}, "gc")
+        p.handle_flow({"timestamp": tag_ts + 5.0, "src_ip": "10.0.0.1",
+                       "src_port": 40000, "dst_ip": "10.0.0.2",
+                       "dst_port": 443, "protocol": "tcp",
+                       "f1": 0.95}, "gc")
+        p.run_common_tail({"packets": 0})
+        return p
+
+    def test_restart_preserves_previous_evidence(self):
+        """Crash/restart in the SAME dir: run-1 evidence stays on disk;
+        run-2 appends without touching run-1 lines."""
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            self._run_flows(td, tag_ts=1000.0)
+            run1 = {f.name: _jsonl(f) for f in td.glob("*.jsonl")}
+            self.assertTrue(all(run1.values()))          # evidence exists
+            # --- crash-restart: same dir, new pipeline -------------
+            self._run_flows(td, tag_ts=2000.0)
+            for name, lines1 in run1.items():
+                lines2 = _jsonl(td / name)
+                self.assertGreaterEqual(len(lines2), len(lines1) * 2, name)
+                # every run-1 line survives byte-identical, in order
+                self.assertEqual(lines2[:len(lines1)], lines1, name)
+            dec = _jsonl(td / "decisions.jsonl")
+            self.assertEqual(dec[0]["ts"], "1000.0")     # run-1 preserved
+            self.assertEqual(dec[-1]["ts"], "2005.0")    # run-2 appended
+
+    def test_allocate_run_dir_unique_with_pointer(self):
+        from nids.runtime import allocate_run_dir
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            d1 = allocate_run_dir(root, "live")
+            d2 = allocate_run_dir(root, "live")
+            self.assertNotEqual(d1, d2)
+            self.assertTrue(d1.is_dir() and d2.is_dir())
+            self.assertTrue(d1.name.startswith("run-"))
+            ptr = json.loads((root / "latest.json").read_text())
+            self.assertEqual(ptr["run_id"], d2.name)
+            self.assertEqual(Path(ptr["run_dir"]), d2.resolve())
+            self.assertEqual(ptr["mode"], "live")
+            self.assertIn("started_utc", ptr)
+
+    def test_status_follows_latest_pointer(self):
+        from nids.runtime import status
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            run_dir = root / "run-x"
+            run_dir.mkdir()
+            (run_dir / "live_report.json").write_text(json.dumps(
+                {"version": "V1.9", "mode": "live", "flows": 7}))
+            (root / "latest.json").write_text(json.dumps(
+                {"run_id": "run-x", "run_dir": str(run_dir.resolve()),
+                 "mode": "live", "started_utc": "now"}))
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                status(root)
+            out = json.loads(buf.getvalue())
+            self.assertEqual(out["flows"], 7)
+            self.assertEqual(out["run_id"], "run-x")
+
+    def test_status_direct_report_still_works(self):
+        from nids.runtime import status
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "live_report.json").write_text(json.dumps(
+                {"version": "V1.9", "mode": "replay", "flows": 3}))
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                status(d)
+            self.assertEqual(json.loads(buf.getvalue())["flows"], 3)
+
+
+# ---------------------------------------------------------------- P0-1
+# (pointer-resolution follow-ups found in review: doctor + pointer ownership)
+
+
+class P01PointerFollowUps(unittest.TestCase):
+    def test_doctor_resolves_latest_pointer(self):
+        """doctor (health_report) must resolve decisions.jsonl through
+        the latest.json pointer — liveness signal stays alive when out
+        is a runs root (the new default)."""
+        import time as _time
+        from nids.health import health_report
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            run_dir = root / "run-x"
+            run_dir.mkdir()
+            (run_dir / "decisions.jsonl").write_text(json.dumps(
+                {"type": "decision",
+                 "decision_wall_ts": _time.time()}) + "\n")
+            (root / "latest.json").write_text(json.dumps(
+                {"run_id": "run-x", "run_dir": str(run_dir.resolve()),
+                 "mode": "live", "started_utc": "now"}))
+            rep = health_report(product_root=PRODUCT, out_dir=root)
+            self.assertIsNotNone(rep["last_decision_age_s"])
+
+    def test_finish_pointer_respects_ownership(self):
+        from nids.cli import _finish_pointer
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            run_a = root / "run-a"
+            run_b = root / "run-b"
+            run_a.mkdir()
+            run_b.mkdir()
+            (root / "latest.json").write_text(json.dumps(
+                {"run_id": "run-a", "run_dir": str(run_a.resolve()),
+                 "mode": "live", "started_utc": "t0"}))
+            _finish_pointer(root, run_b, {"flows": 5})   # run B: NOT owner
+            ptr = json.loads((root / "latest.json").read_text())
+            self.assertNotIn("finished_utc", ptr)        # A untouched
+            _finish_pointer(root, run_a, {"flows": 7})   # run A: owner
+            ptr = json.loads((root / "latest.json").read_text())
+            self.assertEqual(ptr["flows"], 7)
+            self.assertIn("finished_utc", ptr)
+
+
+# ---------------------------------------------------------------- P0-2
+
+
+class _BrokenScorer:
+    """A scorer whose model_set lacks payload_sha256 — the error path
+    itself must still survive (last-resort isolation)."""
+    features = ["f1"]
+    model_set = {"fusion_artifact_sha256": None}
+    load_info = {"stub": True}
+    tau = {}
+
+    def score_row(self, x):
+        raise RuntimeError("boom")
+
+
+class _CrashyScorer:
+    """Mimics the verified production failure: sklearn raises
+    ValueError('Input contains NaN') on a NaN row; normal rows score
+    normally. Also supports an always-raise mode for generic errors."""
+    features = ["f1"]
+    model_set = {"payload_sha256": "stub", "fusion_artifact_sha256": None}
+    load_info = {"stub": True}
+    tau = {}
+
+    def __init__(self, always_raise=False):
+        self.always_raise = always_raise
+
+    def score_row(self, x):
+        if x[0] != x[0]:                      # NaN propagated to sklearn
+            raise ValueError("Input contains NaN")
+        if self.always_raise:
+            raise RuntimeError("detector exploded")
+        pred = float(x[0]) >= 0.9
+        return {"pcts": {}, "fused": float(x[0]), "fusion_pred": pred,
+                "core_alert": pred, "spec_alarms": {"multimodz": False},
+                "route": "confident_attack" if pred
+                else "confident_normal",
+                "gray": False, "dispersion": 0.0, "ood_frac": 0.0,
+                "scoring_latency_ms": 0.01}
+
+
+class _OkTeacher:
+    degraded = False
+    alerts = []
+    warning = None
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+    def join(self, timeout=None):
+        pass
+
+    def correlate(self, flows):
+        return {}
+
+
+def _flow(ts, f1, dport=443):
+    return {"timestamp": ts, "src_ip": "10.0.0.1", "src_port": 40000,
+            "dst_ip": "10.0.0.2", "dst_port": dport, "protocol": "tcp",
+            "f1": f1}
+
+
+class P02PerFlowFaultIsolation(unittest.TestCase):
+    def _pipeline(self, td, scorer):
+        from nids.runtime import AuditWorker, Pipeline
+        p = Pipeline("replay", scorer, td, teacher=_OkTeacher())
+        p.worker = AuditWorker(p.sink, td)
+        p.worker.start()
+        return p
+
+    def test_nan_flow_does_not_kill_run_and_routes_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            p = self._pipeline(td, _CrashyScorer())
+            p.handle_flow(_flow(1000.0, float("nan")), "gc")   # must not raise
+            p.handle_flow(_flow(1001.0, 0.10), "gc")           # run continues
+            dec = _jsonl(td / "decisions.jsonl")
+            self.assertEqual(len(dec), 2)
+            err, ok = dec[0], dec[1]
+            self.assertEqual(err["reason"], "ingest_error")
+            self.assertEqual(err["route"], "uncertain")   # NOT normal
+            self.assertEqual(err["verdict"], "error")     # NOT normal
+            self.assertIsNone(err["fused"])
+            self.assertEqual(ok["verdict"], "normal")     # processing lives
+            self.assertEqual(ok["route"], "confident_normal")
+
+    def test_nan_error_is_structured_and_auditable(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            p = self._pipeline(td, _CrashyScorer())
+            p.handle_flow(_flow(1000.0, float("nan")), "gc")
+            evs = [e for e in _jsonl(td / "loop_events.jsonl")
+                   if e.get("type") == "ingest_error"]
+            self.assertEqual(len(evs), 1)
+            ev = evs[0]
+            for k in ("error_class", "error", "key", "emitter", "ts"):
+                self.assertIn(k, ev)
+            self.assertEqual(ev["error_class"], "nan_feature")
+            self.assertIn("NaN", ev["error"])
+            self.assertEqual(p.ingest_errors,
+                             {"ingest_errors_total": 1,
+                              "nan_feature_errors": 1,
+                              "scoring_errors": 0})
+
+    def test_generic_scoring_error_isolated_and_counted(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            p = self._pipeline(td, _CrashyScorer(always_raise=True))
+            p.handle_flow(_flow(1000.0, 0.10), "gc")   # must not raise
+            p.handle_flow(_flow(1001.0, 0.10), "gc")   # still alive
+            dec = _jsonl(td / "decisions.jsonl")
+            self.assertEqual(len(dec), 2)
+            self.assertTrue(all(d["verdict"] == "error" for d in dec))
+            self.assertEqual(p.ingest_errors["scoring_errors"], 2)
+            self.assertEqual(p.ingest_errors["ingest_errors_total"], 2)
+
+    def test_error_counters_reach_report(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            p = self._pipeline(td, _CrashyScorer())
+            p.handle_flow(_flow(1000.0, float("nan")), "gc")
+            rep = p.run_common_tail({"packets": 0})
+            self.assertEqual(rep["ingest_errors"]["ingest_errors_total"], 1)
+            self.assertEqual(rep["ingest_errors"]["nan_feature_errors"], 1)
+            self.assertEqual(rep["ingest_errors"]["scoring_errors"], 0)
+
+    def test_error_flow_not_aggregated_but_correlated(self):
+        """An errored flow must never fabricate an incident (verdict !=
+        attack) yet stays correlation-visible (EVERY decision rule)."""
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            p = self._pipeline(td, _CrashyScorer())
+            p.handle_flow(_flow(1000.0, float("nan")), "gc")
+            rep = p.run_common_tail({"packets": 0})
+            self.assertEqual(rep["aggregation"]["incidents"], 0)
+            self.assertEqual(len(_jsonl(td / "incidents.jsonl")), 0)
+
+    def test_broken_error_path_does_not_kill_capture(self):
+        """P0-2 last resort: even a failure INSIDE the error handler
+        (here: scorer.model_set missing payload_sha256) must not raise
+        out of handle_flow — the capture thread always survives and the
+        failure is loudly recorded as an ingest_error_fatal EVENT (the
+        decision stream is never polluted with a non-decision line)."""
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            p = self._pipeline(td, _BrokenScorer())
+            p.handle_flow(_flow(1000.0, 0.10), "gc")     # must not raise
+            p.handle_flow(_flow(1001.0, 0.10), "gc")     # still alive
+            evs = [e for e in _jsonl(td / "loop_events.jsonl")
+                   if e.get("type") == "ingest_error_fatal"]
+            self.assertEqual(len(evs), 2)
+            self.assertEqual(_jsonl(td / "decisions.jsonl"), [])
+
+
+# ---------------------------------------------------------------- P0-3
+
+
+def _manifest_for(models_dir, pin):
+    return {"version": "V1.9", "immutable_artifacts": {
+        "live_trial.pkl": {
+            "state": "promoted",
+            "promoted_path": str(Path(models_dir) / "live_trial.pkl"),
+            "promoted_sha256": pin},
+        "d28_fusion.json": {
+            "state": "promoted",
+            "promoted_sha256": "x"}}}
+
+
+class P03ArtifactBoundStartup(unittest.TestCase):
+    def _models(self, payload_bytes):
+        td = tempfile.mkdtemp(prefix="p03_models.")
+        self.addCleanup(shutil.rmtree, td, ignore_errors=True)
+        models = Path(td) / "models"
+        models.mkdir(parents=True)
+        (models / "live_trial.pkl").write_bytes(payload_bytes)
+        return models
+
+    def test_modified_payload_refused_before_pickle_load(self):
+        from nids.scoring import D28Scorer
+        models = self._models(b"\x80\x04 fake payload bytes")
+        pin = "0" * 64                      # manifest pins DIFFERENT bytes
+        (models.parent / "PRODUCT_MANIFEST.json").write_text(
+            json.dumps(_manifest_for(models, pin)))
+        s = D28Scorer(models_dir=models)    # manifest_path auto -> parent
+        with mock.patch("nids.scoring.pickle.load",
+                        side_effect=AssertionError("unpickled!")) as m:
+            with self.assertRaises(SystemExit):
+                s.load()
+            m.assert_not_called()           # refused BEFORE unpickling
+
+    def test_wrong_sha_in_manifest_refused(self):
+        from nids.scoring import D28Scorer
+        models = self._models(b"\x80\x04 fake payload bytes")
+        (models.parent / "PRODUCT_MANIFEST.json").write_text(
+            json.dumps(_manifest_for(models, "f" * 64)))
+        s = D28Scorer(models_dir=models)
+        with self.assertRaises(SystemExit):
+            s.load()
+
+    def test_matching_sha_reaches_pickle_load(self):
+        from nids.features import ordering_sha256
+        from nids.scoring import D28Scorer
+        data = b"\x80\x04 fake payload bytes"
+        models = self._models(data)
+        # contract load happens before the sha guard — provide a minimal one
+        feats = ["a", "b"]
+        (models / "feature_contract.json").write_text(json.dumps(
+            {"feature_count": 2, "features": feats,
+             "ordering_sha256": ordering_sha256(feats)}))
+        pin = hashlib.sha256(data).hexdigest()
+        (models.parent / "PRODUCT_MANIFEST.json").write_text(
+            json.dumps(_manifest_for(models, pin)))
+        s = D28Scorer(models_dir=models)
+        sentinel = RuntimeError("reached-pickle-load")
+        with mock.patch("nids.scoring.pickle.load", side_effect=sentinel):
+            with self.assertRaises(RuntimeError):
+                s.load()                    # guard PASSED, load reached
+
+    def test_missing_manifest_refuses_auto_startup(self):
+        from nids.scoring import D28Scorer
+        models = self._models(b"\x80\x04 fake payload bytes")
+        s = D28Scorer(models_dir=models)    # auto: no manifest beside it
+        with mock.patch("nids.scoring.pickle.load",
+                        side_effect=AssertionError("unpickled!")):
+            with self.assertRaises(SystemExit):
+                s.load()
+
+    def test_missing_manifest_entry_refuses(self):
+        from nids.scoring import D28Scorer
+        models = self._models(b"\x80\x04 fake payload bytes")
+        m = _manifest_for(models, "0" * 64)
+        del m["immutable_artifacts"]["live_trial.pkl"]
+        (models.parent / "PRODUCT_MANIFEST.json").write_text(json.dumps(m))
+        s = D28Scorer(models_dir=models)
+        with self.assertRaises(SystemExit):
+            s.load()
+
+    def test_modified_fusion_artifact_refused(self):
+        """Precise fusion guard: payload passes its pin (minimal valid
+        contract+payload), the fusion artifact does NOT -> refused before
+        fusion.load_fusion_artifact."""
+        from nids.features import ordering_sha256
+        from nids.scoring import D28Scorer
+        feats = ["a", "b"]
+        payload = pickle.dumps({"features": feats,
+                                "scaler": {"min": [0.0, 0.0],
+                                           "span": [1.0, 1.0]}})
+        models = self._models(payload)
+        (models / "feature_contract.json").write_text(json.dumps(
+            {"feature_count": 2, "features": feats,
+             "ordering_sha256": ordering_sha256(feats)}))
+        (models / "d28_fusion.json").write_text('{"tau_deployed": 0.5}')
+        m = _manifest_for(models, hashlib.sha256(payload).hexdigest())
+        m["immutable_artifacts"]["d28_fusion.json"]["promoted_sha256"] = "e" * 64
+        (models.parent / "PRODUCT_MANIFEST.json").write_text(json.dumps(m))
+        s = D28Scorer(models_dir=models)
+        with self.assertRaises(SystemExit) as cm:
+            s.load()
+        self.assertIn("d28_fusion.json", str(cm.exception))
+
+    def test_promoted_artifacts_start_normally(self):
+        """The real product startup: promoted models + product manifest
+        (auto) -> load succeeds and is recorded as manifest-verified."""
+        from nids.scoring import D28Scorer
+        s = D28Scorer(models_dir=PRODUCT / "models")    # auto manifest
+        info = s.load()
+        self.assertEqual(len(s.features), 59)
+        self.assertTrue(info["manifest_verified"])
+        self.assertEqual(s.model_set["payload_sha256"], _sha(
+            PRODUCT / "models" / "live_trial.pkl"))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

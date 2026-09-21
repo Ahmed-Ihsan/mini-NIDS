@@ -24,6 +24,9 @@ Provenance
 #           enrich_incident (lock order: aggregator -> channel).
 #           Spec: docs/superpowers/specs/2026-09-19-temporal-correlation-design.md
 #           Schema: PRODUCT_CONTRACTS.md section 7.
+#           V1.9 P0-1 hardening: startup no longer deletes
+#           correlation.jsonl — evidence is never destroyed; run
+#           isolation is the caller's duty (run-id directories).
 """
 import heapq
 import json
@@ -270,7 +273,8 @@ class CorrelationChannel:
         self.path = Path(path)
         self.runtime_version = str(runtime_version)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.unlink(missing_ok=True)      # one run owns this file
+        # P0-1 hardening: NO unlink — evidence is never deleted at
+        # startup; run isolation is the caller's duty (run-id dirs)
         self.path.touch(exist_ok=True)  # exists even with 0 records, so
         # a wired run's empty file is distinguishable from a pre-Step-3
         # run's absent file (evaluation harness null-section rule)

@@ -15,8 +15,15 @@ Provenance
 #               nids.fusion (no literals — P4);
 #            (4) paths injected (promoted models dir), no research paths;
 #            (5) score_row returns the Step 3 decision-log contract fields;
-#               score_matrix kept for parity tests only (not the live path).
+#               score_matrix kept for parity tests only (not the live path);
+#            (6) P0-3 hardening: manifest-bound artifact verification —
+#               sha256(payload) and sha256(fusion artifact) are compared
+#               against the PRODUCT_MANIFEST pins BEFORE any load
+#               (unpickle happens only after a PASS; mismatch/missing
+#               pin/missing manifest refuses startup). Verification only:
+#               weights/thresholds/artifacts themselves are untouched.
 """
+import json
 import pickle
 import time
 from pathlib import Path
@@ -25,6 +32,13 @@ import numpy as np
 
 from . import fusion
 from .features import FeatureContractMismatch, clip_scale
+
+
+class ArtifactIntegrityError(SystemExit):
+    """Raised when a promoted artifact fails manifest-bound sha256
+    verification BEFORE load. Startup must be refused (P0-3): pickle is
+    arbitrary-code-execution if the payload is untrusted."""
+
 
 # --- v09-model-zoo canonical pool order (verbatim; defines D16 seeds) ---
 ZOO = (
@@ -123,15 +137,53 @@ class D28Scorer:
     scorer interface (features/score_row/model_set/load_info/tau/ref_fused).
     """
 
-    def __init__(self, models_dir, artifact_path=None):
+    def __init__(self, models_dir, artifact_path=None, manifest_path="auto"):
         self.models_dir = Path(models_dir)
         self.artifact_path = (Path(artifact_path) if artifact_path
                               else self.models_dir / "d28_fusion.json")
+        # P0-3: "auto" -> PRODUCT_MANIFEST.json beside models_dir; None
+        # -> explicit research-harness opt-out (recorded, never silent
+        # in the product path); explicit Path -> that manifest.
+        self.manifest_path = manifest_path
         self.features = None
         self.tau = None
         self.model_set = None
         self.load_info = None
         self.ref_fused = None
+
+    def _verify_manifest_sha(self, name, path):
+        """P0-3: manifest -> locate entry -> sha256 -> compare. Returns
+        True when verified, False only for the explicit opt-out
+        (manifest_path=None). Any failure REFUSES startup."""
+        if self.manifest_path is None:
+            return False
+        mp = (Path(self.manifest_path) if self.manifest_path != "auto"
+              else self.models_dir.parent / "PRODUCT_MANIFEST.json")
+        if not mp.is_file():
+            raise ArtifactIntegrityError(
+                f"ARTIFACT_INTEGRITY_FAILURE: manifest missing: {mp}; "
+                f"refusing to load {Path(path).name}")
+        try:
+            entry = json.loads(mp.read_text()).get(
+                "immutable_artifacts", {}).get(name)
+        except (OSError, ValueError) as e:
+            raise ArtifactIntegrityError(
+                f"ARTIFACT_INTEGRITY_FAILURE: manifest unreadable: {mp} "
+                f"({e}); refusing to load {Path(path).name}")
+        if not entry:
+            raise ArtifactIntegrityError(
+                f"ARTIFACT_INTEGRITY_FAILURE: no immutable_artifacts "
+                f"entry for {name} in {mp}; refusing to load")
+        expected = (entry.get("promoted_sha256")
+                    or entry.get("expected_sha256_research")
+                    or entry.get("sha256"))
+        actual = hashlib_sha256(path)
+        if not expected or actual != expected:
+            raise ArtifactIntegrityError(
+                f"ARTIFACT_INTEGRITY_FAILURE: {Path(path).name} sha256 "
+                f"{actual[:16]}... does not match the manifest pin; "
+                f"refusing to load")
+        return True
 
     def load(self, feature_contract_path=None):
         t0 = time.perf_counter()
@@ -144,14 +196,21 @@ class D28Scorer:
         if not payload_path.is_file():
             raise FeatureContractMismatch(
                 f"ERROR: promoted payload missing: {payload_path}")
+        # P0-3: manifest -> sha256 -> compare BEFORE pickle.load
+        payload_verified = self._verify_manifest_sha(
+            "live_trial.pkl", payload_path)
         with open(payload_path, "rb") as fh:
             payload = pickle.load(fh)
         checked = verify_payload_against_contract(payload, contract)
         self.features = checked["features"]
         self.mn, self.span = checked["min"], checked["span"]
 
+        # P0-3: the fusion artifact (weights/thresholds) is bound too
+        artifact_verified = self._verify_manifest_sha(
+            "d28_fusion.json", self.artifact_path)
         fusion.load_fusion_artifact(self.artifact_path)
         self.tau = dict(fusion.TAU)
+        manifest_verified = payload_verified and artifact_verified
 
         Xf = np.asarray(payload["fit_X"], dtype=np.float64)
         self.n_fit = len(Xf)
@@ -177,11 +236,13 @@ class D28Scorer:
             "payload_sha256": hashlib_sha256(payload_path),
             "artifact": str(self.artifact_path),
             "specialists": {"multimodz": "pinned", "rrcf_native": "absent"},
+            "manifest_verified": manifest_verified,
         }
         self.load_info = {
             "refit_s": round(time.perf_counter() - t1, 2),
             "load_s": round(time.perf_counter() - t0, 2),
             "n_fit": int(self.n_fit),
+            "manifest_verified": manifest_verified,
             "note": "states rebuilt from the promoted payload + D16 seeds; "
                     "fit_sorted ECDFs frozen (no recalibration)",
         }

@@ -17,6 +17,9 @@ Provenance
 #           its returned dict is merged additively. Absent => the
 #           record is byte-identical to Step 1 (correlation spec
 #           section 5).
+#           V1.9 P0-1 hardening: startup no longer deletes
+#           incidents.jsonl — evidence is never destroyed; run
+#           isolation is the caller's duty (run-id directories).
 """
 import json
 import math
@@ -93,7 +96,8 @@ class AlertAggregator:
         self.runtime_version = str(runtime_version)
         self.enrich = enrich                  # Step 3: additive incident
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.unlink(missing_ok=True)     # one run owns this file
+        # P0-1 hardening: NO unlink — evidence is never deleted at
+        # startup; run isolation is the caller's duty (run-id dirs)
         self._lock = threading.Lock()
         self._open = {}            # group_key -> incident state
         self._watermark = None     # max event ts seen (event-time only)

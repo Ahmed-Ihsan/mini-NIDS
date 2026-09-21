@@ -467,7 +467,10 @@ def run_evaluation(fixtures_root, scenarios, out_dir, tol=DEFAULT_TOL_S,
             all_ok = False
             continue
         sdir = root / "scenarios" / name
-        run_dir = out_dir / name / "run"
+        # P0-1: a fresh run-id dir per invocation — reruns never append
+        # onto (or delete) a previous invocation's evidence
+        from .runtime import new_run_id
+        run_dir = out_dir / name / f"run-{new_run_id()}"
         run_replay([sdir / "mixed.pcap"], run_dir, scorer)
         scenario = json.loads((sdir / "scenario.json").read_text())
         rep = evaluate_run(run_dir, scenario, tol,

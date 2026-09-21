@@ -76,7 +76,10 @@ def health_report(product_root=None, out_dir=None, eve_path=None) -> dict:
                 report["degraded_reasons"].append(f"integrity: {c['check']}")
 
     if out_dir is not None:
-        age, note = _last_decision_age(Path(out_dir) / "decisions.jsonl")
+        # P0-1: out may be a runs root — resolve through latest.json
+        from .runtime import resolve_run_dir
+        run_dir, _ = resolve_run_dir(Path(out_dir))
+        age, note = _last_decision_age(Path(run_dir) / "decisions.jsonl")
         report["last_decision_age_s"] = age
         if note and "no decisions" not in note:
             report["degraded_reasons"].append(note)

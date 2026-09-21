@@ -12,7 +12,12 @@ Provenance
 #               runs the documented degraded mode;
 #            (4) models/config/out paths default to this product tree;
 #            (5) config.yaml wiring is NOT in V1.9's CLI yet (operational
-#               config step) — explicit flags only.
+#               config step) — explicit flags only;
+#            (6) P0-1 hardening: live runs (and default replay) are
+#               allocated a FRESH run-id directory under --out with a
+#               latest.json pointer — evidence is never overwritten or
+#               deleted; replay with an EXPLICIT --out stays an exact
+#               directory (evaluation/gates contract).
 
 Usage:
   python3 -m nids.cli replay PCAP [PCAP...] [--eve PATH] [--out DIR]
@@ -28,11 +33,12 @@ Usage:
 import argparse
 import json
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 PRODUCT = Path(__file__).resolve().parent.parent
 MODELS = PRODUCT / "models"
-DEFAULT_OUT = PRODUCT / "out" / "live_runs" / "latest"
+DEFAULT_OUT = PRODUCT / "out" / "live_runs"    # runs root (P0-1)
 
 
 def _scorer():
@@ -43,25 +49,48 @@ def _scorer():
     return s
 
 
+def _finish_pointer(runs_root, run_dir, report):
+    """P0-1: augment latest.json with the run outcome (best effort).
+    Only the run that OWNS the pointer (run_id match) annotates it —
+    a newer run's pointer is never cross-stamped."""
+    ptr_path = Path(runs_root) / "latest.json"
+    try:
+        if not ptr_path.is_file():
+            return
+        ptr = json.loads(ptr_path.read_text())
+        if ptr.get("run_id") != Path(run_dir).name:
+            return
+        ptr["finished_utc"] = datetime.now(timezone.utc).isoformat(
+            timespec="seconds")
+        ptr["flows"] = report.get("flows")
+        ptr["report"] = str(Path(run_dir) / "live_report.json")
+        ptr_path.write_text(json.dumps(ptr, indent=2) + "\n")
+    except (OSError, ValueError):
+        pass
+
+
 def cmd_replay(args):
     from .alerts import LiveTeacher
-    from .runtime import run_replay
+    from .runtime import allocate_run_dir, run_replay
     teacher = LiveTeacher(args.eve) if args.eve else None
-    run_replay(args.pcaps, args.out, _scorer(), teacher=teacher)
+    out_dir = args.out or str(allocate_run_dir(DEFAULT_OUT, "replay"))
+    run_replay(args.pcaps, out_dir, _scorer(), teacher=teacher)
     return 0   # report is on disk; a truthy return here would exit(1)
 
 
 def cmd_live(args):
     from .alerts import LiveTeacher
-    from .runtime import run_live_mode
+    from .runtime import allocate_run_dir, run_live_mode
     teacher = LiveTeacher(args.eve)
     err_log = (args.capture_file + ".dumpcap.err"
                if args.capture_file else None)
-    run_live_mode(args.iface, args.pcap_stream, args.out, _scorer(),
-                  eve_path=args.eve, teacher=teacher,
-                  record_features=args.record_features,
-                  capture_file=args.capture_file,
-                  capture_err_log=err_log)
+    run_dir = allocate_run_dir(args.out, "live")    # P0-1: fresh run dir
+    report = run_live_mode(args.iface, args.pcap_stream, str(run_dir),
+                           _scorer(), eve_path=args.eve, teacher=teacher,
+                           record_features=args.record_features,
+                           capture_file=args.capture_file,
+                           capture_err_log=err_log)
+    _finish_pointer(args.out, run_dir, report)
     return 0
 
 
@@ -121,7 +150,9 @@ def main(argv=None):
     rp.add_argument("--eve", default=None,
                     help="eve.json to tail for teacher metadata (optional; "
                          "omitted = degraded mode)")
-    rp.add_argument("--out", default=str(DEFAULT_OUT))
+    rp.add_argument("--out", default=None,
+                    help="exact output directory (default: a fresh "
+                         "run-<id> dir under %s)" % DEFAULT_OUT)
 
     lv = sub.add_parser("live", help="live mode on an interface")
     lv.add_argument("-i", "--iface", required=True)
@@ -132,7 +163,9 @@ def main(argv=None):
                          "tails it (no burst drops; recommended). Default: "
                          "dumpcap stdout pipe")
     lv.add_argument("--eve", required=True, help="Suricata eve.json (D20)")
-    lv.add_argument("--out", default=str(DEFAULT_OUT))
+    lv.add_argument("--out", default=str(DEFAULT_OUT),
+                    help="runs root: each live run gets a fresh "
+                         "run-<id> dir + latest.json pointer (P0-1)")
     lv.add_argument("--record-features", action="store_true")
 
     st = sub.add_parser("status", help="last run summary")

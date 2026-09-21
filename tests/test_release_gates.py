@@ -102,7 +102,10 @@ def main():
             REPO / "v20-weighted-fusion/out/d28_fusion.json")
         (tmp / "feature_contract.json").symlink_to(
             PRODUCT / "models" / "feature_contract.json")
-        scorer = D28Scorer(models_dir=tmp)
+        scorer = D28Scorer(models_dir=tmp,
+                           # P0-3: research-fixture harness bound to the
+                           # product manifest (fixture sha == promoted pin)
+                           manifest_path=PRODUCT / "PRODUCT_MANIFEST.json")
         scorer.load()
         golden = pd_read(REPO / "v20-weighted-fusion/out/scenarios/S2/scores_d28.csv")
         flows = pd_read(REPO / "v20-weighted-fusion/out/scenarios/S2/flows.csv")

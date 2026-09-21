@@ -32,9 +32,23 @@ Provenance
 #                decision and enriches closed incidents additively;
 #                never alters a verdict/route/decision line (spec
 #                2026-09-19-temporal-correlation-design.md);
+#            (9) P0-1 hardening: startup NEVER deletes evidence — the
+#                decisions/loop_events unlink calls are removed; runs
+#                are isolated in run-id directories allocated by
+#                allocate_run_dir() with a latest.json pointer (evidence
+#                survives crash/restart unmodified);
+#           (10) P0-2 hardening: per-flow fault isolation — a flow that
+#                fails feature validation or scoring produces a
+#                structured ingest_error event + an audit-escalated
+#                error decision (route uncertain, verdict error, reason
+#                ingest_error) and ingestion continues; never hidden,
+#                never treated as normal;
 """
 import json
+import os
 import queue as queue_mod
+import secrets
+import sys
 import threading
 import time
 from collections import deque
@@ -46,6 +60,7 @@ import numpy as np
 from .aggregation import AlertAggregator
 from .correlation import CorrelationChannel
 from .alerts import canon
+from .features import build_vector
 
 T_TRUST = 0.80        # D2 trusted flag (audit classification only)
 TRIGGER_POOL = 50     # D7 (audit signal only — never executed)
@@ -69,6 +84,75 @@ def flow_key(d: dict) -> str:
     c = canon(d["src_ip"], d["src_port"], d["dst_ip"], d["dst_port"],
               d["protocol"])
     return "|".join(str(x) for x in c) + "|" + str(d["timestamp"])
+
+
+def _safe_flow_key(d: dict) -> str:
+    """flow_key that never raises (P0-2): a malformed flow must still
+    produce an auditable error record."""
+    try:
+        return flow_key(d)
+    except Exception:
+        return "|".join(str(d.get(k)) for k in
+                        ("src_ip", "src_port", "dst_ip", "dst_port",
+                         "protocol", "timestamp"))
+
+
+class _NanFeatureError(ValueError):
+    """P0-2: feature validation found NaN (missing/non-numeric values)
+    that would crash the frozen scorer downstream."""
+
+
+def new_run_id():
+    """P0-1: UTC-timestamped run identity with a random suffix."""
+    return (time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+            + "-" + secrets.token_hex(3))
+
+
+def allocate_run_dir(runs_root, mode):
+    """P0-1: allocate a FRESH run-id directory under runs_root and write
+    the latest.json pointer. Evidence is never reused or deleted: every
+    run owns its directory, crash/restart preserves prior runs."""
+    root = Path(runs_root)
+    root.mkdir(parents=True, exist_ok=True)
+    while True:                       # collision-safe (no TOCTOU on exists)
+        run_dir = root / f"run-{new_run_id()}"
+        try:
+            run_dir.mkdir(parents=True)
+            break
+        except FileExistsError:
+            continue
+    pointer = {
+        "run_id": run_dir.name,
+        "run_dir": str(run_dir.resolve()),
+        "mode": mode,
+        "started_utc": datetime.now(timezone.utc).isoformat(
+            timespec="seconds"),
+        "pid": os.getpid(),
+    }
+    ptr_tmp = root / "latest.json.tmp"
+    ptr_tmp.write_text(json.dumps(pointer, indent=2) + "\n")
+    ptr_tmp.replace(root / "latest.json")      # atomic pointer write
+    return run_dir
+
+
+def resolve_run_dir(out_dir):
+    """P0-1: map a CLI --out (runs root OR exact run dir) to the active
+    run directory. Returns (run_dir, run_id or None). Used by status,
+    doctor — anything that reads a run's files after the fact."""
+    out_dir = Path(out_dir)
+    if ((out_dir / "decisions.jsonl").is_file()
+            or (out_dir / "live_report.json").is_file()):
+        return out_dir, None
+    ptr = out_dir / "latest.json"
+    if ptr.is_file():
+        try:
+            p = json.loads(ptr.read_text())
+            rd = Path(p["run_dir"])
+            if rd.is_dir():
+                return rd, p.get("run_id")
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    return out_dir, None
 
 
 def psi(expected, actual, bins=10):
@@ -241,12 +325,16 @@ class Pipeline:
         self.decisions_path = self.out_dir / "decisions.jsonl"
         self.events_path = self.out_dir / "loop_events.jsonl"
         self.report_path = self.out_dir / "live_report.json"
-        self.decisions_path.unlink(missing_ok=True)
-        self.events_path.unlink(missing_ok=True)
+        # P0-1: NO unlink here — evidence from a previous run in this
+        # directory is preserved; run isolation is the caller's duty
+        # (allocate_run_dir / CLI run-id directories).
         self.decisions = []
         self.fused_sample = deque(maxlen=5000)
         self.record_features = record_features
         self.corr = {}
+        self.ingest_errors = {"ingest_errors_total": 0,
+                              "nan_feature_errors": 0,
+                              "scoring_errors": 0}
         self._lock = threading.Lock()
         self.correlation = CorrelationChannel(
             self.out_dir / "correlation.jsonl",
@@ -262,17 +350,23 @@ class Pipeline:
     def handle_flow(self, data: dict, emitter: str):
         """The scoring path: feature vector -> scorer -> one decision line.
         No teacher/audit/update call here; the post-detection aggregator
-        (delta 7) consumes the emitted decision without altering it."""
-        from .features import build_vector
-        x = build_vector(data, self.scorer.features)
-        s = self.scorer.score_row(x)
+        (delta 7) consumes the emitted decision without altering it.
+        P0-2: feature validation / scoring failures are isolated — the
+        flow yields a structured error decision + ingest_error event and
+        ingestion continues (never hidden, never scored as normal)."""
+        t0 = time.perf_counter()
+        try:
+            x = build_vector(data, self.scorer.features)
+            if np.isnan(x).any():
+                raise _NanFeatureError(
+                    "flow features contain NaN (missing/non-numeric values)")
+            s = self.scorer.score_row(x)
+        except Exception as e:                     # P0-2 fault isolation
+            self._ingest_error(data, emitter, e, t0)
+            return
         degraded = bool(getattr(self.teacher, "degraded", False))
-        rec = {
-            "type": "decision",
-            "key": flow_key(data),
-            "ts": str(data["timestamp"]),
-            "mode": self.mode,
-            "emitter": emitter,
+        rec = self._base_record(data, emitter, flow_key(data))
+        rec.update({
             "detector_context": s["pcts"],
             "fused": s["fused"],
             "fusion_pred": s["fusion_pred"],
@@ -280,36 +374,12 @@ class Pipeline:
             "specialist_alarms": s["spec_alarms"],
             "route": "uncertain" if degraded else s["route"],
             "verdict": "attack" if s["fusion_pred"] else "normal",
-            "degraded": degraded,
             "gray": s["gray"],
             "dispersion": s["dispersion"],
             "ood_frac": s["ood_frac"],
             "reason": _decide_reason(s) if not degraded else "degraded_escalation",
             "scoring_latency_ms": s["scoring_latency_ms"],
-            "decision_wall_ts": time.time(),
-            "runtime_version": RUNTIME_VERSION,
-            "provenance": {
-                "model_sha256": self.scorer.model_set["payload_sha256"],
-                "fusion_sha256": self.scorer.model_set.get("fusion_artifact_sha256"),
-                "manifest_ref": "PRODUCT_MANIFEST.json",
-            },
-            "teacher_label": None,
-            "teacher_confidence": None,
-            "teacher_latency_ms": None,
-            "flow": {
-                "dur_s": _num(data.get("flow_duration")),
-                "bytes": _num((data.get("totlen_fwd_pkts") or 0)
-                              + (data.get("totlen_bwd_pkts") or 0))
-                if data.get("totlen_fwd_pkts") is not None
-                or data.get("totlen_bwd_pkts") is not None else None,
-                "pkts": _num((data.get("tot_fwd_pkts") or 0)
-                             + (data.get("tot_bwd_pkts") or 0))
-                if data.get("tot_fwd_pkts") is not None
-                or data.get("tot_bwd_pkts") is not None else None,
-            },
-            "attrs": {k: str(data.get(k)) for k in
-                      ("src_ip", "src_port", "dst_ip", "dst_port", "protocol")},
-        }
+        })
         if self.record_features:
             rec["x_raw"] = [_num(v) for v in x]
         with self._lock:
@@ -324,6 +394,109 @@ class Pipeline:
         # EVERY decision (attack + normal + uncertain); additive only.
         self.correlation.submit(rec)
 
+    def _flow_summary(self, data):
+        def _pkts_sum(f, b):
+            return _num((f or 0) + (b or 0)) \
+                if f is not None or b is not None else None
+        return {
+            "dur_s": _num(data.get("flow_duration")),
+            "bytes": _num((data.get("totlen_fwd_pkts") or 0)
+                          + (data.get("totlen_bwd_pkts") or 0))
+            if data.get("totlen_fwd_pkts") is not None
+            or data.get("totlen_bwd_pkts") is not None else None,
+            "pkts": _pkts_sum(data.get("tot_fwd_pkts"),
+                              data.get("tot_bwd_pkts")),
+        }
+
+    def _base_record(self, data, emitter, key):
+        """Decision-log contract fields shared by scored and error lines."""
+        return {
+            "type": "decision",
+            "key": key,
+            "ts": str(data.get("timestamp")),
+            "mode": self.mode,
+            "emitter": emitter,
+            "degraded": bool(getattr(self.teacher, "degraded", False)),
+            "decision_wall_ts": time.time(),
+            "runtime_version": RUNTIME_VERSION,
+            "provenance": {
+                "model_sha256": self.scorer.model_set["payload_sha256"],
+                "fusion_sha256":
+                    self.scorer.model_set.get("fusion_artifact_sha256"),
+                "manifest_ref": "PRODUCT_MANIFEST.json",
+            },
+            "teacher_label": None,
+            "teacher_confidence": None,
+            "teacher_latency_ms": None,
+            "flow": self._flow_summary(data),
+            "attrs": {k: str(data.get(k)) for k in
+                      ("src_ip", "src_port", "dst_ip", "dst_port",
+                       "protocol")},
+        }
+
+    def _ingest_error(self, data, emitter, exc, t0):
+        """P0-2: structured, auditable error path. Emits ONE error
+        decision (route uncertain — escalated, never normal; verdict
+        error — never aggregated as an attack), ONE ingest_error event,
+        and updates the counters. The raw evidence stays on disk.
+        Last resort: a failure INSIDE this handler must never kill the
+        capture thread — it degrades to a fatal ingest_error event."""
+        try:
+            self._ingest_error_inner(data, emitter, exc, t0)
+        except Exception as e2:
+            try:
+                self.sink({"type": "ingest_error_fatal",
+                           "error": str(exc)[:200],
+                           "handler_error": str(e2)[:200],
+                           "emitter": emitter,
+                           "ts": str(data.get("timestamp"))
+                           if isinstance(data, dict) else None,
+                           "runtime_version": RUNTIME_VERSION})
+            except Exception:
+                print(f"NIDS: ingest-error handler failed: {e2!r}; "
+                      f"original error: {exc!r}", file=sys.stderr)
+
+    def _ingest_error_inner(self, data, emitter, exc, t0):
+        err_class = ("nan_feature" if isinstance(exc, _NanFeatureError)
+                     else "scoring_error")
+        key = _safe_flow_key(data)
+        rec = self._base_record(data, emitter, key)
+        rec.update({
+            "detector_context": {},
+            "fused": None,
+            "fusion_pred": False,
+            "core_alert": False,
+            "specialist_alarms": {},
+            "route": "uncertain",
+            "verdict": "error",
+            "gray": False,
+            "dispersion": None,
+            "ood_frac": None,
+            "reason": "ingest_error",
+            "ingest_error": {"class": err_class,
+                             "message": str(exc)[:300]},
+            "scoring_latency_ms": round(
+                (time.perf_counter() - t0) * 1000.0, 3),
+        })
+        if self.record_features:
+            rec["x_raw"] = None
+        with self._lock:
+            self.decisions.append(rec)
+            self.ingest_errors["ingest_errors_total"] += 1
+            self.ingest_errors["nan_feature_errors" if err_class == "nan_feature"
+                               else "scoring_errors"] += 1
+        jappend(self.decisions_path, rec)
+        self.sink({"type": "ingest_error",
+                   "error_class": err_class,
+                   "error": str(exc)[:300],
+                   "key": key,
+                   "emitter": emitter,
+                   "ts": rec["ts"],
+                   "runtime_version": RUNTIME_VERSION})
+        # correlation consumes EVERY decision (spec §7) — an errored
+        # flow is still a real observed flow
+        self.correlation.submit(rec)
+
     def merge_teacher(self, corr: dict, teacher_done_ts: float) -> int:
         n = 0
         with self._lock:
@@ -336,11 +509,24 @@ class Pipeline:
                         (teacher_done_ts - r["decision_wall_ts"]) * 1000.0, 1)
                     n += 1
             lines = list(self.decisions)
-        tmp = self.decisions_path.with_suffix(".tmp")
+        # P0-1: the label-merge rewrite persists THIS run's lines only —
+        # it must never truncate evidence appended by previous runs.
+        # No labels => no rewrite at all (file stays byte-identical).
+        # Corner: if the file somehow holds FEWER lines than this run
+        # produced (external truncation mid-run), keep=[] is the safe
+        # choice — this run's labeled lines are never dropped.
+        if n == 0:
+            return n
+        p = self.decisions_path
+        existing = p.read_text().splitlines() if p.is_file() else []
+        keep = existing[:-len(lines)] if len(existing) >= len(lines) else []
+        tmp = p.with_suffix(".tmp")
         with open(tmp, "w") as f:
+            for l in keep:
+                f.write(l + "\n")
             for r in lines:
                 f.write(json.dumps(r) + "\n")
-        tmp.replace(self.decisions_path)
+        tmp.replace(p)
         return n
 
     def enqueue_cases(self):
@@ -386,6 +572,7 @@ class Pipeline:
             "thresholds": self.scorer.tau,
             "flows": len(self.decisions),
             "ingest": stats,
+            "ingest_errors": dict(self.ingest_errors),
             "route_counts": route_counts(self.decisions),
             "emitter_counts": emitter_counts(self.decisions),
             "budgets": budget_summary(self.decisions),
@@ -428,11 +615,10 @@ def run_replay(pcaps, out_dir, scorer, teacher=None):
         p.teacher.join(timeout=60)
     report = p.run_common_tail(stats)
     report["replay"] = {"pcaps": [str(x) for x in pcaps]}
-    merged = {}
-    if p.report_path.exists():
-        merged = json.loads(p.report_path.read_text())
-    merged.update(report)
-    p.report_path.write_text(json.dumps(merged, indent=2))
+    report["run_dir"] = str(p.out_dir)
+    # P0-1: each run owns its directory — the report is written fresh,
+    # never merged with a previous run's report
+    p.report_path.write_text(json.dumps(report, indent=2))
     print(json.dumps({k: report[k] for k in
                       ("mode", "flows", "route_counts", "budgets", "queue")},
                      indent=2))
@@ -471,11 +657,10 @@ def run_live_mode(iface, pcap_stream, out_dir, scorer, eve_path,
                      err_log=capture_err_log)
     p.teacher.stop()
     report = p.run_common_tail(stats)
-    merged = {}
-    if p.report_path.exists():
-        merged = json.loads(p.report_path.read_text())
-    merged.update(report)
-    p.report_path.write_text(json.dumps(merged, indent=2))
+    report["run_dir"] = str(p.out_dir)
+    # P0-1: each run owns its directory — the report is written fresh,
+    # never merged with a previous run's report
+    p.report_path.write_text(json.dumps(report, indent=2))
     print(json.dumps({k: report[k] for k in
                       ("mode", "flows", "route_counts", "budgets", "queue")},
                      indent=2))
@@ -483,13 +668,17 @@ def run_live_mode(iface, pcap_stream, out_dir, scorer, eve_path,
 
 
 def status(out_dir):
-    """Report summary (v13 status; model_set pointer logic removed)."""
-    out_dir = Path(out_dir)
-    rep = out_dir / "live_report.json"
-    if rep.exists():
+    """Report summary (v13 status; model_set pointer logic removed).
+    P0-1: resolves through the latest.json run pointer when out_dir is
+    a runs root (no live_report.json beside the pointer)."""
+    run_dir, run_id = resolve_run_dir(out_dir)
+    rep = Path(run_dir) / "live_report.json"
+    if rep.is_file():
         r = json.loads(rep.read_text())
-        print(json.dumps({k: r.get(k) for k in
-                          ("version", "mode", "flows", "route_counts",
-                           "budgets", "queue")}, indent=2))
+        out = {k: r.get(k) for k in
+               ("version", "mode", "flows", "route_counts",
+                "budgets", "queue")}
+        out["run_id"] = run_id or r.get("run_id")
+        print(json.dumps(out, indent=2))
     else:
         print(json.dumps({"status": "no report yet", "out_dir": str(out_dir)}))
