@@ -117,9 +117,9 @@ attack incidents, incidents preserved, evidence joined.
 
 | id | class | finding |
 |---|---|---|
-| F1 | **ACTUAL FAILURE (lifecycle)** | SIGTERM on a quiet interface does not terminate within 10 s (blocked read on dumpcap stdout; needs an arriving packet). Fallback used in all phases: SIGTERM the internal dumpcap → EOF → clean flush in ≈1 s. Reproduced 5/5 runs. (capture.py watchdog cannot unblock the read without traffic.) |
-| F2 | **ACTUAL FAILURE (evidence join)** | Sweep events emitted at drain NEVER join incidents: `run_common_tail` calls `aggregator.stop_flush()` (closes + enriches incidents) BEFORE `correlation.stop_flush()` (drain). Measured: 3B horizontal event referenced by 0/55+ incidents; 3C (traffic after attack) joins 62/62. No verdict impact; evidence join gap only. |
-| F3 | **ACTUAL FAILURE (capture, silent)** | NIDS-internal dumpcap drops 22–30 % of packets under multi-k-pps bursts (3B 29.7 %, 3C 22.4 %; 0 % in light phases); stderr is /devnull so drops are unlogged. Root cause narrowed by evidence: the parallel evidence dumpcap on the SAME interface recorded **0 drops** in the same seconds ⇒ loss is specific to the NIDS capture pipeline (internal dumpcap default buffers / python reader drain rate), NOT interface overload. No detection impact at current thresholds (K_V still arms at 6,893 ≫ 50), but port evidence is incomplete; forensic/completeness risk. |
+| F1 | **ACTUAL FAILURE (lifecycle)** — DIAGNOSED, operator fallback documented | SIGTERM on a quiet interface does not terminate within 10 s (blocked read on dumpcap stdout; needs an arriving packet). Fallback used in all phases: SIGTERM the internal dumpcap → EOF → clean flush in ≈1 s. Reproduced 5/5 runs. (capture.py watchdog cannot unblock the read without traffic.) |
+| F2 | **FIXED 2026-09-20 (was: ACTUAL FAILURE, evidence join)** | Sweep events emitted at drain never joined incidents: `run_common_tail` called `aggregator.stop_flush()` (closes + enriches incidents) BEFORE `correlation.stop_flush()` (drain). Measured: 3B horizontal event referenced by 0/55+ incidents; 3C (traffic after attack) joined 62/62. **Fix**: stop order swapped (drain first) — TDD (failing test first: `test_drain_emitted_sweep_event_joins_end_of_run_incident`), full suite 75/75, and live-verified on docker0 (quiet-interface sweep scenario: drain event joined both incidents). No verdict impact in any mode. |
+| F3 | **ACTUAL FAILURE (capture, silent)** — ROOT-CAUSED 2026-09-20 | NIDS-internal dumpcap drops 22–30 % of packets under multi-k-pps bursts (3B 29.7 %, 3C 22.4 %; 0 % in light phases); stderr is /devnull so drops are unlogged. **Root cause (controlled ladder, 6 concurrent consumers × identical bursts):** python/scapy `PcapReader` parses ≈6,445 pkt/s while scan bursts reach 60–100k pps → the dumpcap→pipe→reader boundary backs up → dumpcap pcap-writer drops. Ruled out: interface load (parallel file-sinking dumpcap: 0 drops at the same instants), pipe with trivial consumer (`cat`: 0 drops), ring size (64 MB ring: no improvement). A 65k-port double burst showed the full NIDS keeping 19.9 % yet still arming K_V. Remedies are architecture decisions (file-tail producer, or faster parser = P13 amendment) — owner decision, not applied. |
 | F4 | Observation (evidence caps) | sweep `decision_keys` capped at 256 (`keys_truncated=true` on the 6,895-decision event); incident key cap 256 explains "missing from incidents" counts (22/3A, 47/3C) — cap artifacts, not data loss. |
 | F5 | Benchmark/spec artifact | per-flow FP on short interactive flows (74.5 % 3A, 78 % 3C background) — known D28 flow-shape property, documented pre-Step-3; not a correlation-layer issue. Sweep flows route `uncertain` (not "normal" as the 2026-09-19 replay doc phrased it). |
 | F6 | Spec mismatch (doc only) | `tagged_matched_promoted` does not exist anywhere in this tree; `evaluation.py` defines `tagged_matched`/`tag_precision` only. The live metric reported here is `tagged_matched`. Term likely comes from a different version/branch. |
@@ -199,3 +199,70 @@ F1–F3 stand; none affect verdicts.
 
 Deferred to the separate document `KH_CALIBRATION.md` (no retune
 proposed here; K_H remains pinned at 50).
+
+## 11. Post-validation diagnostics (2026-09-20, follow-up session)
+
+High-priority items from the report were investigated with controlled
+experiments (`out/live_validation/diagnostics/`); the F2 defect was
+fixed and live-verified. No detector/threshold/parameter changes.
+
+### 11.1 F3 capture-loss root cause (ladder experiment)
+
+Six consumers ran CONCURRENTLY on identical double bursts (10k + 65k
+ports; 151,101 packets, per-socket drop stats):
+
+| consumer | captured | dropped | keep |
+|---|---:|---:|---:|
+| dumpcap → file (control) | 151,101 | 0 | 100 % |
+| pipe → `cat` | 151,101 | 0 | 100 % |
+| pipe → scapy PcapReader | 39,423 | 111,678 | 26.1 % |
+| pipe → PcapReader + cicflowmeter | 30,853 | 120,248 | 20.4 % |
+| pipe → `cat`, 64 MB ring | 151,101 | 0 | 100 % |
+| pipe → python reader, 64 MB ring | 37,019 | 114,082 | 24.5 % |
+| full NIDS (same bursts) | 30,095 | — | 19.9 % |
+
+**Root cause: python/scapy ingest throughput (≈6,445 pkt/s measured
+offline) vs 60–100k pps bursts — the dumpcap→pipe→reader boundary
+backs up and dumpcap's pcap writer drops.** Not interface load, not
+ring size, not the pipe itself. K_V still armed at 19.9 % capture
+(15,040 flows; 1 sweep event) — far-above-threshold scans survive;
+threshold-marginal ones (~50–70/window) may not.
+
+### 11.2 Memory soak (40 min, 7 bursts, 48,517 flows) — NO LEAK
+
+RSS grows with retained decisions at ≈3–3.5 KB/decision (the by-design
+O(n) in-memory decision list used by teacher merge) and — decisive —
+in the 5-minute quiet tail the RSS delta was **exactly 0.00 MB**
+(485.0 → 485.0) while decisions stayed flat. CPU settled ≈32 %; all 7
+bursts armed K_V (7 sweep events, one per burst — repeatability);
+scoring stayed flat (p99 ≈ 3 ms). Very long runs make the O(n)
+retention an operational scaling consideration (checkpoint/trim =
+owner decision), not a defect.
+
+### 11.3 Arrival lag — by-design D9 timeout, not a capture problem
+
+Across all phases (15,318 decisions), the minimum decision lag was
+30.0–30.7 s and **no decision ever arrived before 30 s**: the floor is
+exactly `ACTIVE_TIMEOUT_S = 30` + the 1 Hz sweeper tick + scoring.
+Light-load phases put ~100 % of lags in [30, 33] s; attack phases add
+7–14 s of drain queueing (p50 37 s, p95 44 s). Wall-clock alert
+latency in live mode is therefore ≈30 s + drain + 5 s correlation
+quiescence — a design parameter (D9), not a defect.
+
+### 11.4 F2 — fixed and live-verified
+
+Test-first fix of the stop order (`correlation.stop_flush()` before
+`aggregator.stop_flush()` in `run_common_tail`; nids/runtime.py).
+Failing test reproduced the defect (drain-only scenario joined `[]`);
+after the swap the test passes, the full suite passes 75/75 (incl.
+release gates), and the live quiet-interface sweep scenario joined the
+drain-emitted event to both closed incidents (pre-fix: 0).
+
+### 11.5 Per-flow layer improvement
+
+Owner-gated path documented in
+`docs/2026-09-20-live-validation/PERFLOW_RETUNE_PATH.md` (data first,
+offline retrain, loud promotion, Step 2 baseline re-pin, re-acceptance).
+Interim: alerting rides on incidents + sweep events (precision/recall
+1.0 measured); per-flow FPs consolidate to few incidents (reduction
+98.7–99.2 %) and repeat offenders are tagged by D30.

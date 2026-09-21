@@ -234,3 +234,42 @@ verdict is created, altered, or suppressed; `decisions.jsonl` and
   loopback max 200 IS the PortScan attack): substrate max distinct dst
   ports per (src, dst) in any 60 s = **6** ≪ `K_V = 50`. Reaching
   `K_V` is a STOP — owner amendment required, never a silent retune.
+
+### 7.1 Live-operation notes (measured 2026-09-20 live validation)
+
+Pinned by test `PipelineCorrelation.
+test_drain_emitted_sweep_event_joins_end_of_run_incident`:
+
+- **Stop order (F2 fix)**: `run_common_tail` drains the correlation
+  channel (`stop_flush`) BEFORE the aggregator closes its incidents.
+  A sweep key that emits only at drain (no post-burst decision proves
+  `QUIET_S`) must still back-join the end-of-run incidents via
+  `sweep_event_ids`. Measured pre-fix (3B, docker0): drain-emitted event
+  referenced by 0 incidents; post-fix: joined (unit + live verified).
+
+Operational findings (owner-decision items, no threshold/parameter
+changes):
+
+- **F1 — quiet-interface stop**: SIGTERM on an interface with no
+  in-flight packets does not terminate the run (dumpcap stdout read has
+  nothing to deliver; the watchdog close cannot unblock the reader).
+  Operator procedure: SIGTERM the internal `dumpcap` child → EOF → the
+  documented clean flush completes in ~1 s. Measured 5/5 runs.
+- **F3 — burst capture loss**: the python/scapy ingest parses ≈6.4k
+  pkt/s (measured, file-sourced pcap). Scan bursts reach 60–100k pps;
+  the dumpcap→pipe→reader boundary then drops 20–30 % of packets
+  (dumpcap pcap-writer level). Not the ring size, not the interface
+  (parallel file-sinking dumpcap: 0 drops at the same instants).
+  Detection margins absorbed it in the measured scenarios (K_V armed
+  with 6,893 of 10,000 ports); threshold-marginal scans (~50–70
+  ports/IPs per window) could be suppressed. Remedies are architecture
+  decisions (file-tail producer instead of pipe, or a faster parser =
+  P13 amendment) — not yet applied.
+- **Live margin data (docker0 substrate)**: background max distinct
+  dst ports per (src,dst,proto) per 60 s = 3; max distinct dst IPs per
+  src per 60 s = 7. K_V armed at 6,500–6,893 ports; K_H armed at 55–56
+  IPs. Zero false sweep activations in ~20 min of background traffic.
+  Live flow timestamps are second-truncated (cicflowmeter), and
+  decisions arrive via the 30 s D9 idle sweeper (arrival lag p50
+  ≈ 31 s; +7–14 s drain queueing under burst) — by design, not a
+  capture defect.

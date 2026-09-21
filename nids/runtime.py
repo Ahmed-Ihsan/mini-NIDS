@@ -362,8 +362,15 @@ class Pipeline:
             })
 
     def run_common_tail(self, stats):
-        agg = self.aggregator.stop_flush()
+        # F2 (live validation 2026-09-20): drain the correlation channel
+        # BEFORE the aggregator closes its incidents — an armed key with no
+        # post-burst decision emits only here, and enrich_incident joins
+        # events from the channel's emitted list at close time. Draining
+        # first lets drain-emitted sweep events back-join the end_of_run
+        # incidents; the reverse order orphaned them (measured: 3B
+        # horizontal event referenced by 0 incidents, 3C joined 62/62).
         correlation = self.correlation.stop_flush()
+        agg = self.aggregator.stop_flush()
         teacher_done = time.time()
         self.corr = self.teacher.correlate(self.decisions)
         n_labeled = self.merge_teacher(self.corr, teacher_done)

@@ -546,6 +546,44 @@ class PipelineCorrelation(unittest.TestCase):
             self.assertEqual(len(dec), 63)   # raw log untouched
             self.assertEqual(rep["aggregation"]["incidents"], 1)
 
+    def test_drain_emitted_sweep_event_joins_end_of_run_incident(self):
+        """F2 (live validation 2026-09-20): a sweep key that emits only at
+        drain (no post-burst decision ever proves quiet) must still join
+        the incidents closed at end_of_run. The correlation channel must
+        drain BEFORE the aggregator closes/enriches its incidents."""
+        with tempfile.TemporaryDirectory() as td:
+            from nids.runtime import AuditWorker, Pipeline
+            p = Pipeline("replay", _StubScorer(), td)
+            p.worker = AuditWorker(p.sink, td)
+            p.worker.start()
+            for i in range(60):     # sweep: verdict normal, no quiet driver
+                p.handle_flow(_flow(1000.0 + i * 0.001, 0.10,
+                                    dport=10000 + i), "gc")
+            # attacks inside the quiet window: arming happens at 1000.049,
+            # so the due deadline is 1005.049 — both attacks precede it and
+            # NO decision ever proves quiescence -> drain-only emission
+            p.handle_flow(_flow(1003.0, 0.95), "gc")    # attack (same key)
+            p.handle_flow(_flow(1003.5, 0.95), "gc")    # attack (same key)
+            # NOTE: no further decisions — quiescence is never proven and
+            # the armed key emits only at drain (end_of_run semantics)
+            rep = p.run_common_tail({"packets": 0})
+            self.assertEqual(rep["correlation"]["sweep_events"], 1)
+            lines = [json.loads(l) for l in
+                     (Path(td) / "correlation.jsonl").read_text()
+                     .splitlines()]
+            self.assertEqual(lines[0]["type"], "sweep_event")
+            self.assertEqual(lines[0]["n_distinct_ports"], 61)
+            self.assertEqual(lines[0]["n_decisions"], 62)
+            self.assertEqual(lines[0]["last_ts"], 1003.5)
+            incs = [json.loads(l) for l in
+                    (Path(td) / "incidents.jsonl").read_text()
+                    .splitlines()]
+            self.assertEqual(len(incs), 1)   # closed end_of_run
+            # F2: the drain-emitted event must be back-joined to the
+            # incident (pre-fix this was [] — aggregator enriched first)
+            self.assertEqual(incs[0]["correlation"]["sweep_event_ids"],
+                             ["COR-000001"])
+
 
 _WIN_KEYS = {"1.1.1.1:5-2.2.2.2:80-6", "9.9.9.9:7-8.8.8.8:9-17"}
 
