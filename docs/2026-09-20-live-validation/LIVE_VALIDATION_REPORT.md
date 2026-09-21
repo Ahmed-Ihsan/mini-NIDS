@@ -117,9 +117,9 @@ attack incidents, incidents preserved, evidence joined.
 
 | id | class | finding |
 |---|---|---|
-| F1 | **ACTUAL FAILURE (lifecycle)** — DIAGNOSED, operator fallback documented | SIGTERM on a quiet interface does not terminate within 10 s (blocked read on dumpcap stdout; needs an arriving packet). Fallback used in all phases: SIGTERM the internal dumpcap → EOF → clean flush in ≈1 s. Reproduced 5/5 runs. (capture.py watchdog cannot unblock the read without traffic.) |
+| F1 | **FIXED 2026-09-20 (was: ACTUAL FAILURE, lifecycle)** | SIGTERM on a quiet interface did not terminate within 10 s (blocked read on dumpcap stdout; needs an arriving packet); reproduced 5/5. **Fix**: the stop watchdog now terminates the dumpcap child (closing write end EOFs the blocked read) instead of only closing the stream. TDD: `tests/test_capture.py::QuietStop`; live-verified — SIGTERM alone on a quiet docker0 ran the full clean flush (report written, `interrupted: False`). Operator fallback no longer required. |
 | F2 | **FIXED 2026-09-20 (was: ACTUAL FAILURE, evidence join)** | Sweep events emitted at drain never joined incidents: `run_common_tail` called `aggregator.stop_flush()` (closes + enriches incidents) BEFORE `correlation.stop_flush()` (drain). Measured: 3B horizontal event referenced by 0/55+ incidents; 3C (traffic after attack) joined 62/62. **Fix**: stop order swapped (drain first) — TDD (failing test first: `test_drain_emitted_sweep_event_joins_end_of_run_incident`), full suite 75/75, and live-verified on docker0 (quiet-interface sweep scenario: drain event joined both incidents). No verdict impact in any mode. |
-| F3 | **ACTUAL FAILURE (capture, silent)** — ROOT-CAUSED 2026-09-20 | NIDS-internal dumpcap drops 22–30 % of packets under multi-k-pps bursts (3B 29.7 %, 3C 22.4 %; 0 % in light phases); stderr is /devnull so drops are unlogged. **Root cause (controlled ladder, 6 concurrent consumers × identical bursts):** python/scapy `PcapReader` parses ≈6,445 pkt/s while scan bursts reach 60–100k pps → the dumpcap→pipe→reader boundary backs up → dumpcap pcap-writer drops. Ruled out: interface load (parallel file-sinking dumpcap: 0 drops at the same instants), pipe with trivial consumer (`cat`: 0 drops), ring size (64 MB ring: no improvement). A 65k-port double burst showed the full NIDS keeping 19.9 % yet still arming K_V. Remedies are architecture decisions (file-tail producer, or faster parser = P13 amendment) — owner decision, not applied. |
+| F3 | **FIXED 2026-09-20 (was: ACTUAL FAILURE, capture, silent)** | NIDS-internal dumpcap dropped 22–30 % of packets under multi-k-pps bursts. **Root cause (controlled ladder)**: python/scapy `PcapReader` parses ≈6,445 pkt/s vs 60–100k pps bursts → dumpcap→pipe→reader backpressure → pcap-writer drops (interface load, ring size, and the pipe itself all ruled out). **Fix**: `--capture-file` producer (`DumpcapFileTail` + `PcapTailFile`): dumpcap writes a pcap FILE (the buffer — backpressure structurally impossible) and the consumer tails it; stderr now logged instead of /devnull. Live-verified on the same double burst: ingest **99.995 %** (was 19.9 %), **0 drops**, sweep evidence **10,000/10,000 ports** (was 6,893), K_V armed, event joined. Trade-off noted: more retained flows → end-of-run merge/flush latency grows (minutes at ~75k flows) — inherent to the documented full-rewrite shutdown, unchanged by this fix. |
 | F4 | Observation (evidence caps) | sweep `decision_keys` capped at 256 (`keys_truncated=true` on the 6,895-decision event); incident key cap 256 explains "missing from incidents" counts (22/3A, 47/3C) — cap artifacts, not data loss. |
 | F5 | Benchmark/spec artifact | per-flow FP on short interactive flows (74.5 % 3A, 78 % 3C background) — known D28 flow-shape property, documented pre-Step-3; not a correlation-layer issue. Sweep flows route `uncertain` (not "normal" as the 2026-09-19 replay doc phrased it). |
 | F6 | Spec mismatch (doc only) | `tagged_matched_promoted` does not exist anywhere in this tree; `evaluation.py` defines `tagged_matched`/`tag_precision` only. The live metric reported here is `tagged_matched`. Term likely comes from a different version/branch. |
@@ -266,3 +266,28 @@ offline retrain, loud promotion, Step 2 baseline re-pin, re-acceptance).
 Interim: alerting rides on incidents + sweep events (precision/recall
 1.0 measured); per-flow FPs consolidate to few incidents (reduction
 98.7–99.2 %) and repeat offenders are tagged by D30.
+
+### 11.6 F1 + F3 — fixed and live-verified (same session)
+
+Both fixes are runtime-infrastructure only (no detector, threshold,
+weight, flow-extraction, or parameter change):
+
+- **F1** (`nids/capture.py` watchdog): stop now terminates the dumpcap
+  child → EOF unblocks the reader → documented flush. Tests:
+  `tests/test_capture.py::QuietStop`. Live: SIGTERM-only stop on quiet
+  docker0 completed with a full report.
+- **F3** (`DumpcapFileTail` + `PcapTailFile`, CLI `--capture-file`):
+  dumpcap writes a pcap FILE; the run tails it. The file absorbs bursts,
+  so drops are structurally impossible at any consumer speed; dumpcap
+  stderr is logged (drop visibility). D21 pipe/FIFO mode remains
+  available; file-tail is the recommended production mode (owner-
+  approved §7.1 amendment).
+- **Live verification (65k+10k double burst, docker0)**: NIDS ingest
+  151,104 / 151,111 reference packets (**99.995 %**, was 19.9 %);
+  internal dumpcap 0 drops; sweep event COR-000001 with
+  **n_distinct_ports = 10,000 of 10,000** (was 6,893); K_V armed; event
+  joined to the incident (F2 fix); scoring p50 1.72 ms across 75,542
+  flows; SIGTERM-only clean stop.
+- Operational note: with ~75k flows the end-of-run merge/flush takes
+  minutes (documented full-rewrite shutdown) — unchanged by this fix;
+  longer validation waits must budget for it.

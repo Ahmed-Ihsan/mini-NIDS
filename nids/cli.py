@@ -55,9 +55,13 @@ def cmd_live(args):
     from .alerts import LiveTeacher
     from .runtime import run_live_mode
     teacher = LiveTeacher(args.eve)
+    err_log = (args.capture_file + ".dumpcap.err"
+               if args.capture_file else None)
     run_live_mode(args.iface, args.pcap_stream, args.out, _scorer(),
                   eve_path=args.eve, teacher=teacher,
-                  record_features=args.record_features)
+                  record_features=args.record_features,
+                  capture_file=args.capture_file,
+                  capture_err_log=err_log)
     return 0
 
 
@@ -123,6 +127,10 @@ def main(argv=None):
     lv.add_argument("-i", "--iface", required=True)
     lv.add_argument("--pcap-stream", default=None,
                     help="FIFO producer instead of dumpcap (D21)")
+    lv.add_argument("--capture-file", default=None,
+                    help="F3: dumpcap writes this pcap FILE and the run "
+                         "tails it (no burst drops; recommended). Default: "
+                         "dumpcap stdout pipe")
     lv.add_argument("--eve", required=True, help="Suricata eve.json (D20)")
     lv.add_argument("--out", default=str(DEFAULT_OUT))
     lv.add_argument("--record-features", action="store_true")

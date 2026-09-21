@@ -440,8 +440,11 @@ def run_replay(pcaps, out_dir, scorer, teacher=None):
 
 
 def run_live_mode(iface, pcap_stream, out_dir, scorer, eve_path,
-                  teacher=None, record_features=False):
-    """Live assembly (v13 run_live_mode; scorer/paths injected)."""
+                  teacher=None, record_features=False,
+                  capture_file=None, capture_err_log=None):
+    """Live assembly (v13 run_live_mode; scorer/paths injected). F3:
+    capture_file selects the no-drop file-tail producer instead of the
+    dumpcap stdout pipe."""
     from .capture import run_live
     p = Pipeline("live", scorer, out_dir, teacher=teacher,
                  record_features=record_features)
@@ -463,7 +466,9 @@ def run_live_mode(iface, pcap_stream, out_dir, scorer, eve_path,
     print(f"live on {iface} via "
           f"{'FIFO ' + str(pcap_stream) if pcap_stream else 'dumpcap'} — "
           f"Ctrl-C to stop")
-    stats = run_live(iface, pcap_stream, p.handle_flow, stop)
+    stats = run_live(iface, pcap_stream, p.handle_flow, stop,
+                     capture_file=capture_file,
+                     err_log=capture_err_log)
     p.teacher.stop()
     report = p.run_common_tail(stats)
     merged = {}
