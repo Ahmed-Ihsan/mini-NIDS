@@ -46,6 +46,31 @@ run, never deleted or rewritten by later runs.
 6. **Memory** — `systemctl --user show nids.service -p MemoryPeak`
    (or `systemctl --user status`) not growing without bound.
 
+## FPR measurement (window protocol)
+
+Tool: `python3 docs/2026-09-22-limited-deployment/fpr.py` (read-only;
+see `--help`). Three levels, never mixed:
+
+1. **Reference-window estimate** — over a stretch the owner declares
+   attack-free (no scans/tests): raw per-flow flag rate =
+   attack decisions / flows. Currently ~0.57% on ordinary browsing —
+   dominated by the documented short-flow OOD regime (README §Known
+   limitations: loopback/short interactive flows).
+2. **Incident adjudication** (`--adjudicate`) — y/n per incident →
+   FPR_incident with Wilson 95% CI. THE operational unit: the
+   sessionizer exists to make this number meaningful.
+3. **Deterministic replay** — record a benign-hour pcap
+   (`live --capture-file`), replay it, count exactly (for the final
+   release decision).
+
+Rules:
+- `route == "uncertain"` is ESCALATION, not FP — report it separately
+  as an operational cost (currently ~80% — the degraded/uncertain
+  manifold, expected per D20 and the OOD limitation).
+- `verdict == "error"` lines are excluded from both sides of any rate.
+- Each adjudicated FP gets a one-line log: dst/service + why benign →
+  feeds the post-window owner decision.
+
 ## Abort criteria (stop the window, keep the evidence)
 
 - Crash/restart loop (NRestarts climbing).
