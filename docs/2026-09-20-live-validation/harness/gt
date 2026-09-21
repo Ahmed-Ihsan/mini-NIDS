@@ -1,0 +1,5 @@
+#!/bin/bash
+# Ground-truth event logger. Usage: gt PHASE_DIR EVENT [DETAIL]
+D=$1; E=$2; X=${3:-}
+printf '{"ts_epoch": %s, "ts_iso": "%s", "event": "%s", "detail": "%s"}\n' \
+  "$(date +%s.%N)" "$(date --iso-8601=ns)" "$E" "$X" >> "$D/ground_truth.jsonl"
