@@ -190,6 +190,50 @@ class P01PointerFollowUps(unittest.TestCase):
             self.assertEqual(ptr["flows"], 7)
             self.assertIn("finished_utc", ptr)
 
+    def test_resolve_prefers_pointer_over_stale_root_files(self):
+        """A runs root with a LEGACY pre-P0-1 report sitting directly in
+        it must still resolve through the latest.json pointer — the
+        stale root report must never mask the active run."""
+        from nids.runtime import resolve_run_dir
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # legacy loose evidence (pre-P0-1 layout)
+            (root / "decisions.jsonl").write_text('{"old": true}\n')
+            (root / "live_report.json").write_text(
+                '{"flows": 1358, "mode": "live"}')
+            run_dir = root / "run-active"
+            run_dir.mkdir()
+            (run_dir / "decisions.jsonl").write_text('{"new": true}\n')
+            (root / "latest.json").write_text(json.dumps(
+                {"run_id": "run-active",
+                 "run_dir": str(run_dir.resolve()),
+                 "mode": "live", "started_utc": "t1"}))
+            got, run_id = resolve_run_dir(root)
+            self.assertEqual(got, run_dir.resolve())
+            self.assertEqual(run_id, "run-active")
+
+    def test_no_run_dir_litter_when_scorer_load_fails(self):
+        """#4 live-test finding: the run dir + pointer must be allocated
+        AFTER the scorer loads — a refused/failed load leaves no empty
+        run-<id> dir and no misleading latest.json pointer."""
+        import argparse as _argparse
+        import nids.cli as cli
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            eve = td / "eve.json"
+            eve.write_text("")
+            args = _argparse.Namespace(
+                iface="lo", pcap_stream=None, eve=str(eve), out=str(td),
+                record_features=False, capture_file=None)
+            from nids import runtime as _rt
+            with mock.patch.object(cli, "_scorer",
+                                   side_effect=SystemExit("refused")), \
+                 mock.patch.object(_rt, "allocate_run_dir",
+                                   wraps=_rt.allocate_run_dir) as alloc:
+                with self.assertRaises(SystemExit):
+                    cli.cmd_live(args)
+            alloc.assert_not_called()   # nothing littered on refusal
+
 
 # ---------------------------------------------------------------- P0-2
 

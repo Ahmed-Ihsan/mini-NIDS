@@ -5,6 +5,18 @@ Capture privileges come from the `wireshark` group + dumpcap file caps
 (`cap_net_admin,cap_net_raw=ep` on `/usr/bin/dumpcap`) — verified available
 in the real `systemctl --user` execution context (Step 10 live test).
 
+## Interpreter & integrity gate (#4 hardening)
+
+- `ExecStart` launches the **validated interpreter by absolute path**
+  (`/home/ahmed/anaconda3/bin/python3` — the environment where P13 pins,
+  bitwise parity and every release gate pass). Never a bare `python3`
+  PATH lookup: `/usr/bin/python3` (3.14) has the four direct pins but no
+  parity evidence on this checkout and a transitive drift (scipy 1.18.0).
+- `ExecStartPre` runs `nids.cli verify` under the SAME interpreter — the
+  service REFUSES to start on any artifact/contract/source drift.
+- A stop during the ~30 s scorer load exits **cleanly (code 0)** — no
+  restart loop, no empty run directory.
+
 ## Install
 
 ```bash
@@ -27,9 +39,18 @@ journalctl --user -u nids.service -f
 systemctl --user stop nids.service      # SIGTERM -> clean flush + report
 ```
 
-Decision/evidence files land in
-`product/v1.9/out/live_runs/service/` (`decisions.jsonl`,
-`loop_events.jsonl`, `live_report.json` — written on clean stop).
+## Evidence layout (P0-1 run lifecycle)
+
+`--out` (`product/v1.9/out/live_runs/service`) is a **runs root**: every
+live run gets a fresh `run-<UTC>-<id>/` directory holding
+`decisions.jsonl`, `incidents.jsonl`, `correlation.jsonl`,
+`loop_events.jsonl`, `feedback_queue.jsonl` and the clean-stop
+`live_report.json`. A `latest.json` pointer at the runs root names the
+active run; `status`/`doctor` resolve through it. **Crash or restart
+never deletes prior evidence** — the unlinked-startup behavior is gone.
+
+Legacy loose files from pre-P0-1 runs may still sit directly in the
+runs root; they are historical and never rewritten.
 
 ## Capability verification (G6 user-service gate, owner decision 4)
 
@@ -42,8 +63,12 @@ timeout 6 dumpcap -i lo -q -w /tmp/probe.pcap   # rc=124 (timeout) = OK
 
 Measured 2026-09-18 (Step 10): file caps present; user-context dumpcap OK;
 bounded `systemctl --user start nids.service` live run on `wlp0s20f3`
-produced decisions and a clean-stop report — see the Step 10 report and
-`out/live_runs/service/live_report.json`.
+produced decisions and a clean-stop report.
+
+Re-validated 2026-09-22 (#4 stop/start test, final code): clean start →
+115 flows (p99 24.7 ms) clean stop + report; restart → fresh `run-<id>`
+dir, prior run's evidence byte-identical; SIGTERM during scorer load →
+clean exit 0, zero directory litter.
 
 If dumpcap is ever unavailable, the CLI falls back to the D21 FIFO producer:
 `python3 -m nids.cli live -i lo --pcap-stream <fifo> --eve …`.

@@ -138,11 +138,11 @@ def allocate_run_dir(runs_root, mode):
 def resolve_run_dir(out_dir):
     """P0-1: map a CLI --out (runs root OR exact run dir) to the active
     run directory. Returns (run_dir, run_id or None). Used by status,
-    doctor — anything that reads a run's files after the fact."""
+    doctor — anything that reads a run's files after the fact.
+    Precedence: the latest.json pointer WINS over any legacy loose
+    report sitting directly in a runs root (pre-P0-1 layout) — a stale
+    root file must never mask the active run."""
     out_dir = Path(out_dir)
-    if ((out_dir / "decisions.jsonl").is_file()
-            or (out_dir / "live_report.json").is_file()):
-        return out_dir, None
     ptr = out_dir / "latest.json"
     if ptr.is_file():
         try:
@@ -152,6 +152,9 @@ def resolve_run_dir(out_dir):
                 return rd, p.get("run_id")
         except (OSError, ValueError, KeyError, TypeError):
             pass
+    if ((out_dir / "decisions.jsonl").is_file()
+            or (out_dir / "live_report.json").is_file()):
+        return out_dir, None
     return out_dir, None
 
 

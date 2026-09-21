@@ -5,8 +5,15 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-Environment="PYTHONPATH=/home/ahmed/Documents/myProject/MazeGame/test 10/product/v1.9"
-ExecStart=/usr/bin/python3 -m nids.cli live -i wlp0s20f3 --eve /var/log/suricata/eve.json --out "/home/ahmed/Documents/myProject/MazeGame/test 10/product/v1.9/out/live_runs/service"
+# P0-1: --out is a RUNS ROOT — every live run gets a fresh run-<id>
+# directory + latest.json pointer; crash/restart preserves evidence.
+# #4 hardening: absolute WorkingDirectory + the VALIDATED interpreter
+# (P13 pins + parity/gates battery) — never a bare `python3` PATH
+# lookup. ExecStartPre refuses the start on any integrity drift.
+WorkingDirectory=/home/ahmed/Documents/myProject/product/v1.9
+Environment="PYTHONPATH=/home/ahmed/Documents/myProject/product/v1.9"
+ExecStartPre=/home/ahmed/anaconda3/bin/python3 -m nids.cli verify
+ExecStart=/home/ahmed/anaconda3/bin/python3 -m nids.cli live -i wlp0s20f3 --eve /var/log/suricata/eve.json --out "/home/ahmed/Documents/myProject/product/v1.9/out/live_runs/service"
 Restart=on-failure
 RestartSec=5
 

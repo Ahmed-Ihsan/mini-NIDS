@@ -79,14 +79,32 @@ def cmd_replay(args):
 
 
 def cmd_live(args):
+    import signal
+    import threading
     from .alerts import LiveTeacher
     from .runtime import allocate_run_dir, run_live_mode
     teacher = LiveTeacher(args.eve)
     err_log = (args.capture_file + ".dumpcap.err"
                if args.capture_file else None)
-    run_dir = allocate_run_dir(args.out, "live")    # P0-1: fresh run dir
+    # #4 live-stop finding: SIGTERM must NOT hard-kill during the
+    # (~30s) scorer load — install the handlers BEFORE loading and exit
+    # cleanly (code 0, no restart loop) if a stop arrives mid-load.
+    stop = threading.Event()
+
+    def _bye(signum, frame):
+        stop.set()
+
+    signal.signal(signal.SIGTERM, _bye)
+    signal.signal(signal.SIGINT, _bye)
+    scorer = _scorer()                    # load (~30s) happens FIRST...
+    if stop.is_set():
+        print("live: stop requested during scorer load — clean exit")
+        return 0
+    # ...THEN the run dir + pointer are allocated: a refused/failed
+    # load litters neither a run-<id> dir nor latest.json (P0-1)
+    run_dir = allocate_run_dir(args.out, "live")
     report = run_live_mode(args.iface, args.pcap_stream, str(run_dir),
-                           _scorer(), eve_path=args.eve, teacher=teacher,
+                           scorer, eve_path=args.eve, teacher=teacher,
                            record_features=args.record_features,
                            capture_file=args.capture_file,
                            capture_err_log=err_log)
