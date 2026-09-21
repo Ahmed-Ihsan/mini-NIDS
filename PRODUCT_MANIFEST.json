@@ -61,7 +61,7 @@
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
       "product/v1.9/nids/runtime.py": {
-        "sha256": "d681e981c8acc878d7b4d294fd901e6ac3198d6687fa86b08933729d1bdb7921",
+        "sha256": "984d6420f9827e4a7eb90f274e6cc2a750ecaee19d237daa841f94af0aa59450",
         "state": "extracted",
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
@@ -202,6 +202,30 @@
       "parity": "PASS",
       "runtime_gates": "PASS",
       "verdict": "PASS"
+    },
+    "p0_hardening_2026-09-22": {
+      "status": "CLOSED — limited deployment approved",
+      "recorded_utc": "2026-09-22T01:50:00Z",
+      "scope": "operational hardening ONLY — frozen detector, weights, thresholds, calibration and artifacts untouched (models/ diff empty; P2/P3/P4 re-verified)",
+      "items": {
+        "P0-1_run_lifecycle": "startup never deletes evidence (incl. merge_teacher rewrite vector); run-<id> dirs + latest.json pointer; crash/restart preserves prior runs byte-identical",
+        "P0-2_fault_isolation": "per-flow error boundary: structured ingest_error event + audit-escalated error decision (route uncertain, verdict error) + ingest_errors counters; capture always survives (last-resort guarded)",
+        "P0-3_artifact_bound_startup": "sha256 of live_trial.pkl + d28_fusion.json verified against manifest pins BEFORE pickle.load; any mismatch/missing pin/missing manifest refuses startup",
+        "4_service_unit": "validated interpreter by absolute path + ExecStartPre verify gate + WorkingDirectory pinned; SIGTERM during scorer load exits cleanly; installed-unit-vs-pinned-unit drift made release-blocking (tests/test_service_unit.py)"
+      },
+      "commits": ["3da753a", "5e54de5"],
+      "verification": {
+        "integrity": "PASS (15 checks)",
+        "parity_golden": "PASS (bitwise P9; S2 golden 1.11e-16)",
+        "release_gates": "PASS (P10-P18)",
+        "p0_suite": "tests/test_p0_hardening.py 22 PASS + tests/test_service_unit.py 7 PASS (TDD)",
+        "live_stop_start": "start -> verify PASS in journal -> 115 flows p99 24.7ms clean stop + report; SIGTERM during load -> clean exit 0, zero dir litter; restart -> prior evidence byte-identical"
+      },
+      "deployment": {
+        "decision": "owner-approved: systemctl --user enable --now nids.service; 48-72h monitoring window",
+        "protocol": "docs/2026-09-22-limited-deployment/MONITORING.md",
+        "final_release": "gated on the monitoring window results (owner decision at window end)"
+      }
     },
     "environment_restoration_2026-09-19": {
       "status": "RESOLVED",

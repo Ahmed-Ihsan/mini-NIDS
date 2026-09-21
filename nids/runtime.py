@@ -673,7 +673,9 @@ def run_live_mode(iface, pcap_stream, out_dir, scorer, eve_path,
 def status(out_dir):
     """Report summary (v13 status; model_set pointer logic removed).
     P0-1: resolves through the latest.json run pointer when out_dir is
-    a runs root (no live_report.json beside the pointer)."""
+    a runs root (no live_report.json beside the pointer). Monitoring:
+    an ACTIVE run (pointer present, report not yet written) reports
+    running identity + live decision count instead of 'no report yet'."""
     run_dir, run_id = resolve_run_dir(out_dir)
     rep = Path(run_dir) / "live_report.json"
     if rep.is_file():
@@ -683,5 +685,25 @@ def status(out_dir):
                 "budgets", "queue")}
         out["run_id"] = run_id or r.get("run_id")
         print(json.dumps(out, indent=2))
-    else:
-        print(json.dumps({"status": "no report yet", "out_dir": str(out_dir)}))
+        return
+    ptr = Path(out_dir) / "latest.json"
+    if ptr.is_file():
+        try:
+            p = json.loads(ptr.read_text())
+            n = 0
+            dec = Path(run_dir) / "decisions.jsonl"
+            if dec.is_file():
+                with open(dec, "rb") as fh:
+                    n = sum(1 for _ in fh)
+            print(json.dumps({
+                "status": "running",
+                "run_id": p.get("run_id"),
+                "run_dir": str(run_dir),
+                "mode": p.get("mode"),
+                "started_utc": p.get("started_utc"),
+                "flows_so_far": n,
+            }, indent=2))
+            return
+        except (OSError, ValueError):
+            pass
+    print(json.dumps({"status": "no report yet", "out_dir": str(out_dir)}))

@@ -135,6 +135,30 @@ class P01RunLifecycle(unittest.TestCase):
             self.assertEqual(out["flows"], 7)
             self.assertEqual(out["run_id"], "run-x")
 
+    def test_status_reports_running_run_mid_flight(self):
+        """Monitoring UX (48-72h watch): with the pointer active but no
+        report yet (clean-stop artifact), status must report the RUNNING
+        run identity + live decision count — not 'no report yet'."""
+        from nids.runtime import status
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            run_dir = root / "run-live"
+            run_dir.mkdir()
+            (run_dir / "decisions.jsonl").write_text(
+                '{"type":"decision"}\n' * 7)
+            (root / "latest.json").write_text(json.dumps(
+                {"run_id": "run-live", "run_dir": str(run_dir.resolve()),
+                 "mode": "live", "started_utc": "2026-09-22T01:00:00+00:00"}))
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                status(root)
+            out = json.loads(buf.getvalue())
+            self.assertEqual(out["status"], "running")
+            self.assertEqual(out["run_id"], "run-live")
+            self.assertEqual(out["flows_so_far"], 7)
+            self.assertEqual(out["started_utc"],
+                             "2026-09-22T01:00:00+00:00")
+
     def test_status_direct_report_still_works(self):
         from nids.runtime import status
         with tempfile.TemporaryDirectory() as td:
