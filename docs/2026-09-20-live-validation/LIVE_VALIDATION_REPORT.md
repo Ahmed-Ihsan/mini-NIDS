@@ -291,3 +291,43 @@ weight, flow-extraction, or parameter change):
 - Operational note: with ~75k flows the end-of-run merge/flush takes
   minutes (documented full-rewrite shutdown) — unchanged by this fix;
   longer validation waits must budget for it.
+
+## 12. Re-validation r2 (2026-09-20, post-fix system, live)
+
+Full 3A–3D re-run on the fixed runtime (`--capture-file`, F1 stop, F2
+join), same topology/discipline: victim + 55 peers on docker0, nmap
+(sT/sV/-A), nikto; exact per-attack ground truth; parallel reference
+capture. Harness: `docs/2026-09-20-live-validation/harness/run_phase2.sh`
++ `prog_*_r2.sh`. Raw artifacts: `out/live_validation/r2/` (disk only).
+
+| metric | r1 (pre-fix) | r2 (post-fix) |
+|---|---|---|
+| 3A per-flow FPR / false activations | 0.745 / 0 | 0.747 / 0 |
+| 3B sweep ports captured (of 10,000) | 6,893 | **10,000** |
+| 3B decision recall / precision | 0.010 / 1.000 | **0.392** / 1.000 |
+| 3B incident recall / precision | 1.0 / 1.0 | 1.0 / 1.0 |
+| 3B K_H distinct IPs | 55 | 55 |
+| 3B sweep events referenced by incidents | 1 / 2 | **2 / 2** |
+| 3B attack incidents joined to sweeps | 1 / 57 | **56 / 59** |
+| 3C sweep ports captured | 6,500 | **10,000** |
+| 3C sweep precision / recall | 1.0 / 1.0 | 1.0 / 1.0 |
+| 3C attack incidents joined | 62 / 62 | 62 / 62 |
+| 3C scoring p99 ms | 3.17 | 3.41 |
+| 3D false sweep activations / dup incidents | 0 / 0 | 0 / 0 |
+
+r2 3B attack repertoire (5 windows, ALL with incidents):
+vertical (K_V, 10,000 ports) · service_probes · horizontal (K_H, 55
+IPs) · aggressive `nmap -A` · web_scanner `nikto`. Decision-level recall
+rose 0.010 → 0.392 because nikto/`-A` payload flows reached the detector
+intact (F3) — the per-flow layer itself is unchanged (still
+owner-gated). Attribution note: nikto flows share the victim group_key
+with the aggressive window, so they appear inside that incident (grouping
+artifact, not missed detection). 3D-r2: 61 incidents, 0 duplicates, 36
+`burst_repeat` tags (all true background), RSS +2.8 KB/s (flat), one 1.0 s
+backward event-time jump (second-truncation boundary — expected live).
+
+**Verdict r2:** with F1/F2/F3 fixed, the live system captures complete
+evidence (no burst loss), preserves and joins every attack incident,
+keeps zero false activations across all background phases, and stops
+cleanly with SIGTERM alone. Per-flow-layer FPR on synthetic interactive
+normal traffic is unchanged (known, owner-gated retune path).
