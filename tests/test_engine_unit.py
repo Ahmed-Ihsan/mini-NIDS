@@ -246,3 +246,123 @@ class TestEnsembleRule:
         out = ensemble_rule(m)
         assert out == {"alerts": 1, "verdict": "normal",
                        "rule": "majority2of3"}
+
+
+import json as _json
+
+from engine.tail import RunTail, classify_line
+
+
+def _decision(key, ts, x_raw=None, verdict="normal"):
+    rec = {"type": "decision", "key": key, "ts": ts,
+           "verdict": verdict, "runtime_version": "V1.9"}
+    if x_raw is not None:
+        rec["x_raw"] = list(x_raw)
+    return rec
+
+
+def _write_decisions(run_dir, recs):
+    p = run_dir / "decisions.jsonl"
+    with open(p, "a") as f:
+        for r in recs:
+            f.write(_json.dumps(r) + "\n")
+    return p
+
+
+class TestClassifyLine:
+    N = 59
+
+    def test_scoreable(self):
+        assert classify_line(_decision("k", "1.0",
+                                       [0.1] * 59), 59) is None
+
+    def test_error_verdict(self):
+        assert classify_line(_decision("k", "1.0", None,
+                                       verdict="error"), 59) == \
+            "error_verdict"
+
+    def test_no_x_raw(self):
+        assert classify_line(_decision("k", "1.0", None), 59) == "no_x_raw"
+
+    def test_bad_x_raw_length(self):
+        assert classify_line(_decision("k", "1.0", [0.1] * 5), 59) == \
+            "bad_x_raw"
+
+    def test_bad_x_raw_null_element(self):
+        x = [0.1] * 59
+        x[10] = None
+        assert classify_line(_decision("k", "1.0", x), 59) == "bad_x_raw"
+
+    def test_inf_is_scoreable(self):
+        x = [0.1] * 59
+        x[3] = float("inf")
+        assert classify_line(_decision("k", "1.0", x), 59) is None
+
+
+class TestRunTail:
+    def test_score_skip_and_schema(self, tmp_path, loaded_engine):
+        x = [float(i) for i in range(59)]
+        rd = tmp_path / "run"
+        rd.mkdir()
+        _write_decisions(rd, [
+            _decision("k1|1", "1.0", x),
+            _decision("k2|2", "2.0", None, verdict="error"),
+            _decision("k3|3", "3.0", [0.1] * 5),
+            _decision("k4|4", "4.0", None),
+        ])
+        tail = RunTail(rd, loaded_engine, poll_s=0.01)
+        tail.run(once=True)
+        lines = [json.loads(l) for l in
+                 (rd / "engine_decisions.jsonl").read_text().splitlines()]
+        assert [l["key"] for l in lines] == ["k1|1", "k2|2", "k3|3",
+                                             "k4|4"]
+        first = lines[0]
+        assert first["type"] == "engine_decision" and first["scored"]
+        assert first["contract_hash"] == loaded_engine.contract_hash
+        assert set(first["models"]) == {"knn25_dist", "hist_gb",
+                                        "extra_tree"}
+        assert first["ensemble"]["rule"] == "majority2of3"
+        assert first["runtime_version"] == "ENGINE-V0.1"
+        assert first["provenance"]["top3_sha256"] == \
+            loaded_engine.payload_sha256
+        for l in lines[1:]:
+            assert l["scored"] is False and l["models"] is None
+        assert lines[1]["skip_reason"] == "error_verdict"
+        assert lines[2]["skip_reason"] == "bad_x_raw"
+        assert lines[3]["skip_reason"] == "no_x_raw"
+
+    def test_resume_state_and_dedup(self, tmp_path, loaded_engine):
+        rd = tmp_path / "run"
+        rd.mkdir()
+        _write_decisions(rd, [_decision("k1|1", "1.0",
+                                        [0.5] * 59)])
+        tail = RunTail(rd, loaded_engine, poll_s=0.01)
+        tail.run(once=True)
+        # simulate crash with LOST state file, then a restart that also
+        # re-reads from offset 0 — dedup must prevent re-emission
+        (rd / "engine_state.json").unlink()
+        tail2 = RunTail(rd, loaded_engine, poll_s=0.01)
+        tail2.run(once=True)
+        lines = [json.loads(l) for l in
+                 (rd / "engine_decisions.jsonl").read_text().splitlines()]
+        assert len(lines) == 1 and lines[0]["key"] == "k1|1"
+
+    def test_partial_last_line_not_consumed(self, tmp_path, loaded_engine):
+        rd = tmp_path / "run"
+        rd.mkdir()
+        p = rd / "decisions.jsonl"
+        full = _json.dumps(_decision("k1|1", "1.0", [0.5] * 59)) + "\n"
+        partial = '{"type": "decision", "key": "k2|2"'   # no newline
+        p.write_text(full + partial)
+        tail = RunTail(rd, loaded_engine, poll_s=0.01)
+        tail.run(once=True)
+        lines = (rd / "engine_decisions.jsonl").read_text().splitlines()
+        assert len(lines) == 1
+        st = json.loads((rd / "engine_state.json").read_text())
+        assert st["offset"] == len(full)          # partial bytes NOT consumed
+        # complete the line -> next run scores it
+        with open(p, "a") as f:
+            f.write(', "ts": "2.0", "verdict": "normal"}\n')
+        RunTail(rd, loaded_engine, poll_s=0.01).run(once=True)
+        lines = (rd / "engine_decisions.jsonl").read_text().splitlines()
+        assert len(lines) == 2
