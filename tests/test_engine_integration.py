@@ -120,3 +120,49 @@ class TestIntegration:
         assert report["skipped"]["no_x_raw"] == 1
         assert report["models"]["knn25_dist"]["alerts"] == 0
         assert report["ensemble"]["verdict_counts"]["attack"] == 0
+
+
+import threading
+
+from engine.cli import main
+
+
+class TestCli:
+    def test_run_once_on_fixture(self, run_dir, capsys):
+        rc = main(["run", "--run-dir", str(run_dir), "--once"])
+        assert rc == 0
+        out = json.loads(capsys.readouterr().out)
+        assert out["scored"] == 2
+
+    def test_follow_resolves_latest_once(self, tmp_path, run_dir):
+        root = tmp_path / "runs"
+        root.mkdir()
+        (root / "latest.json").write_text(json.dumps(
+            {"run_id": run_dir.name, "run_dir": str(run_dir.resolve())}))
+        stop = threading.Event()
+        stop.set()          # resolve pointer -> drain to EOF -> report
+        rc = main(["run", "--follow", str(root)], _stop=stop)
+        assert rc == 0
+        lines = (run_dir / "engine_decisions.jsonl").read_text()
+        assert "a|1" in lines           # ran against the RESOLVED run_dir
+
+    def test_follow_missing_pointer_refuses(self, tmp_path):
+        rc = main(["run", "--follow", str(tmp_path)])   # no latest.json
+        assert rc != 0
+
+    def test_status(self, run_dir, capsys):
+        main(["run", "--run-dir", str(run_dir), "--once"])
+        rc = main(["status", "--run-dir", str(run_dir)])
+        assert rc == 0
+        # capsys holds BOTH main() stdout lines — parse the last (status)
+        out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+        assert out["engine_decisions"] == 5
+        assert out["report"]["scored"] == 2
+
+    def test_gate_failure_exit(self, tmp_path, capsys):
+        bad = tmp_path / "MANIFEST.json"
+        bad.write_text(json.dumps({"immutable_artifacts": {"top3.pkl": {
+            "sha256": "0" * 64}}}))
+        rc = main(["run", "--run-dir", str(tmp_path),
+                   "--manifest", str(bad), "--once"])
+        assert rc != 0
