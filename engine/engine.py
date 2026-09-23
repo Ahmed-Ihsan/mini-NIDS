@@ -49,6 +49,26 @@ def contract_hash(features):
     return hashlib.sha256(json.dumps(list(features)).encode()).hexdigest()
 
 
+def pipeline_scores(pipe, X):
+    """Native ranking score. Verbatim v27 bakeoff_lib.pipeline_scores
+    (score_source order: centroid > proba > decision)."""
+    est = pipe.steps[-1][1]
+    Xt = X if len(pipe.steps) == 1 else pipe[:-1].transform(X)
+    if hasattr(est, "score_samples"):
+        return np.asarray(est.score_samples(Xt), dtype=np.float64)
+    if hasattr(est, "predict_proba"):
+        return np.asarray(est.predict_proba(Xt), dtype=np.float64)[:, 1]
+    return np.asarray(est.decision_function(Xt), dtype=np.float64)
+
+
+def ensemble_rule(models_out):
+    """Fixed 2-of-3 majority over per-model alerts (spec §5). Pure."""
+    alerts = sum(1 for m in models_out.values() if m["alert"])
+    return {"alerts": alerts,
+            "verdict": "attack" if alerts >= 2 else "normal",
+            "rule": "majority2of3"}
+
+
 class EnsembleEngine:
     """Loads engine/artifacts/top3.pkl behind 5 refuse-to-run gates."""
 
@@ -144,3 +164,22 @@ class EnsembleEngine:
                 "thresholds": dict(self.thresholds),
                 "versions": dict(self.versions),
                 "gates": 5}
+
+    def score_vector(self, x):
+        """One raw contract-order feature vector -> (models_out,
+        ensemble). x_raw is the product's build_vector output BEFORE
+        clip_scale — the exact vector the v27/v28 live path consumed."""
+        xa = np.asarray(x, dtype=np.float64)
+        if xa.ndim != 1 or xa.shape[0] != len(self.features):
+            raise ValueError(
+                f"bad feature vector: shape {xa.shape}, expected "
+                f"({len(self.features)},)")
+        models_out = {}
+        for name in TOP3:
+            m = self.models[name]
+            s = float(pipeline_scores(m["pipeline"],
+                                      xa.reshape(1, -1))[0])
+            models_out[name] = {"score": round(s, 6),
+                                "threshold": self.thresholds[name],
+                                "alert": bool(s >= self.thresholds[name])}
+        return models_out, ensemble_rule(models_out)

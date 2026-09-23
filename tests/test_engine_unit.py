@@ -174,3 +174,75 @@ class TestIntegrityGates:
         assert "bakeoff_lib" in sys.modules
         assert eng_mod.__name__ == "engine.engine"
         assert not any("MazeGame" in p for p in sys.path)
+
+
+from engine.engine import ensemble_rule, pipeline_scores
+
+
+@pytest.fixture(scope="module")
+def loaded_engine():
+    eng = EnsembleEngine()
+    eng.load()
+    return eng
+
+
+def _synthetic_vector(seed=0, inf=False):
+    rng = np.random.default_rng(seed)
+    x = rng.uniform(0.0, 1000.0, size=59)
+    if inf:
+        x[3] = np.inf
+        x[7] = -np.inf
+    return x
+
+
+class TestScoreVector:
+    def test_scores_equal_manual_proba(self, loaded_engine):
+        x = _synthetic_vector(1)
+        models_out, ens = loaded_engine.score_vector(x)
+        xa = np.asarray(x, dtype=np.float64).reshape(1, -1)
+        for name in ("knn25_dist", "hist_gb", "extra_tree"):
+            pipe = loaded_engine.models[name]["pipeline"]
+            # full-pipeline predict on the RAW vector: sklearn applies
+            # clean/sc exactly once — the v27 pipeline_scores semantics
+            # (pipe.predict_proba(pipe[:-1].transform(x)) would
+            # double-transform and is NOT the reference)
+            ref = float(pipe.predict_proba(xa)[0, 1])
+            # score is the rounded (6dp) emitted value — spec §7 schema
+            assert models_out[name]["score"] == round(ref, 6)
+            assert abs(models_out[name]["score"] - ref) <= 5e-7
+            assert models_out[name]["threshold"] == \
+                loaded_engine.thresholds[name]
+            assert models_out[name]["alert"] == \
+                (models_out[name]["score"]
+                 >= models_out[name]["threshold"])
+
+    def test_inf_vector_scores_finite(self, loaded_engine):
+        models_out, _ = loaded_engine.score_vector(
+            _synthetic_vector(2, inf=True))
+        for name, m in models_out.items():
+            assert np.isfinite(m["score"]), name
+
+    def test_wrong_length_refused(self, loaded_engine):
+        with pytest.raises(ValueError):
+            loaded_engine.score_vector(np.zeros(58))
+
+
+class TestEnsembleRule:
+    def test_majority(self):
+        assert ensemble_rule({"a": {"alert": True}, "b": {"alert": True},
+                              "c": {"alert": False}})["verdict"] == "attack"
+        assert ensemble_rule({"a": {"alert": True}, "b": {"alert": False},
+                              "c": {"alert": False}})["verdict"] == "normal"
+        assert ensemble_rule({"a": {"alert": True}, "b": {"alert": True},
+                              "c": {"alert": True}})["alerts"] == 3
+
+    def test_boundary_score_equals_threshold_alerts(self):
+        m = {"knn25_dist": {"score": 0.614144, "threshold": 0.614144,
+                            "alert": True},
+             "hist_gb": {"score": 0.0, "threshold": 0.46177,
+                         "alert": False},
+             "extra_tree": {"score": 0.0, "threshold": 1.0,
+                            "alert": False}}
+        out = ensemble_rule(m)
+        assert out == {"alerts": 1, "verdict": "normal",
+                       "rule": "majority2of3"}
