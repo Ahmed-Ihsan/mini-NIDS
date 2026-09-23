@@ -1,5 +1,5 @@
 [Unit]
-Description=V1.9 NIDS - Ensemble Engine sidecar ENGINE-V0.1 (advisory, user service)
+Description=V1.9 NIDS - Ensemble Engine sidecar ENGINE-V0.2 (advisory, user service)
 After=network-online.target
 Wants=network-online.target
 

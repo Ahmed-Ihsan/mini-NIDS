@@ -1,7 +1,9 @@
 """V1.9 tree — EnsembleEngine: pinned top3.pkl load + integrity gates.
 
 Provenance
-# origin:   new — V1.9 ensemble engine sidecar (ENGINE-V0.1)
+# origin:   new — V1.9 ensemble engine sidecar (ENGINE-V0.1; V0.2 uses
+#           only knn25_dist + hist_gb — extra_tree in the payload is
+#           IGNORED, verdict is 2-of-2 unanimous)
 # source:   fit_top3.py payload contract rules (contract hash, versions);
 #           v27 bakeoff_lib.pipeline_scores carried verbatim into
 #           pipeline_scores() below (Task 3)
@@ -24,7 +26,7 @@ from .shim import bakeoff_lib as _shim_bakeoff
 # never clobbered (identical class semantics, verbatim copy).
 sys.modules.setdefault("bakeoff_lib", _shim_bakeoff)
 
-TOP3 = ("knn25_dist", "hist_gb", "extra_tree")
+ENSEMBLE_MODELS = ("knn25_dist", "hist_gb")
 
 DISCLAIMER = ("v27/D34 thresholds are frozen research evidence from the "
               "training manifold; the engine layer is an advisory second "
@@ -62,11 +64,11 @@ def pipeline_scores(pipe, X):
 
 
 def ensemble_rule(models_out):
-    """Fixed 2-of-3 majority over per-model alerts (spec §5). Pure."""
+    """Fixed 2-of-2 unanimous vote over per-model alerts (V0.2). Pure."""
     alerts = sum(1 for m in models_out.values() if m["alert"])
     return {"alerts": alerts,
             "verdict": "attack" if alerts >= 2 else "normal",
-            "rule": "majority2of3"}
+            "rule": "majority2of2"}
 
 
 class EnsembleEngine:
@@ -147,14 +149,15 @@ class EnsembleEngine:
                             f"!= payload {rec.get('sklearn')}/"
                             f"{rec.get('numpy')}")
 
-        # Gate 5 — exactly the TOP3 models present with thresholds
+        # Gate 5 — exactly the ENSEMBLE_MODELS present with thresholds
+        # (extra_tree may remain in the payload; it is ignored — V0.2)
         models = payload.get("models", {})
-        missing = [n for n in TOP3 if n not in models]
+        missing = [n for n in ENSEMBLE_MODELS if n not in models]
         if missing:
             self._refuse(5, f"top3.pkl missing models: {missing}")
-        self.models = {n: models[n] for n in TOP3}
+        self.models = {n: models[n] for n in ENSEMBLE_MODELS}
         self.thresholds = {n: float(self.models[n]["threshold"])
-                           for n in TOP3}
+                           for n in ENSEMBLE_MODELS}
         self.features = list(payload["features"])
         self.contract_hash = prod_hash
         self.versions = dict(rec)
@@ -175,7 +178,7 @@ class EnsembleEngine:
                 f"bad feature vector: shape {xa.shape}, expected "
                 f"({len(self.features)},)")
         models_out = {}
-        for name in TOP3:
+        for name in ENSEMBLE_MODELS:
             m = self.models[name]
             s = float(pipeline_scores(m["pipeline"],
                                       xa.reshape(1, -1))[0])

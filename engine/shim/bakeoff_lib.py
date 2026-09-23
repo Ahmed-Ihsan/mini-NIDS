@@ -1,4 +1,4 @@
-"""ENGINE-V0.1 — unpickle shim registered as sys.modules["bakeoff_lib"].
+"""ENGINE-V0.2 — unpickle shim registered as sys.modules["bakeoff_lib"].
 
 Provenance
 # origin:   MazeGame/test 10/v27-fast-classifiers/scripts/bakeoff_lib.py

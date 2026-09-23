@@ -1,4 +1,4 @@
-"""ENGINE-V0.1 unit tests — engine package (new; no existing test touched).
+"""ENGINE-V0.2 unit tests — engine package (new; no existing test touched).
 
 Provenance
 # origin:   new — V1.9 ensemble engine sidecar (spec
@@ -102,6 +102,8 @@ def _tmp_engine(tmp_path, payload: Path, product_root=None, manifest=None):
 class TestIntegrityGates:
     def test_constants(self):
         assert DISCLAIMER.startswith("v27/D34 thresholds are frozen")
+        from engine import ENGINE_VERSION
+        assert ENGINE_VERSION == "ENGINE-V0.2"
 
     def test_sha256_of_matches_hashlib(self, tmp_path):
         p = tmp_path / "f.bin"
@@ -111,8 +113,10 @@ class TestIntegrityGates:
     def test_happy_load_real_artifact(self):
         eng = EnsembleEngine()          # real product root + manifest
         info = eng.load()
+        # extra_tree stays in the pinned pickle but is IGNORED (V0.2)
         assert eng.thresholds == {"knn25_dist": 0.614144,
-                                  "hist_gb": 0.46177, "extra_tree": 1.0}
+                                  "hist_gb": 0.46177}
+        assert set(eng.models) == {"knn25_dist", "hist_gb"}
         assert len(eng.features) == 59
         assert eng.payload_sha256 == PIN
         assert info["gates"] == 5
@@ -162,7 +166,7 @@ class TestIntegrityGates:
     def test_gate5_missing_model_refuses(self, tmp_path):
         models = {n: {"threshold": 0.5} for n in
                   ("knn25_dist", "hist_gb", "extra_tree")}
-        del models["extra_tree"]
+        del models["hist_gb"]              # a REQUIRED model (V0.2)
         payload = _fake_payload(tmp_path, models=models)
         eng = _tmp_engine(tmp_path, payload)
         with pytest.raises(EngineArtifactError):
@@ -200,7 +204,7 @@ class TestScoreVector:
         x = _synthetic_vector(1)
         models_out, ens = loaded_engine.score_vector(x)
         xa = np.asarray(x, dtype=np.float64).reshape(1, -1)
-        for name in ("knn25_dist", "hist_gb", "extra_tree"):
+        for name in ("knn25_dist", "hist_gb"):
             pipe = loaded_engine.models[name]["pipeline"]
             # full-pipeline predict on the RAW vector: sklearn applies
             # clean/sc exactly once — the v27 pipeline_scores semantics
@@ -229,23 +233,23 @@ class TestScoreVector:
 
 class TestEnsembleRule:
     def test_majority(self):
-        assert ensemble_rule({"a": {"alert": True}, "b": {"alert": True},
-                              "c": {"alert": False}})["verdict"] == "attack"
-        assert ensemble_rule({"a": {"alert": True}, "b": {"alert": False},
-                              "c": {"alert": False}})["verdict"] == "normal"
-        assert ensemble_rule({"a": {"alert": True}, "b": {"alert": True},
-                              "c": {"alert": True}})["alerts"] == 3
+        # V0.2: attack iff BOTH (2-of-2) models alert
+        assert ensemble_rule({"a": {"alert": True},
+                              "b": {"alert": True}}) == \
+            {"alerts": 2, "verdict": "attack", "rule": "majority2of2"}
+        assert ensemble_rule({"a": {"alert": True},
+                              "b": {"alert": False}})["verdict"] == "normal"
+        assert ensemble_rule({"a": {"alert": False},
+                              "b": {"alert": False}})["verdict"] == "normal"
 
     def test_boundary_score_equals_threshold_alerts(self):
         m = {"knn25_dist": {"score": 0.614144, "threshold": 0.614144,
                             "alert": True},
              "hist_gb": {"score": 0.0, "threshold": 0.46177,
-                         "alert": False},
-             "extra_tree": {"score": 0.0, "threshold": 1.0,
-                            "alert": False}}
+                         "alert": False}}
         out = ensemble_rule(m)
         assert out == {"alerts": 1, "verdict": "normal",
-                       "rule": "majority2of3"}
+                       "rule": "majority2of2"}
 
 
 import json as _json
@@ -319,10 +323,9 @@ class TestRunTail:
         first = lines[0]
         assert first["type"] == "engine_decision" and first["scored"]
         assert first["contract_hash"] == loaded_engine.contract_hash
-        assert set(first["models"]) == {"knn25_dist", "hist_gb",
-                                        "extra_tree"}
-        assert first["ensemble"]["rule"] == "majority2of3"
-        assert first["runtime_version"] == "ENGINE-V0.1"
+        assert set(first["models"]) == {"knn25_dist", "hist_gb"}
+        assert first["ensemble"]["rule"] == "majority2of2"
+        assert first["runtime_version"] == "ENGINE-V0.2"
         assert first["provenance"]["top3_sha256"] == \
             loaded_engine.payload_sha256
         for l in lines[1:]:

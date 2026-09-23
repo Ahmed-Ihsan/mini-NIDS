@@ -1,4 +1,4 @@
-"""ENGINE-V0.1 — engine_report.json builder (spec §7).
+"""ENGINE-V0.2 — engine_report.json builder (spec §7).
 
 Provenance
 # origin:   new — V1.9 ensemble engine sidecar

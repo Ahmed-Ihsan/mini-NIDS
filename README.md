@@ -68,11 +68,12 @@ Service: see `service/README.md` (systemd **user** unit, no root).
   (`correlation.jsonl` + additive incident `correlation` object; schema
   in PRODUCT_CONTRACTS §7); detector verdicts untouched (spec:
   `docs/superpowers/specs/2026-09-19-temporal-correlation-design.md`).
-- `engine/` — **advisory** ensemble-engine sidecar (`ENGINE-V0.1`,
+- `engine/` — **advisory** ensemble-engine sidecar (`ENGINE-V0.2`,
   out-of-process; spec
   `docs/superpowers/specs/2026-09-23-ensemble-engine-design.md`).
-  Second opinion from the frozen v27/D34 supervised top-3
-  (`knn25_dist` / `hist_gb` / `extra_tree`), tailed from a run's
+  Second opinion from the frozen v27/D34 supervised models
+  (`knn25_dist` / `hist_gb`; unanimous 2-of-2 verdict — `extra_tree`
+  stays in the pinned `top3.pkl` but is ignored), tailed from a run's
   `decisions.jsonl` and written additively to `engine_decisions.jsonl`
   + `engine_report.json` — it never alters a verdict, a route, or any
   product artifact, and `nids/`/`models/` are untouched by design.

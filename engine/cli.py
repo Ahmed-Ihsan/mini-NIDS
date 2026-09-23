@@ -1,4 +1,4 @@
-"""ENGINE-V0.1 CLI — run / status for the ensemble engine sidecar.
+"""ENGINE-V0.2 CLI — run / status for the ensemble engine sidecar.
 
 Usage:
   python -m engine.cli run --run-dir DIR [--once] [--poll-s S]

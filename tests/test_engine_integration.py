@@ -1,4 +1,4 @@
-"""ENGINE-V0.1 integration tests — sidecar over a synthetic run dir.
+"""ENGINE-V0.2 integration tests — sidecar over a synthetic run dir.
 
 Provenance
 # origin:   new — V1.9 ensemble engine sidecar (spec §10/§12)
@@ -68,8 +68,7 @@ class TestIntegration:
         assert report["scored"] == 2
         assert report["skipped"] == {"no_x_raw": 1, "bad_x_raw": 1,
                                      "error_verdict": 1, "score_error": 0}
-        assert set(report["models"]) == {"knn25_dist", "hist_gb",
-                                         "extra_tree"}
+        assert set(report["models"]) == {"knn25_dist", "hist_gb"}
         for m in report["models"].values():
             assert m["alert_rate"] == m["alerts"] / 2
         assert set(report["agreement"]) == {"both_attack", "d28_only",
@@ -80,7 +79,7 @@ class TestIntegration:
                                        "contract_hash_verified": True,
                                        "versions_verified": True}
         assert report["disclaimer"] == DISCLAIMER
-        assert report["runtime_version"] == "ENGINE-V0.1"
+        assert report["runtime_version"] == "ENGINE-V0.2"
 
         lines = [json.loads(l) for l in
                  (run_dir / "engine_decisions.jsonl")

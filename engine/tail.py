@@ -1,4 +1,4 @@
-"""V1.9 tree — ENGINE-V0.1 run tailer: decisions.jsonl -> engine lines.
+"""V1.9 tree — ENGINE-V0.2 run tailer: decisions.jsonl -> engine lines.
 
 Provenance
 # origin:   new — V1.9 ensemble engine sidecar

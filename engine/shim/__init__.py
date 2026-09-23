@@ -1,1 +1,1 @@
-"""ENGINE-V0.1 unpickle shim package (spec §4 gate 5)."""
+"""ENGINE-V0.2 unpickle shim package (spec §4 gate 5)."""
