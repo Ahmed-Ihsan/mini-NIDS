@@ -22,43 +22,22 @@ def _pctl(values, q):
 
 
 def build_report(tail):
-    """Full §7 report from a finished RunTail; writes engine_report.json."""
-    # per-model alerts + ensemble verdicts from emitted lines
-    model_alerts = {n: 0 for n in tail.engine.thresholds}
-    verdict_counts = {"attack": 0, "normal": 0}
-    if tail.out_path.is_file():
-        with open(tail.out_path) as f:
-            for line in f:
-                try:
-                    rec = json.loads(line)
-                except ValueError:
-                    continue
-                if rec.get("scored") and rec.get("models"):
-                    for name, m in rec["models"].items():
-                        if m.get("alert"):
-                            model_alerts[name] += 1
-                    if rec.get("ensemble"):
-                        v = rec["ensemble"]["verdict"]
-                        verdict_counts[v] = verdict_counts.get(v, 0) + 1
+    """Full §7 report from a finished RunTail; writes engine_report.json.
+
+    Scope: THIS engine session. Aggregates derive only from lines this
+    session consumed/emitted (review Important fix) — engine_decisions
+    .jsonl stays cumulative on disk; the report never mixes scopes."""
+    model_alerts = dict(tail.session_model_alerts)
+    verdict_counts = dict(tail.session_verdict_counts)
     n_scored = tail.counters["scored"]
 
-    # agreement matrix: engine verdicts vs D28 verdicts by key (§7)
-    d28 = {}
-    if tail.decisions_path.is_file():
-        with open(tail.decisions_path) as f:
-            for line in f:
-                try:
-                    rec = json.loads(line)
-                except ValueError:
-                    continue
-                if rec.get("type") == "decision":
-                    d28[rec.get("key")] = rec.get("verdict")
-    both = d28_only = engine_only = neither = unpaired = 0
+    # agreement matrix: engine verdicts vs D28 verdicts by key (§7),
+    # BOTH sides restricted to this session's consumed keys
+    both = d28_only = engine_only = neither = 0
     for key, ev in tail.engine_verdicts.items():
-        dv = d28.get(key)
+        dv = tail.session_d28.get(key)
         if dv is None:
-            unpaired += 1
-            continue
+            continue               # engine line without a consumed D28 line
         e_att = ev == "attack"
         d_att = dv == "attack"
         if e_att and d_att:
@@ -69,10 +48,14 @@ def build_report(tail):
             engine_only += 1
         else:
             neither += 1
-    unpaired += sum(1 for k in d28 if k not in tail.engine_verdicts)
+    d28_only += sum(1 for k in tail.session_d28
+                    if k not in tail.engine_verdicts)
+    unpaired = sum(1 for k in tail.engine_verdicts
+                   if k not in tail.session_d28)
 
     report = {
         "runtime_version": ENGINE_VERSION,
+        "scope": "session",
         "run_dir": str(tail.run_dir.resolve()),
         "generated": datetime.now(timezone.utc).isoformat(
             timespec="seconds"),

@@ -166,3 +166,28 @@ class TestCli:
         rc = main(["run", "--run-dir", str(tmp_path),
                    "--manifest", str(bad), "--once"])
         assert rc != 0
+
+
+class TestReportScope:
+    def test_report_is_session_scoped_after_restart(self, run_dir):
+        # Review Important finding: after a restart (normal op — the
+        # service unit has Restart=on-failure), report aggregates must
+        # describe THIS engine session only; emitted lines stay
+        # cumulative but the report may not mix scopes.
+        eng = EnsembleEngine()
+        eng.load()
+        RunTail(run_dir, eng, poll_s=0.01).run(once=True)  # 2 scored
+        with open(run_dir / "decisions.jsonl", "a") as f:
+            f.write(json.dumps(_decision("g|7", "7.0", _x(14))) + "\n")
+        report = RunTail(run_dir, eng, poll_s=0.01).run(once=True)
+        assert report["scored"] == 1
+        for m in report["models"].values():
+            assert m["alerts"] <= 1
+            assert m["alert_rate"] is None or m["alert_rate"] <= 1
+        assert sum(report["ensemble"]["verdict_counts"].values()) == 1
+        assert report["ensemble"]["alerts"] == \
+            report["ensemble"]["verdict_counts"]["attack"]
+        paired = sum(v for k, v in report["agreement"].items()
+                     if k != "unpaired")
+        assert paired <= 1
+        assert report["scope"] == "session"

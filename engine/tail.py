@@ -49,6 +49,11 @@ class RunTail:
                                      "error_verdict": 0, "score_error": 0}}
         self.latencies_ms = []
         self.engine_verdicts = {}      # key -> "attack"|"normal"
+        # per-SESSION aggregates (report scope = this engine session;
+        # emitted lines stay cumulative — review Important fix)
+        self.session_model_alerts = {n: 0 for n in engine.thresholds}
+        self.session_verdict_counts = {"attack": 0, "normal": 0}
+        self.session_d28 = {}          # key -> D28 verdict (this session)
 
     # -- state ----------------------------------------------------------
     def _load_state(self):
@@ -93,6 +98,11 @@ class RunTail:
                              "ensemble": ens})
                 self.counters["scored"] += 1
                 self.engine_verdicts[line["key"]] = ens["verdict"]
+                self.session_verdict_counts[ens["verdict"]] = \
+                    self.session_verdict_counts.get(ens["verdict"], 0) + 1
+                for name, m in models_out.items():
+                    if m["alert"]:
+                        self.session_model_alerts[name] += 1
             except Exception as e:
                 line.update({"scored": False, "skip_reason": "score_error",
                              "error_class": type(e).__name__,
@@ -162,6 +172,7 @@ class RunTail:
             if rec.get("key") in seen:
                 self.counters["duplicates"] += 1
                 continue
+            self.session_d28[rec.get("key")] = rec.get("verdict")
             self._emit(rec)
         self._save_state(offset + consumed, st)
 
