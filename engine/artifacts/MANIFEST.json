@@ -1,0 +1,17 @@
+{
+  "manifest_version": 1,
+  "owner": "engine (ENGINE-V0.1)",
+  "created_utc": "2026-09-23",
+  "immutable_artifacts": {
+    "top3.pkl": {
+      "sha256": "f76b9f4194b27a8fb3c790e030fbfd25d8ba6066038c685ca2e7e215f860a765",
+      "bytes": 6464917,
+      "source": "MazeGame/test 10/v28-live-eval/out/models/top3.pkl",
+      "decision": "D34",
+      "parity_reference": "MazeGame/test 10/v27-fast-classifiers/out/classifier_table.csv"
+    }
+  },
+  "contract_hash_expected_prefix": "9c408e9ed69cba1b",
+  "versions_recorded": {"python": "3.13.5", "sklearn": "1.9.0", "numpy": "2.5.2"},
+  "disclaimer": "v27/D34 thresholds are frozen research evidence from the training manifold; the engine layer is an advisory second opinion, NOT a validated production detector. Production D28/V1.9 is untouched."
+}

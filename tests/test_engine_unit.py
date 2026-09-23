@@ -38,3 +38,139 @@ class TestInfToMedianShim:
         X = np.array([[1.0, 2.0], [3.0, 4.0]])
         out = InfToMedian().fit(X).transform(X)
         assert np.array_equal(out, X)
+
+
+import hashlib
+import json
+import pickle
+from pathlib import Path
+
+import numpy as np
+
+PRODUCT_ROOT = Path(__file__).resolve().parent.parent
+REAL_MANIFEST = PRODUCT_ROOT / "engine" / "artifacts" / "MANIFEST.json"
+REAL_PAYLOAD = PRODUCT_ROOT / "engine" / "artifacts" / "top3.pkl"
+PIN = ("f76b9f4194b27a8fb3c790e030fbfd25d8ba6066038c685ca2e7e215f860a765")
+
+from engine.engine import (DISCLAIMER, EngineArtifactError, EnsembleEngine,
+                           contract_hash, sha256_of)
+
+
+def _product_contract():
+    return json.loads((PRODUCT_ROOT / "models" / "feature_contract.json")
+                      .read_text())
+
+
+def _fake_product_root(tmp_path, features, feature_count=None):
+    """A models/feature_contract.json stand-in with controlled features."""
+    root = tmp_path / "fakeprod"
+    (root / "models").mkdir(parents=True)
+    fc = {"features": list(features),
+          "feature_count": len(features) if feature_count is None
+          else feature_count}
+    (root / "models" / "feature_contract.json").write_text(
+        json.dumps(fc))
+    return root
+
+
+def _fake_payload(tmp_path, **overrides):
+    """Minimal top3.pkl stand-in for gate tests (no real sklearn fits)."""
+    base = {
+        "contract_hash": contract_hash(_product_contract()["features"]),
+        "features": list(_product_contract()["features"]),
+        "versions": {"python": "3.13.5", "sklearn": "1.9.0",
+                     "numpy": "2.5.2", "pandas": "2.2.3"},
+        "models": {n: {"threshold": 0.5} for n in
+                   ("knn25_dist", "hist_gb", "extra_tree")},
+    }
+    base.update(overrides)
+    p = tmp_path / "payload.pkl"
+    with open(p, "wb") as fh:
+        pickle.dump(base, fh)
+    return p
+
+
+def _tmp_engine(tmp_path, payload: Path, product_root=None, manifest=None):
+    man = manifest or (tmp_path / "MANIFEST.json")
+    man.write_text(json.dumps({"immutable_artifacts": {"top3.pkl": {
+        "sha256": sha256_of(payload), "bytes": payload.stat().st_size}}}))
+    return EnsembleEngine(product_root=product_root or tmp_path,
+                          manifest_path=man,
+                          payload_path=payload)
+
+
+class TestIntegrityGates:
+    def test_constants(self):
+        assert DISCLAIMER.startswith("v27/D34 thresholds are frozen")
+
+    def test_sha256_of_matches_hashlib(self, tmp_path):
+        p = tmp_path / "f.bin"
+        p.write_bytes(b"engine")
+        assert sha256_of(p) == hashlib.sha256(b"engine").hexdigest()
+
+    def test_happy_load_real_artifact(self):
+        eng = EnsembleEngine()          # real product root + manifest
+        info = eng.load()
+        assert eng.thresholds == {"knn25_dist": 0.614144,
+                                  "hist_gb": 0.46177, "extra_tree": 1.0}
+        assert len(eng.features) == 59
+        assert eng.payload_sha256 == PIN
+        assert info["gates"] == 5
+
+    def test_gate1_payload_missing_refuses(self, tmp_path):
+        eng = _tmp_engine(tmp_path, _fake_payload(tmp_path))
+        eng.payload_path.unlink()
+        with pytest.raises(EngineArtifactError):
+            eng.load()
+
+    def test_gate1_payload_drift_refuses(self, tmp_path):
+        payload = _fake_payload(tmp_path)
+        eng = _tmp_engine(tmp_path, payload)
+        data = bytearray(payload.read_bytes())
+        data[-1] ^= 0xFF                       # corrupt one byte
+        payload.write_bytes(bytes(data))
+        with pytest.raises(EngineArtifactError):
+            eng.load()
+
+    def test_gate2_contract_hash_drift_refuses(self, tmp_path):
+        fake = _fake_product_root(
+            tmp_path, _product_contract()["features"][:-1])   # 58 feats
+        payload = _fake_payload(tmp_path)    # pinned to the REAL 59 feats
+        eng = _tmp_engine(tmp_path, payload, product_root=fake)
+        with pytest.raises(EngineArtifactError):
+            eng.load()
+
+    def test_gate3_feature_list_drift_refuses(self, tmp_path):
+        feats = list(_product_contract()["features"])
+        swapped = feats[:]; swapped[0], swapped[1] = swapped[1], swapped[0]
+        fake = _fake_product_root(tmp_path, swapped)          # same hash? no:
+        # order-sensitive hash changes, and payload list != production list
+        payload = _fake_payload(tmp_path,
+                                contract_hash=contract_hash(swapped))
+        eng = _tmp_engine(tmp_path, payload, product_root=fake)
+        with pytest.raises(EngineArtifactError):
+            eng.load()
+
+    def test_gate4_version_mismatch_refuses(self, tmp_path):
+        payload = _fake_payload(
+            tmp_path, versions={"python": "3.13.5", "sklearn": "0.0.1",
+                                "numpy": "2.5.2"})
+        eng = _tmp_engine(tmp_path, payload)
+        with pytest.raises(EngineArtifactError):
+            eng.load()
+
+    def test_gate5_missing_model_refuses(self, tmp_path):
+        models = {n: {"threshold": 0.5} for n in
+                  ("knn25_dist", "hist_gb", "extra_tree")}
+        del models["extra_tree"]
+        payload = _fake_payload(tmp_path, models=models)
+        eng = _tmp_engine(tmp_path, payload)
+        with pytest.raises(EngineArtifactError):
+            eng.load()
+
+    def test_shim_registered_no_research_tree(self):
+        import sys
+        from engine import engine as eng_mod
+        assert "bakeoff_lib" in sys.modules
+        assert eng_mod.__name__ == "engine.engine"
+        assert not any("MazeGame" in p for p in sys.path)

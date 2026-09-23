@@ -1,0 +1,146 @@
+"""V1.9 tree — EnsembleEngine: pinned top3.pkl load + integrity gates.
+
+Provenance
+# origin:   new — V1.9 ensemble engine sidecar (ENGINE-V0.1)
+# source:   fit_top3.py payload contract rules (contract hash, versions);
+#           v27 bakeoff_lib.pipeline_scores carried verbatim into
+#           pipeline_scores() below (Task 3)
+# delta:    refuse-to-run gates per spec §4; production feature contract
+#           is READ-ONLY input; nids/ and models/ are never written.
+"""
+import hashlib
+import json
+import pickle
+import sys
+from pathlib import Path
+
+import numpy as np
+
+from . import ENGINE_VERSION
+from .shim import bakeoff_lib as _shim_bakeoff
+
+# Spec §4 gate 5: make the pickle's InfToMedian importable WITHOUT the
+# research tree. setdefault: a real bakeoff_lib already imported is
+# never clobbered (identical class semantics, verbatim copy).
+sys.modules.setdefault("bakeoff_lib", _shim_bakeoff)
+
+TOP3 = ("knn25_dist", "hist_gb", "extra_tree")
+
+DISCLAIMER = ("v27/D34 thresholds are frozen research evidence from the "
+              "training manifold; the engine layer is an advisory second "
+              "opinion, NOT a validated production detector. Production "
+              "D28/V1.9 is untouched.")
+
+
+class EngineArtifactError(SystemExit):
+    """A startup integrity gate failed — refuse to run (spec §4)."""
+
+
+def sha256_of(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def contract_hash(features):
+    """Order-sensitive sha256 of the feature list (fit_top3.py rule)."""
+    return hashlib.sha256(json.dumps(list(features)).encode()).hexdigest()
+
+
+class EnsembleEngine:
+    """Loads engine/artifacts/top3.pkl behind 5 refuse-to-run gates."""
+
+    def __init__(self, product_root=None, manifest_path=None,
+                 payload_path=None):
+        self.engine_dir = Path(__file__).resolve().parent
+        self.artifacts_dir = self.engine_dir / "artifacts"
+        # payload_path override exists for TESTS ONLY — it keeps every
+        # gate test off the real pinned artifact (spec §10 isolation).
+        self.payload_path = (Path(payload_path) if payload_path
+                             else self.artifacts_dir / "top3.pkl")
+        self.manifest_path = (Path(manifest_path) if manifest_path
+                              else self.artifacts_dir / "MANIFEST.json")
+        self.product_root = (Path(product_root) if product_root
+                             else self.engine_dir.parent)
+        self.features = None
+        self.models = None
+        self.thresholds = {}
+        self.payload_sha256 = None
+        self.contract_hash = None
+        self.versions = None
+
+    def _refuse(self, gate, msg):
+        raise EngineArtifactError(
+            f"ENGINE_ARTIFACT_FAILURE [{ENGINE_VERSION}] gate {gate}: "
+            f"{msg} — refusing to start")
+
+    def load(self):
+        # Gate 1 — payload pin (manifest sha256, byte-exact)
+        if not self.manifest_path.is_file():
+            self._refuse(1, f"engine manifest missing: {self.manifest_path}")
+        if not self.payload_path.is_file():
+            self._refuse(1, f"payload missing: {self.payload_path}")
+        try:
+            man = json.loads(self.manifest_path.read_text())
+            expected = man["immutable_artifacts"]["top3.pkl"]["sha256"]
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            self._refuse(1, f"engine manifest unreadable: {e}")
+        self.payload_sha256 = sha256_of(self.payload_path)
+        if self.payload_sha256 != expected:
+            self._refuse(1, f"top3.pkl sha256 {self.payload_sha256[:16]}…"
+                            f" != pin {expected[:16]}…")
+
+        # Gate 2 — payload contract_hash == production contract hash
+        fc_path = self.product_root / "models" / "feature_contract.json"
+        if not fc_path.is_file():
+            self._refuse(2, f"production feature contract missing: {fc_path}")
+        try:
+            fc = json.loads(fc_path.read_text())
+            prod_hash = contract_hash(fc["features"])
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            self._refuse(2, f"production feature contract unreadable: {e}")
+
+        # Gate 5 prerequisite — shim registered before pickle.load
+        sys.modules.setdefault("bakeoff_lib", _shim_bakeoff)
+        with open(self.payload_path, "rb") as fh:
+            payload = pickle.load(fh)
+        if payload.get("contract_hash") != prod_hash:
+            self._refuse(2, "payload contract_hash != production "
+                            "feature-contract hash")
+
+        # Gate 3 — feature list exact (names AND order) + count
+        if list(payload.get("features", [])) != list(fc["features"]):
+            self._refuse(3, "payload feature list != production "
+                            "feature_contract.json features")
+        if len(fc["features"]) != fc.get("feature_count"):
+            self._refuse(3, "production feature_count != len(features)")
+
+        # Gate 4 — sklearn/numpy versions == payload record
+        import sklearn
+        rec = payload.get("versions", {})
+        if (rec.get("sklearn") != sklearn.__version__
+                or rec.get("numpy") != np.__version__):
+            self._refuse(4, f"version drift: runtime sklearn "
+                            f"{sklearn.__version__}/numpy {np.__version__} "
+                            f"!= payload {rec.get('sklearn')}/"
+                            f"{rec.get('numpy')}")
+
+        # Gate 5 — exactly the TOP3 models present with thresholds
+        models = payload.get("models", {})
+        missing = [n for n in TOP3 if n not in models]
+        if missing:
+            self._refuse(5, f"top3.pkl missing models: {missing}")
+        self.models = {n: models[n] for n in TOP3}
+        self.thresholds = {n: float(self.models[n]["threshold"])
+                           for n in TOP3}
+        self.features = list(payload["features"])
+        self.contract_hash = prod_hash
+        self.versions = dict(rec)
+        return {"engine_version": ENGINE_VERSION,
+                "payload_sha256": self.payload_sha256,
+                "contract_hash": self.contract_hash,
+                "thresholds": dict(self.thresholds),
+                "versions": dict(self.versions),
+                "gates": 5}
