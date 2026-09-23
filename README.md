@@ -68,6 +68,20 @@ Service: see `service/README.md` (systemd **user** unit, no root).
   (`correlation.jsonl` + additive incident `correlation` object; schema
   in PRODUCT_CONTRACTS §7); detector verdicts untouched (spec:
   `docs/superpowers/specs/2026-09-19-temporal-correlation-design.md`).
+- `engine/` — **advisory** ensemble-engine sidecar (`ENGINE-V0.1`,
+  out-of-process; spec
+  `docs/superpowers/specs/2026-09-23-ensemble-engine-design.md`).
+  Second opinion from the frozen v27/D34 supervised top-3
+  (`knn25_dist` / `hist_gb` / `extra_tree`), tailed from a run's
+  `decisions.jsonl` and written additively to `engine_decisions.jsonl`
+  + `engine_report.json` — it never alters a verdict, a route, or any
+  product artifact, and `nids/`/`models/` are untouched by design.
+  Start live with `--record-features` so the engine has vectors; run
+  `python -m engine.cli run --follow out/live_runs/service`; optional
+  user unit `service/engine.service`. `--follow` resolves
+  `latest.json` once at start — a NEW run needs a NEW engine run.
+  Evidence disclaimer: thresholds are frozen training-manifold
+  research evidence; the engine is NOT a validated production detector.
 - `tests/` — release gates (`test_parity_golden.py`, `test_release_gates.py`).
 
 ## Invariants (release-blocking)

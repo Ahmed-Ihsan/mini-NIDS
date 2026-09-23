@@ -1,0 +1,20 @@
+[Unit]
+Description=V1.9 NIDS - Ensemble Engine sidecar ENGINE-V0.1 (advisory, user service)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Advisory second-opinion engine over the product's live runs root.
+# Resolves latest.json ONCE at start (spec Review Focus 5); a NEW run
+# needs a NEW engine invocation (documented in README).
+# Start the NIDS live run with --record-features or the engine reports
+# honest no_x_raw skips.
+WorkingDirectory=/home/ahmed/Documents/myProject/product/v1.9
+Environment="PYTHONPATH=/home/ahmed/Documents/myProject/product/v1.9"
+ExecStart=/home/ahmed/anaconda3/bin/python3 -m engine.cli run --follow "/home/ahmed/Documents/myProject/product/v1.9/out/live_runs/service" --poll-s 2.0
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
