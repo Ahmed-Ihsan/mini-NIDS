@@ -35,6 +35,12 @@ contract only, read-only) and never written.
   aggregation, correlation, evaluation), `models/`, `config/`,
   `service/` (existing units), or existing tests. The single exception
   is one additive documentation paragraph in `README.md` (§11).
+  **Amendment (owner-approved, 2026-09-24):** `service/nids.service`
+  gains the runtime flag `--record-features` on its `ExecStart` — the
+  engine sidecar needs `x_raw` vectors, and the #4 wiring gate requires
+  the installed unit to byte-match the pinned unit. Runtime evidence
+  verbosity ONLY: no frozen artifact, threshold, or detector path is
+  touched.
 - NO tuning, calibration, retraining, or threshold adjustment — `t*`
   values are frozen from v27/D33 exactly as pinned in `top3.pkl`.
 - NO new combined model: per-model alerts + a fixed 2-of-3 majority rule
