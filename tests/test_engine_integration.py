@@ -1,0 +1,122 @@
+"""ENGINE-V0.1 integration tests — sidecar over a synthetic run dir.
+
+Provenance
+# origin:   new — V1.9 ensemble engine sidecar (spec §10/§12)
+# delta:    asserts the ISOLATION invariant directly: product files in
+#           the run dir are byte-identical before/after the engine runs.
+"""
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+
+from engine.engine import DISCLAIMER, EnsembleEngine
+from engine.tail import RunTail
+
+
+def _x(seed):
+    import numpy as np
+    rng = np.random.default_rng(seed)
+    return [float(v) for v in rng.uniform(0, 1000, size=59)]
+
+
+def _decision(key, ts, x_raw, verdict="normal"):
+    rec = {"type": "decision", "key": key, "ts": ts, "verdict": verdict,
+           "runtime_version": "V1.9", "mode": "replay", "emitter": "t"}
+    if x_raw is not None:
+        rec["x_raw"] = x_raw
+    return rec
+
+
+def _snapshot(paths):
+    return {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in paths if p.is_file()}
+
+
+@pytest.fixture()
+def run_dir(tmp_path):
+    rd = tmp_path / "run-1"
+    rd.mkdir()
+    recs = [
+        _decision("a|1", "1.0", _x(11)),                       # scored
+        _decision("b|2", "2.0", _x(12), verdict="attack"),     # scored
+        _decision("c|3", "3.0", None, verdict="error"),        # skip
+        _decision("d|4", "4.0", [1.0] * 5),                    # skip
+        _decision("e|5", "5.0", None),                         # skip
+    ]
+    with open(rd / "decisions.jsonl", "w") as f:
+        for r in recs:
+            f.write(json.dumps(r) + "\n")
+    return rd
+
+
+def _product_files(rd):
+    return [rd / "decisions.jsonl"]
+
+
+class TestIntegration:
+    def test_once_run_report_and_isolation(self, run_dir):
+        before = _snapshot(_product_files(run_dir))
+        eng = EnsembleEngine()
+        eng.load()
+        report = RunTail(run_dir, eng, poll_s=0.01).run(once=True)
+        after = _snapshot(_product_files(run_dir))
+        assert before == after                     # ISOLATION invariant
+
+        assert report["decisions_seen"] == 5
+        assert report["scored"] == 2
+        assert report["skipped"] == {"no_x_raw": 1, "bad_x_raw": 1,
+                                     "error_verdict": 1, "score_error": 0}
+        assert set(report["models"]) == {"knn25_dist", "hist_gb",
+                                         "extra_tree"}
+        for m in report["models"].values():
+            assert m["alert_rate"] == m["alerts"] / 2
+        assert set(report["agreement"]) == {"both_attack", "d28_only",
+                                            "engine_only", "neither",
+                                            "unpaired"}
+        assert report["latency_ms"]["p50"] is not None
+        assert report["integrity"] == {"top3_sha256_verified": True,
+                                       "contract_hash_verified": True,
+                                       "versions_verified": True}
+        assert report["disclaimer"] == DISCLAIMER
+        assert report["runtime_version"] == "ENGINE-V0.1"
+
+        lines = [json.loads(l) for l in
+                 (run_dir / "engine_decisions.jsonl")
+                 .read_text().splitlines()]
+        assert len(lines) == 5
+        # join keys verbatim from decisions.jsonl
+        assert [l["key"] for l in lines] == ["a|1", "b|2", "c|3", "d|4",
+                                             "e|5"]
+        assert (run_dir / "engine_report.json").is_file()
+
+    def test_append_then_rerun_scores_only_new(self, run_dir):
+        eng = EnsembleEngine()
+        eng.load()
+        RunTail(run_dir, eng, poll_s=0.01).run(once=True)
+        with open(run_dir / "decisions.jsonl", "a") as f:
+            f.write(json.dumps(_decision("f|6", "6.0", _x(13))) + "\n")
+        report = RunTail(run_dir, eng, poll_s=0.01).run(once=True)
+        # state file SURVIVED -> offset-authoritative resume consumes
+        # only the appended line; duplicates counts RE-read lines and
+        # stays 0 (the state-lost re-read path is pinned by the unit
+        # test_resume_state_and_dedup)
+        assert report["scored"] == 1
+        assert report["duplicates"] == 0
+        lines = (run_dir / "engine_decisions.jsonl").read_text()
+        assert len(lines.strip().splitlines()) == 6
+
+    def test_no_record_features_honest_zeros(self, tmp_path):
+        rd = tmp_path / "run-2"
+        rd.mkdir()
+        rec = _decision("a|1", "1.0", None)      # live ran WITHOUT x_raw
+        with open(rd / "decisions.jsonl", "w") as f:
+            f.write(json.dumps(rec) + "\n")
+        eng = EnsembleEngine()
+        eng.load()
+        report = RunTail(rd, eng, poll_s=0.01).run(once=True)
+        assert report["scored"] == 0
+        assert report["skipped"]["no_x_raw"] == 1
+        assert report["models"]["knn25_dist"]["alerts"] == 0
+        assert report["ensemble"]["verdict_counts"]["attack"] == 0
