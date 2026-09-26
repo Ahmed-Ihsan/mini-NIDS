@@ -154,17 +154,15 @@ class RunTail:
             new = f.read()
         if not new:
             return
-        text = new.decode("utf-8", errors="replace")
-        lines = text.split("\n")
-        complete, tail_fragment = lines[:-1], lines[-1]
-        consumed = len(new) - len(tail_fragment.encode("utf-8"))
-        for raw in complete:
-            if not raw.strip():
+        consumed = new.rfind(b"\n") + 1     # split at the BYTE level: a chunk
+        for raw in new[:consumed].split(b"\n"):   # ending mid multi-byte UTF-8
+            if not raw.strip():             # sequence stays unconsumed
                 continue
+            line = raw.decode("utf-8", errors="replace")
             try:
-                rec = json.loads(raw)
+                rec = json.loads(line)
             except ValueError:
-                self._emit_skip_only(raw)   # counter lives in the emitter
+                self._emit_skip_only(line)  # counter lives in the emitter
                 continue
             if rec.get("type") != "decision":
                 continue
@@ -174,6 +172,11 @@ class RunTail:
                 continue
             self.session_d28[rec.get("key")] = rec.get("verdict")
             self._emit(rec)
+            if rec.get("key") is not None:
+                # merge_teacher rewrites decisions.jsonl via tmp+rename
+                # (new inode -> offset resets to 0): without this the
+                # re-read lines re-emit (duplicate engine lines)
+                seen.add(rec["key"])
         self._save_state(offset + consumed, st)
 
     def run(self, once=False, stop_event=None):

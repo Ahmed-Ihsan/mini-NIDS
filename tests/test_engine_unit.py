@@ -369,3 +369,71 @@ class TestRunTail:
         RunTail(rd, loaded_engine, poll_s=0.01).run(once=True)
         lines = (rd / "engine_decisions.jsonl").read_text().splitlines()
         assert len(lines) == 2
+
+    def test_seen_keys_survive_inode_reset(self, tmp_path, loaded_engine):
+        # merge_teacher rewrites decisions.jsonl via tmp+rename (new
+        # inode -> offset resets to 0): the same-session `seen` set
+        # must absorb already-emitted keys or they re-emit
+        rd = tmp_path / "run"
+        rd.mkdir()
+        rec1 = _decision("k1|1", "1.0", [0.5] * 59)
+        rec2 = _decision("k2|2", "2.0", [0.6] * 59)
+        p = rd / "decisions.jsonl"
+        p.write_text(_json.dumps(rec1) + "\n")
+        tail = RunTail(rd, loaded_engine, poll_s=0.01)
+        seen = tail._seen_keys()
+        tail._poll_once(seen, None)            # poll 1: emits k1|1
+        tmp = rd / "decisions.jsonl.tmp"       # product-style rewrite:
+        tmp.write_text(                        # same lines + one new,
+            _json.dumps(rec1) + "\n"           # NEW inode
+            + _json.dumps(rec2) + "\n")
+        tmp.replace(p)
+        tail._poll_once(seen, tail._load_state())   # poll 2: re-read k1
+        lines = [json.loads(l) for l in
+                 (rd / "engine_decisions.jsonl").read_text().splitlines()]
+        assert [l["key"] for l in lines] == ["k1|1", "k2|2"]
+        assert tail.counters["duplicates"] == 1     # the re-read k1|1
+
+    def test_chunk_cut_mid_multibyte_not_consumed(self, tmp_path,
+                                                   loaded_engine):
+        # a chunk ending inside a multi-byte UTF-8 sequence must not be
+        # consumed (U+FFFD re-encodes to 3 bytes: str-level consumed
+        # miscounts) — split on b"\n" at the byte level instead
+        rd = tmp_path / "run"
+        rd.mkdir()
+        p = rd / "decisions.jsonl"
+        full1 = (_json.dumps(_decision("k1|1", "1.0", [0.5] * 59))
+                 + "\n").encode("utf-8")
+        full2 = (_json.dumps(_decision("k2|é", "2.0", [0.6] * 59),
+                             ensure_ascii=False)
+                 + "\n").encode("utf-8")
+        cut = full2.index("é".encode("utf-8")) + 1   # mid multi-byte
+        p.write_bytes(full1 + full2[:cut])
+        tail = RunTail(rd, loaded_engine, poll_s=0.01)
+        tail.run(once=True)
+        st = json.loads((rd / "engine_state.json").read_text())
+        assert st["offset"] == len(full1)     # partial byte NOT consumed
+        with open(p, "ab") as f:              # complete the cut line
+            f.write(full2[cut:])
+        RunTail(rd, loaded_engine, poll_s=0.01).run(once=True)
+        lines = [json.loads(l) for l in
+                 (rd / "engine_decisions.jsonl").read_text().splitlines()]
+        assert [l["key"] for l in lines] == ["k1|1", "k2|é"]
+
+
+class TestReportAgreement:
+    def test_unpaired_d28_counts_by_verdict(self, tmp_path, loaded_engine):
+        # spec §7: unpaired keys count as neither-side for their missing
+        # half — a D28 key without an engine verdict is d28_only ONLY
+        # when its D28 verdict is "attack", else "neither"
+        rd = tmp_path / "run"
+        rd.mkdir()
+        _write_decisions(rd, [
+            _decision("n|1", "1.0", None, verdict="normal"),   # skip
+            _decision("a|2", "2.0", None, verdict="attack"),   # skip
+        ])
+        report = RunTail(rd, loaded_engine, poll_s=0.01).run(once=True)
+        assert report["scored"] == 0
+        assert report["agreement"]["d28_only"] == 1
+        assert report["agreement"]["neither"] == 1
+        assert report["agreement"]["unpaired"] == 0

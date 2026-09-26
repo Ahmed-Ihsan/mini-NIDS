@@ -48,8 +48,15 @@ def build_report(tail):
             engine_only += 1
         else:
             neither += 1
-    d28_only += sum(1 for k in tail.session_d28
-                    if k not in tail.engine_verdicts)
+    # unpaired D28 halves (§7: "unpaired keys count as neither-side for
+    # their missing half"): only a D28 attack verdict is d28_only
+    for key, dv in tail.session_d28.items():
+        if key in tail.engine_verdicts:
+            continue                       # paired in the loop above
+        if dv == "attack":
+            d28_only += 1
+        else:
+            neither += 1
     unpaired = sum(1 for k in tail.engine_verdicts
                    if k not in tail.session_d28)
 

@@ -8,6 +8,7 @@ speed (no drop-inducing backpressure) and parse a growing pcap.
 Real-capture tests are skipped when dumpcap/docker0 is unavailable.
 """
 import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -18,6 +19,20 @@ from nids.capture import DumpcapTail, run_live
 
 HAVE_DUMPCAP = shutil.which("dumpcap") is not None
 HAVE_DOCKER0 = Path("/sys/class/net/docker0").exists()
+
+
+def _docker_peer_up():
+    """docker0 existing is not enough: the test pings 172.17.0.2, which
+    only answers when a default-bridge container is actually running."""
+    try:
+        r = subprocess.run(["ping", "-c", "1", "-W", "1", "172.17.0.2"],
+                           capture_output=True, timeout=5)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+HAVE_DOCKER_PEER = HAVE_DOCKER0 and _docker_peer_up()
 
 
 def _noop_flow(data, emitter):
@@ -66,13 +81,12 @@ class PcapTailFile(unittest.TestCase):
             self.assertFalse(t.is_alive())
 
 
-@unittest.skipUnless(HAVE_DUMPCAP and HAVE_DOCKER0,
-                     "dumpcap or docker0 interface unavailable")
+@unittest.skipUnless(HAVE_DUMPCAP and HAVE_DOCKER0 and HAVE_DOCKER_PEER,
+                     "dumpcap, docker0 or docker peer unavailable")
 class FileTailLive(unittest.TestCase):
     def test_dumpcap_file_tail_captures_ping_without_drops(self):
         """F3 end-to-end: dumpcap writes to a file; the tail parses while
         the file grows; stop() terminates cleanly (F1 composes here)."""
-        import subprocess
         from nids.capture import DumpcapFileTail
         with tempfile.TemporaryDirectory() as td:
             cap = Path(td) / "capture.pcap"

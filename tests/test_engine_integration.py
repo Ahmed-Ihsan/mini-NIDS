@@ -127,6 +127,13 @@ from engine.cli import main
 
 
 class TestCli:
+    def test_run_requires_run_dir_or_follow(self):
+        # neither target: argparse must refuse (exit 2), not crash at
+        # Path(None) inside cmd_run
+        with pytest.raises(SystemExit) as exc:
+            main(["run"])
+        assert exc.value.code == 2
+
     def test_run_once_on_fixture(self, run_dir, capsys):
         rc = main(["run", "--run-dir", str(run_dir), "--once"])
         assert rc == 0

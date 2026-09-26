@@ -106,8 +106,9 @@ def main(argv=None, _stop=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     r = sub.add_parser("run", help="tail a run dir and score decisions")
-    r.add_argument("--run-dir")
-    r.add_argument("--follow", help="runs root; resolves latest.json once")
+    target = r.add_mutually_exclusive_group(required=True)
+    target.add_argument("--run-dir")
+    target.add_argument("--follow", help="runs root; resolves latest.json once")
     r.add_argument("--once", action="store_true",
                    help="consume to EOF, write report, exit")
     r.add_argument("--poll-s", type=float, default=1.0)
