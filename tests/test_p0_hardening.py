@@ -15,6 +15,7 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 import pickle
 import shutil
 import tempfile
@@ -532,6 +533,94 @@ class P03ArtifactBoundStartup(unittest.TestCase):
         self.assertTrue(info["manifest_verified"])
         self.assertEqual(s.model_set["payload_sha256"], _sha(
             PRODUCT / "models" / "live_trial.pkl"))
+
+
+# ---------------------------------------------------------------- P0-3
+# (verify-gate follow-up: the integrity engine itself must obey the same
+# contract — the payload sha is checked BEFORE unpickling, also in
+# check_p5, because `verify` is the systemd ExecStartPre refusal gate and
+# pickle.load executes attacker-controlled __reduce__ code)
+
+
+def _verify_manifest(models_dir, pin):
+    """Minimal manifest for the integrity engine: config schema copied +
+    re-pinned so P1 passes; feature_contract entry WITHOUT a sha pin (P1
+    skips it, content irrelevant on the refusal path); runtime_sources
+    empty (P6/P7/P8 pass vacuously); payload entries pin `pin` for BOTH
+    the promoted and research records (the exact chain P2/P5 enforce)."""
+    return {"version": "V1.9", "immutable_artifacts": {
+        "live_trial.pkl": {
+            "state": "promoted",
+            "research_path": "r/out/models/live_trial.pkl",
+            "expected_sha256_research": pin,
+            "promoted_path": str(Path(models_dir) / "live_trial.pkl"),
+            "promoted_sha256": pin},
+        "feature_contract.json": {
+            "state": "defined",
+            "path": "models/feature_contract.json"}},
+        "config_schema": {
+            "version": "v1", "path": "config/config.schema.json",
+            "sha256": "re-pinned-by-_verify_manifest",
+            "operational_keys_only": True,
+            "forbidden_categories_rejected": True},
+        "runtime_sources": {"files": {}}}
+
+
+class _PickleBomb:
+    """A payload whose unpickling EXECUTES __reduce__ (os.system) — the
+    classic pickle bomb: exactly what a tampered live_trial.pkl must
+    never get to do inside the verify gate."""
+
+    def __init__(self, marker):
+        self.marker = str(marker)
+
+    def __reduce__(self):
+        return (os.system, (f"touch {self.marker} 2>/dev/null",))
+
+
+class P03VerifyGateShaBeforeUnpickle(unittest.TestCase):
+    def _tree(self, payload_bytes, pin):
+        td = tempfile.mkdtemp(prefix="p03_verify.")
+        self.addCleanup(shutil.rmtree, td, ignore_errors=True)
+        root = Path(td)
+        models = root / "models"
+        models.mkdir()
+        (models / "live_trial.pkl").write_bytes(payload_bytes)
+        (models / "feature_contract.json").write_text('{"feature_count": 59}')
+        (root / "config").mkdir()
+        shutil.copyfile(PRODUCT / "config" / "config.schema.json",
+                        root / "config" / "config.schema.json")
+        m = _verify_manifest(models, pin)
+        m["config_schema"]["sha256"] = _sha(
+            root / "config" / "config.schema.json")
+        (root / "PRODUCT_MANIFEST.json").write_text(json.dumps(m))
+        return root
+
+    def test_tampered_payload_refused_without_unpickling(self):
+        """A payload whose sha mismatches the pin must NEVER reach
+        pickle.load: the manifest keeps the V1.8 pin while the file is a
+        pickle bomb (__reduce__ -> os.system touch). Refusal = verify
+        verdict FAIL + the four byte-identical P5 rows failing + the
+        side effect never executed."""
+        from nids.integrity import verify
+        with tempfile.TemporaryDirectory() as side:
+            marker = Path(side) / "PWNED"
+            bomb = pickle.dumps(_PickleBomb(marker))
+            root = self._tree(bomb, pin="e" * 64)     # file sha != pin
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                res = verify(root)
+            self.assertEqual(res["verdict"], "FAIL")
+            rows = {c["check"]: c for c in res["checks"]}
+            for name in ("P5 feature contract: count",
+                         "P5 feature contract: ordering == payload",
+                         "P5 feature contract: ordering sha recomputes",
+                         "P5 scaler dimensions == feature count"):
+                self.assertIn(name, rows, name)
+                self.assertFalse(rows[name]["pass"], name)
+                self.assertIn("sha unverified", rows[name]["detail"], name)
+            self.assertFalse(marker.exists(),
+                             "unpickled a tampered payload!")
 
 
 if __name__ == "__main__":

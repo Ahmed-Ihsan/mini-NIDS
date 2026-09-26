@@ -109,11 +109,28 @@ def check_p4_thresholds_are_d28(root, repo, m, report):
 
 def check_p5_feature_contract(root, repo, m, report):
     import pickle
+    pe = m["immutable_artifacts"]["live_trial.pkl"]
+    # P0-3 contract: the payload sha is verified BEFORE unpickling (same
+    # pin chain P2 enforces). `verify` is the systemd ExecStartPre gate —
+    # pickle.load would execute attacker-controlled __reduce__ code
+    # inside the very gate meant to refuse a tampered payload. The bytes
+    # are read ONCE: the hashed bytes are exactly the unpickled bytes.
+    data = (repo / pe["promoted_path"]).read_bytes()
+    got = hashlib.sha256(data).hexdigest()
+    if not (got == pe["promoted_sha256"]
+            == pe["expected_sha256_research"] == V18_PAYLOAD_SHA):
+        detail = "skipped: payload sha unverified"
+        report.append(("P5 feature contract: count", False, detail))
+        report.append(("P5 feature contract: ordering == payload",
+                       False, detail))
+        report.append(("P5 feature contract: ordering sha recomputes",
+                       False, detail))
+        report.append(("P5 scaler dimensions == feature count",
+                       False, detail))
+        return False
     e = m["immutable_artifacts"]["feature_contract.json"]
     fc = json.loads((root / e["path"]).read_text())
-    with open(repo / m["immutable_artifacts"]["live_trial.pkl"]["promoted_path"],
-              "rb") as fh:
-        payload = pickle.load(fh)
+    payload = pickle.loads(data)
     feats = list(payload["features"])
     recomputed = hashlib.sha256(
         ("\n".join(feats) + "\n").encode("utf-8")).hexdigest()

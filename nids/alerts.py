@@ -11,7 +11,14 @@ Provenance
 #            (2) degraded mode carried verbatim (every flow escalated, never
 #               silently normal — D20);
 #            (3) the teacher remains metadata/correlation support — it is
-#               never a detector input (PRODUCT_CONTRACTS.md §3).
+#               never a detector input (PRODUCT_CONTRACTS.md §3);
+#            (4) tail hardening (defect round): the eve tail consumes only
+#               complete lines (a partial write is never parsed early nor
+#               skipped forever), pos never advances to a stale stat()
+#               size (no duplicate re-read), truncation/rotation restarts
+#               at 0 (ingestion never stalls permanently) and a malformed
+#               record is isolated instead of killing the daemon thread
+#               (load_suricata gets the same per-record robustness).
 """
 import json
 import threading
@@ -33,12 +40,15 @@ def canon(src_ip, src_port, dst_ip, dst_port, proto):
 
 
 def load_suricata(path):
-    """Verbatim from v02 teacher_label.py (Snort loader not carried)."""
+    """v02 teacher_label.py loader (Snort loader not carried), hardened:
+    one malformed record (missing key, bad timestamp, undecodable bytes)
+    is skipped — never fatal to the batch; alert dict shape unchanged."""
     alerts = []
     p = Path(path)
     if not p.exists():
         return alerts
-    for line in p.read_text().splitlines():
+    for raw in p.read_bytes().split(b"\n"):
+        line = raw.decode("utf-8", "replace")
         if '"event_type"' not in line or "alert" not in line:
             continue
         try:
@@ -47,17 +57,20 @@ def load_suricata(path):
             continue
         if rec.get("event_type") != "alert":
             continue
-        al = rec["alert"]
-        alerts.append({
-            "engine": "suricata",
-            "ts": datetime.fromisoformat(rec["timestamp"]).timestamp(),
-            "src_ip": rec["src_ip"], "src_port": rec.get("src_port") or 0,
-            "dst_ip": rec["dest_ip"], "dst_port": rec.get("dest_port") or 0,
-            "proto": rec.get("proto", ""),
-            "sid": al.get("signature_id"), "msg": al.get("signature", ""),
-            "cls": (al.get("category") or "unknown").strip().lower(),
-            "sev": int(al.get("severity", 3)),
-        })
+        try:
+            al = rec["alert"]
+            alerts.append({
+                "engine": "suricata",
+                "ts": datetime.fromisoformat(rec["timestamp"]).timestamp(),
+                "src_ip": rec["src_ip"], "src_port": rec.get("src_port") or 0,
+                "dst_ip": rec["dest_ip"], "dst_port": rec.get("dest_port") or 0,
+                "proto": rec.get("proto", ""),
+                "sid": al.get("signature_id"), "msg": al.get("signature", ""),
+                "cls": (al.get("category") or "unknown").strip().lower(),
+                "sev": int(al.get("severity", 3)),
+            })
+        except (KeyError, ValueError, TypeError, AttributeError):
+            continue            # one bad record never kills the loader
     return alerts
 
 
@@ -143,25 +156,47 @@ class LiveTeacher:
             "sev": int(al.get("severity", 3)),
         }
 
+    def _poll_once(self, pos):
+        """One deterministic tail step: consume every COMPLETE line past
+        pos and return the advanced position. Hardening (delta (4)):
+        - pos advances only through the last b"\\n" actually read, never
+          to a pre-read stat() size — bytes appended between stat and
+          read are ingested exactly once, not now AND again next poll;
+        - a partially written line waits for its b"\\n" (parsing it
+          early would fail JSON and lose the record forever);
+        - truncation/rotation (size < pos) restarts at 0 instead of
+          stalling ingestion permanently;
+        - a malformed record is skipped — never fatal to the thread."""
+        try:
+            size = self.eve.stat().st_size
+        except OSError:
+            return pos
+        if size < pos:                  # truncated/rotated log
+            pos = 0
+        if size <= pos:                 # nothing new to read
+            return pos
+        try:
+            with open(self.eve, "rb") as f:
+                f.seek(pos)
+                chunk = f.read()
+        except OSError:
+            return pos
+        cut = chunk.rfind(b"\n")
+        if cut < 0:                     # no complete line yet
+            return pos
+        for raw in chunk[:cut].split(b"\n"):
+            try:
+                a = self._parse(raw.decode("utf-8", "replace"))
+            except (KeyError, ValueError, TypeError, AttributeError):
+                continue                # one bad record never kills
+            if a:                       # the metadata tail
+                self.alerts.append(a)
+        return pos + cut + 1
+
     def _run(self):
         pos = 0
         while not self._stop.wait(1.0):
-            try:
-                size = self.eve.stat().st_size
-            except OSError:
-                continue
-            if size > pos:
-                try:
-                    with open(self.eve, "r") as f:
-                        f.seek(pos)
-                        chunk = f.read()
-                    pos = size
-                except OSError:
-                    continue
-                for line in chunk.splitlines():
-                    a = self._parse(line)
-                    if a:
-                        self.alerts.append(a)
+            pos = self._poll_once(pos)
 
     def correlate(self, flows):
         if self.degraded:
