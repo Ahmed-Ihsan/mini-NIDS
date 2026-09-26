@@ -4,10 +4,16 @@ Provenance
 # origin:   v13-live-inline/scripts/ingest.py
 # source:   ACTIVE_TIMEOUT_S, HookWriter, make_session, sweep()
 # baseline: 66b3228addabecccf828e79f4517cdbd06252aac
-# delta:    none (behavioral) — module split only (DumpcapTail/run_live/
-#           run_replay_pcaps live in nids.capture; FlowSession import here).
+# delta:    sweep() per-flow isolation (2026-09-27): an unreadable flow
+#           (get_data/attribute raise) is dropped from the session under
+#           the lock + reported on stderr, instead of aborting the whole
+#           pass — a poisoned flow left in place made EVERY later sweep
+#           abort at the same key (idle flows never emitted again).
+#           Module split note: DumpcapTail/run_live/run_replay_pcaps live
+#           in nids.capture; FlowSession import here.
 """
 import os
+import sys
 
 from cicflowmeter.flow_session import FlowSession
 
@@ -33,7 +39,11 @@ def make_session(on_flow) -> FlowSession:
 
 def sweep(session, now: float, on_flow,
           active_timeout: float = ACTIVE_TIMEOUT_S) -> int:
-    """D9 live sweep: emit flows idle > 30s (or longer than 30s). GC mechanics."""
+    """D9 live sweep: emit flows idle > 30s (or longer than 30s). GC mechanics.
+    Per-flow isolation: a failure on ONE flow (unreadable state, raising
+    get_data, raising hook) must not abort the whole pass — the poisoned
+    flow is removed from session.flows (under _lock) so every later sweep
+    no longer dies at the same key, and the sweep moves on."""
     with session._lock:
         keys = list(session.flows.keys())
     n = 0
@@ -42,12 +52,21 @@ def sweep(session, now: float, on_flow,
             flow = session.flows.get(k)
         if flow is None:
             continue
-        if ((now - flow.latest_timestamp) > active_timeout
-                or flow.duration > active_timeout):
-            data = flow.get_data(None)
+        try:
+            if ((now - flow.latest_timestamp) > active_timeout
+                    or flow.duration > active_timeout):
+                data = flow.get_data(None)
+                with session._lock:
+                    if k in session.flows:
+                        del session.flows[k]
+                HookWriter(on_flow, "sweep").write(data)
+                n += 1
+        except Exception as e:
+            # Drop the unreadable flow (idempotent — the del above may
+            # already have run) or it poisons every subsequent sweep.
             with session._lock:
                 if k in session.flows:
                     del session.flows[k]
-            HookWriter(on_flow, "sweep").write(data)
-            n += 1
+            print(f"NIDS: sweep dropped unreadable flow {k}: {e!r}",
+                  file=sys.stderr)
     return n

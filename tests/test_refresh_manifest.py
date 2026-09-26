@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 PRODUCT = HERE.parent
@@ -91,6 +92,38 @@ class RefreshManifest(unittest.TestCase):
             m = json.loads((root / "PRODUCT_MANIFEST.json").read_text())
             self.assertIn("product/v1.9/nids/a.py",
                           m["runtime_sources"]["files"])   # NOT deleted
+
+    def test_write_is_atomic_crash_cannot_truncate_manifest(self):
+        """Robustness (2026-09-27): the manifest lands in a .tmp sibling
+        and is flipped in with os.replace. A crash mid bare write_text
+        used to truncate the manifest — then every gate refuses startup.
+        Simulated crash: the previous manifest bytes must survive
+        untouched (and no half-written manifest in place)."""
+        with tempfile.TemporaryDirectory() as td:
+            root = self._mk_tree(Path(td))
+            man = root / "PRODUCT_MANIFEST.json"
+            before = man.read_bytes()
+            (root / "nids" / "a.py").write_text("A = 5\n")   # drift
+            import nids.integrity as integrity
+            with mock.patch.object(integrity.os, "replace",
+                                   side_effect=OSError("crash mid-write")):
+                with self.assertRaises(OSError):
+                    integrity.refresh_manifest(root)
+            self.assertEqual(man.read_bytes(), before)   # NOT truncated
+
+    def test_successful_refresh_leaves_no_tmp_sibling(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = self._mk_tree(Path(td))
+            (root / "nids" / "a.py").write_text("A = 6\n")   # drift
+            changes, errors = refresh_manifest(root)
+            self.assertEqual(len(changes), 1)
+            self.assertEqual(errors, [])
+            self.assertFalse(
+                (root / "PRODUCT_MANIFEST.json.tmp").exists())
+            # byte format unchanged: indent=2 + trailing newline
+            raw = (root / "PRODUCT_MANIFEST.json").read_text()
+            self.assertTrue(raw.endswith("}\n"))
+            json.loads(raw)
 
 
 if __name__ == "__main__":

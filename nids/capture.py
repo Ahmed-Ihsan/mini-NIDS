@@ -4,7 +4,11 @@ Provenance
 # origin:   v13-live-inline/scripts/ingest.py
 # source:   DumpcapTail, run_live, run_replay_pcaps
 # baseline: 66b3228addabecccf828e79f4517cdbd06252aac
-# delta:    imports from nids.flow (module split only); behavior unchanged.
+# delta:    imports from nids.flow (module split only); + robustness
+#           (2026-09-27): PcapTailFile accepts producer_alive so a dead
+#           dumpcap ends the tail (no eternal EOF poll); DumpcapFileTail
+#           closes err_log + reaps the child on ctor failure and in stop();
+#           run_live closes pcap_stream src and reports producer_exited.
 """
 import os
 import struct
@@ -55,12 +59,20 @@ class PcapTailFile:
     short, which ends PcapReader iteration cleanly (len(hdr) < 16). The
     writer is never backpressured — the file IS the buffer (measured:
     pipe consumers drop 20-30% at 60-100k pps bursts; a file consumer
-    cannot force drops)."""
+    cannot force drops).
+
+    producer_alive: optional callable polled at EOF (--capture-file F3
+    mode). When it turns False (dumpcap crashed / OOM-killed mid-run),
+    ONE more read drains whatever was written before death, then read
+    returns short — exactly the stop path, so the live run falls through
+    to flush/shutdown instead of polling at EOF forever. None (default)
+    keeps the legacy behavior: only stop_event ends the tail."""
 
     POLL_S = 0.02
 
-    def __init__(self, path, stop_event):
+    def __init__(self, path, stop_event, producer_alive=None):
         self._stop = stop_event
+        self._alive = producer_alive
         self._f = open(path, "rb", buffering=0)
 
     def read(self, n):
@@ -71,6 +83,15 @@ class PcapTailFile:
                 buf += chunk
                 continue
             if self._stop.is_set():
+                break
+            if self._alive is not None and not self._alive():
+                # Producer died mid-run: one final read to drain the
+                # bytes it wrote before death (a regular-file read
+                # returns everything up to EOF in one syscall), then
+                # return short — ends PcapReader iteration like stop.
+                chunk = self._f.read(n - len(buf))
+                if chunk:
+                    buf += chunk
                 break
             time.sleep(self.POLL_S)
         return buf
@@ -86,7 +107,8 @@ class DumpcapFileTail:
     """F3 producer: dumpcap writes a classic pcap FILE while the consumer
     tails it. stderr is captured to err_log (drop counts finally visible
     instead of /devnull). stop() releases the tail first (drain to EOF)
-    and then terminates the child (F1 mechanism)."""
+    and then terminates the child (F1 mechanism). The tail is NOT closed
+    here — the consumer may still be draining it."""
 
     def __init__(self, iface, capture_file, err_log=None):
         self.capture_file = str(capture_file)
@@ -95,15 +117,45 @@ class DumpcapFileTail:
         self.proc = subprocess.Popen(
             ["dumpcap", "-i", iface, "-P", "-q", "-w", self.capture_file],
             stdout=subprocess.DEVNULL, stderr=self._err_h)
-        for _ in range(100):          # wait for the pcap global header
-            if self.proc.poll() is not None:
-                raise SystemExit(DumpcapTail.ABORT.format(
-                    err=f"dumpcap exited rc={self.proc.returncode}"))
-            if (os.path.exists(self.capture_file)
-                    and os.path.getsize(self.capture_file) >= 24):
-                break
-            time.sleep(0.1)
-        self.tail = PcapTailFile(self.capture_file, self.tail_stop)
+        try:
+            for _ in range(100):          # wait for the pcap global header
+                if self.proc.poll() is not None:
+                    raise SystemExit(DumpcapTail.ABORT.format(
+                        err=f"dumpcap exited rc={self.proc.returncode}"))
+                if (os.path.exists(self.capture_file)
+                        and os.path.getsize(self.capture_file) >= 24):
+                    break
+                time.sleep(0.1)
+            self.tail = PcapTailFile(
+                self.capture_file, self.tail_stop,
+                # a dead dumpcap must end the tail (crash/OOM mid-run),
+                # not poll at EOF forever
+                producer_alive=lambda: self.proc.poll() is None)
+        except BaseException:
+            # Ctor failed after Popen (dumpcap exited during the header
+            # wait -> SystemExit, or the header never appeared and the
+            # tail open raised): never leak the child or the err log
+            # handle. stop() cannot be used — self.tail may not exist.
+            try:
+                self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+            except Exception:
+                pass
+            self._close_err_h()
+            raise
+
+    def _close_err_h(self):
+        """Idempotent close of the err_log handle (DEVNULL is an fd int,
+        never a real file — leave it)."""
+        if self._err_h is not subprocess.DEVNULL:
+            try:
+                self._err_h.close()
+            except Exception:
+                pass
+            self._err_h = subprocess.DEVNULL
 
     def stop(self):
         self.tail_stop.set()          # drain, then EOF the reader
@@ -112,6 +164,7 @@ class DumpcapFileTail:
             self.proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             self.proc.kill()
+        self._close_err_h()           # leak fix: err_log was never closed
 
 
 def run_replay_pcaps(pcaps, on_flow) -> dict:
@@ -173,6 +226,7 @@ def run_live(iface, pcap_stream, on_flow, stop_event,
     threading.Thread(target=watchdog, daemon=True).start()
     packets = 0
     interrupted = False
+    producer_exited = False
     try:
         with PcapReader(src) as reader:
             for pkt in reader:
@@ -185,8 +239,20 @@ def run_live(iface, pcap_stream, on_flow, stop_event,
         interrupted = True   # stream closed/short by the watchdog on stop
     finally:
         sweeper_stop.set()
+        # Dead-producer detection must run BEFORE stop(): an operator stop
+        # terminates the child too, which would look identical to a crash.
+        # producer_exited == child gone + no operator stop requested.
+        producer_exited = (dumpcap is not None
+                           and dumpcap.proc.poll() is not None
+                           and not stop_event.is_set())
+        interrupted = interrupted or producer_exited
         session.output_writer.emitter = "flush"
         session.flush_flows()
         if dumpcap is not None:
             dumpcap.stop()
-    return {"packets": packets, "interrupted": interrupted}
+        try:
+            src.close()       # pcap_stream mode: only the watchdog closed
+        except Exception:     # this before — close here too (idempotent)
+            pass
+    return {"packets": packets, "interrupted": interrupted,
+            "producer_exited": producer_exited}

@@ -53,9 +53,14 @@ def main():
 
     # ---- fixtures ----------------------------------------------------
     print("[P10 fixtures]")
+    # detail guard: sha256() crashes on a missing file — the gate must
+    # report FAIL, not traceback (compute once, only if present).
+    smoke_sha = sha256(SMOKE_PCAP) if SMOKE_PCAP.is_file() else None
     check("smoke twin pcap present + sha pinned",
-          SMOKE_PCAP.is_file() and sha256(SMOKE_PCAP).startswith(SMOKE_PCAP_SHA[:16]),
-          sha256(SMOKE_PCAP)[:16] + "… (recorded prefix)")
+          smoke_sha is not None
+          and smoke_sha.startswith(SMOKE_PCAP_SHA[:16]),
+          (smoke_sha[:16] + "…" if smoke_sha else "missing")
+          + " (recorded prefix)")
 
     # ---- P10/P14/P15 replay smoke ------------------------------------
     print("[P10/P14/P15] replay smoke (product CLI, degraded teacher)")
@@ -163,9 +168,14 @@ def main():
              and "__pycache__" not in p.parts                      # self-match
              and "out" not in p.relative_to(PRODUCT).parts]
     run_root = REPO / "run_root.sh"
+    # detail guard: run_root.sh is a repo-level fixture that may be
+    # absent — compute its sha once (None if missing) and skip that
+    # equality instead of crashing the whole secrets scan.
+    run_root_sha = sha256(run_root) if run_root.is_file() else None
     named = [p for p in files if p.name == "run_root.sh"]
     leak = [str(p.relative_to(PRODUCT)) for p in files
-            if needle in p.read_bytes() or sha256(p) == sha256(run_root)]
+            if needle in p.read_bytes()
+            or (run_root_sha is not None and sha256(p) == run_root_sha)]
     check("P17 no secret file/pattern in the product tree",
           not named and not leak, f"{named}{leak}")
 

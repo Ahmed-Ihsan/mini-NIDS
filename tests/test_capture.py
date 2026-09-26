@@ -14,6 +14,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from nids.capture import DumpcapTail, run_live
 
@@ -79,6 +80,159 @@ class PcapTailFile(unittest.TestCase):
             stop.set()                           # producer ended
             t.join(timeout=5.0)
             self.assertFalse(t.is_alive())
+
+    def test_producer_death_drains_then_ends_without_stop(self):
+        """F3 robustness: dumpcap dies mid-run (crash/OOM) — with
+        producer_alive wired the tail drains the bytes written before
+        death and returns short at EOF, ending PcapReader iteration
+        WITHOUT stop_event ever being set (pre-fix: polled at EOF
+        forever; the live run hung silently, no flush, no report)."""
+        from scapy.all import IP, TCP, Raw, wrpcap, PcapReader
+        from nids.capture import PcapTailFile as Tail
+
+        pkts = [IP(src="10.0.0.%d" % i, dst="10.0.0.99") /
+                TCP(sport=1000 + i, dport=80) / Raw(b"x" * 20)
+                for i in range(4)]
+        with tempfile.TemporaryDirectory() as td:
+            f1 = Path(td) / "a.pcap"
+            f2 = Path(td) / "b.pcap"
+            wrpcap(str(f1), pkts[:2])
+            wrpcap(str(f2), pkts[2:])
+            stop = threading.Event()
+            alive = {"v": True}                  # dumpcap running
+            tail = Tail(str(f1), stop,
+                        producer_alive=lambda: alive["v"])
+            seen = []
+
+            def consume():
+                from scapy.all import PcapReader
+                with PcapReader(tail) as reader:
+                    for p in reader:
+                        seen.append(p)
+
+            t = threading.Thread(target=consume, daemon=True)
+            t.start()
+            time.sleep(0.5)                      # consume first 2
+            self.assertEqual(len(seen), 2)       # tail is following
+            with open(f1, "ab") as f:            # bytes written before
+                f.write(Path(f2).read_bytes()[24:])   # the producer dies
+            alive["v"] = False                   # crash/OOM of dumpcap
+            t.join(timeout=5.0)
+            self.assertFalse(t.is_alive(),
+                             "tail polled forever after producer death")
+            self.assertEqual(len(seen), 4)       # drained what was written
+            self.assertFalse(stop.is_set())      # ended WITHOUT stop_event
+            tail.close()
+
+    def test_no_producer_alive_still_blocks_until_stop(self):
+        """Default (producer_alive=None) unchanged: at EOF the tail keeps
+        polling — only stop_event ends it (legacy stop-path semantics)."""
+        from scapy.all import IP, TCP, Raw, wrpcap
+        from nids.capture import PcapTailFile as Tail
+
+        pkts = [IP(src="10.0.0.%d" % i, dst="10.0.0.99") /
+                TCP(sport=1000 + i, dport=80) / Raw(b"x" * 20)
+                for i in range(2)]
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "a.pcap"
+            wrpcap(str(f), pkts)
+            stop = threading.Event()
+            tail = Tail(str(f), stop)            # no producer_alive
+            seen = []
+
+            def consume():
+                from scapy.all import PcapReader
+                with PcapReader(tail) as reader:
+                    for p in reader:
+                        seen.append(p)
+
+            t = threading.Thread(target=consume, daemon=True)
+            t.start()
+            time.sleep(0.5)
+            self.assertEqual(len(seen), 2)
+            time.sleep(0.5)                      # EOF, no stop: must block
+            self.assertTrue(t.is_alive(),
+                            "tail ended without stop_event and without "
+                            "producer_alive")
+            stop.set()
+            t.join(timeout=5.0)
+            self.assertFalse(t.is_alive())
+            tail.close()
+
+
+class DumpcapFileTailLeaks(unittest.TestCase):
+    """Robustness 2026-09-27: no real dumpcap needed — the leak fixes
+    are exercised on mock/fake children."""
+
+    def _fake_proc(self, poll=0.0):
+        p = mock.Mock()
+        p.poll.return_value = poll
+        p.returncode = 0 if poll == 0.0 else 1
+        return p
+
+    def test_stop_closes_err_log_handle_idempotently(self):
+        """stop() must close the err_log handle (leak fix a) and stay
+        idempotent across repeated stops; the tail file stays open (the
+        consumer may still be draining)."""
+        from nids.capture import DumpcapFileTail
+        d = DumpcapFileTail.__new__(DumpcapFileTail)   # skip real Popen
+        d.tail_stop = threading.Event()
+        with tempfile.TemporaryDirectory() as td:
+            fh = open(Path(td) / "e.err", "ab")
+            d._err_h = fh
+            d.proc = self._fake_proc()
+            d.stop()
+            d.stop()                   # idempotent: second stop is a no-op
+        self.assertTrue(fh.closed)
+        import subprocess as sp
+        self.assertIs(d._err_h, sp.DEVNULL)
+
+    def test_ctor_failure_after_popen_reaps_child(self):
+        """dumpcap exits during the header wait -> SystemExit; the child
+        must be terminated/reaped before the raise (leak fix b)."""
+        import nids.capture as cap
+        with tempfile.TemporaryDirectory() as td:
+            proc = self._fake_proc(poll=1)          # already dead
+            with mock.patch.object(cap.subprocess, "Popen",
+                                   return_value=proc):
+                with self.assertRaises(SystemExit) as cm:
+                    cap.DumpcapFileTail("docker0", str(Path(td) / "c.pcap"))
+            self.assertIn("rc=1", str(cm.exception))
+            proc.terminate.assert_called_once()
+
+    def test_ctor_header_timeout_failure_reaps_child(self):
+        """Header never appears -> PcapTailFile(open) raises
+        FileNotFoundError; child must still be reaped, not leaked.
+        (The 100x0.1s header wait is squashed to keep the test fast.)"""
+        import nids.capture as cap
+        with tempfile.TemporaryDirectory() as td:
+            proc = self._fake_proc(poll=None)       # alive, never writes
+            with mock.patch.object(cap.subprocess, "Popen",
+                                   return_value=proc), \
+                 mock.patch.object(cap.time, "sleep", lambda _s: None):
+                with self.assertRaises(OSError):
+                    cap.DumpcapFileTail("docker0",
+                                        str(Path(td) / "missing" / "c.pcap"))
+            proc.terminate.assert_called_once()
+
+
+class RunLiveProducerExit(unittest.TestCase):
+    def test_run_live_pcap_stream_ends_at_eof_reports_stats(self):
+        """run_live over a static pcap-stream source: iteration ends at
+        EOF (the no-producer analog of the dead-dumpcap path), falls
+        through to flush, and the stats carry the new producer_exited
+        key (False here — no dumpcap child involved)."""
+        from scapy.all import IP, TCP, Raw, wrpcap
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "a.pcap"
+            wrpcap(str(f), [IP(src="10.0.0.1", dst="10.0.0.99") /
+                            TCP(sport=1000, dport=80) / Raw(b"x" * 20)])
+            stop = threading.Event()
+            stats = run_live("docker0", str(f), _noop_flow, stop)
+        self.assertEqual(stats["packets"], 1)
+        self.assertIn("producer_exited", stats)
+        self.assertFalse(stats["producer_exited"])
+        self.assertFalse(stats["interrupted"])
 
 
 @unittest.skipUnless(HAVE_DUMPCAP and HAVE_DOCKER0 and HAVE_DOCKER_PEER,

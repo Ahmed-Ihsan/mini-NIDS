@@ -5,8 +5,10 @@ Provenance
 #           checks P1-P8 of the product verification plan)
 # source:   n/a — defined by PRODUCT_MANIFEST.json + PRODUCT_CONTRACTS.md
 # baseline: 66b3228addabecccf828e79f4517cdbd06252aac
-# delta:    n/a (no research equivalent; the research verifiers remain in
-#           the research tree)
+# delta:    refresh_manifest writes via PRODUCT_MANIFEST.json.tmp +
+#           os.replace (2026-09-27) — a crash mid bare write_text could
+#           truncate the manifest and then EVERY gate refuses startup.
+#           Output bytes unchanged.
 
 This module is the VERIFICATION layer. Its pinned expected values (V1.8
 record shas, D28 thresholds/weights) are verification constants — they are
@@ -18,6 +20,7 @@ Usage:  python3 -m nids.integrity [product_root]   (exit 0 = PASS)
 import ast
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -273,8 +276,12 @@ def refresh_manifest(root=None):
             rec["sha256"] = new
             changes.append((path, old, new))
     if changes:
-        (root / "PRODUCT_MANIFEST.json").write_text(
-            json.dumps(m, indent=2) + "\n")
+        # Atomic replace: bytes land in a .tmp sibling first, then
+        # os.replace flips them in. A crash mid bare write_text could
+        # truncate the manifest — every gate then refuses startup.
+        tmp = root / "PRODUCT_MANIFEST.json.tmp"
+        tmp.write_text(json.dumps(m, indent=2) + "\n")
+        os.replace(tmp, root / "PRODUCT_MANIFEST.json")
     for path, old, new in changes:
         print(f"  {path}: {str(old)[:16]}... -> {new[:16]}...")
     for e in errors:
