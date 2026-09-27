@@ -623,5 +623,194 @@ class P03VerifyGateShaBeforeUnpickle(unittest.TestCase):
                              "unpickled a tampered payload!")
 
 
+# ---------------------------------------------------------------- memory
+# (hardening follow-ups: the decision log is the ONLY per-decision store —
+# the Pipeline keeps bounded aggregates and streams decisions.jsonl; the
+# live stop Event armed across the scorer load survives into run_live_mode)
+
+
+class _HitTeacher(_OkTeacher):
+    """Teacher stub whose correlate() labels one known canonical 5-tuple
+    (hit shape identical to LiveTeacher: teacher_label + confidence)."""
+
+    def __init__(self, corr):
+        self.alerts = []
+        self.timings = {}
+        self._corr = corr
+
+    def correlate(self, flows):
+        return dict(self._corr)
+
+
+class _LiveScorer:
+    """Minimal scorer for run_live_mode wiring (ref_fused feeds the audit
+    worker's drift attach); no flow is scored in the preset-stop test."""
+    features = ["f1"]
+    model_set = {"payload_sha256": "stub",
+                 "fusion_artifact_sha256": None}
+    load_info = {"stub": True}
+    tau = {}
+    ref_fused = [0.0]
+
+    def score_row(self, x):
+        pred = float(x[0]) >= 0.9
+        return {"pcts": {}, "fused": float(x[0]),
+                "fusion_pred": pred, "core_alert": pred,
+                "spec_alarms": {"multimodz": False},
+                "route": "confident_attack" if pred
+                else "confident_normal",
+                "gray": False, "dispersion": 0.0, "ood_frac": 0.0,
+                "scoring_latency_ms": 0.01}
+
+
+def _hit_key():
+    from nids.alerts import canon
+    return "|".join(str(x) for x in
+                    canon("10.0.0.1", 40000, "10.0.0.2", 443, "tcp"))
+
+
+class MemoryHardenedPipeline(unittest.TestCase):
+    def _pipeline(self, td, teacher):
+        from nids.runtime import AuditWorker, Pipeline
+        p = Pipeline("replay", _CrashyScorer(), td, teacher=teacher)
+        p.worker = AuditWorker(p.sink, td)
+        p.worker.start()
+        return p
+
+    def test_teacher_merge_labels_hit_and_preserves_all_other_bytes(self):
+        """The merge streams the on-disk run section: the hit line gains
+        the teacher fields exactly as before, EVERY other byte (previous
+        runs' lines included) survives byte-identical, and the report
+        counts the single labeled flow."""
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            prev = "".join(
+                json.dumps({"type": "decision", "prev": i}) + "\n"
+                for i in range(3))
+            (td / "decisions.jsonl").write_text(prev)  # BEFORE Pipeline
+            teacher = _HitTeacher({_hit_key(): {"teacher_label": "attack",
+                                                "confidence": 0.9}})
+            p = self._pipeline(td, teacher)
+            for i in range(5):
+                p.handle_flow(_flow(1000.0 + i, 0.10,
+                                    dport=443 if i == 2 else 10000 + i),
+                              "gc")
+            path = td / "decisions.jsonl"
+            before = path.read_bytes().splitlines(keepends=True)
+            rep = p.run_common_tail({"packets": 0})
+            after = path.read_bytes().splitlines(keepends=True)
+            self.assertEqual(len(after), len(before))
+            changed = [i for i in range(len(after))
+                       if before[i] != after[i]]
+            self.assertEqual(changed, [3 + 2])   # prev offset + hit flow
+            hit = json.loads(after[3 + 2])
+            self.assertEqual(hit["teacher_label"], "attack")
+            self.assertEqual(hit["teacher_confidence"], 0.9)
+            self.assertIsNotNone(hit["teacher_latency_ms"])
+            self.assertGreaterEqual(hit["teacher_latency_ms"], 0.0)
+            self.assertEqual(rep["teacher"]["labeled_flows"], 1)
+            self.assertEqual(rep["budgets"]["teacher_max_lag_ms"],
+                             hit["teacher_latency_ms"])
+
+    def test_merge_skips_externally_truncated_log(self):
+        """Evidence-tampering corner: if decisions.jsonl shrinks below
+        this run's start offset, the merge must NOT rewrite (that would
+        fabricate evidence) — it records teacher_merge_skipped instead."""
+        import time as _time
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            (td / "decisions.jsonl").write_text('{"prev": 0}\n')
+            teacher = _HitTeacher({_hit_key(): {"teacher_label": "attack",
+                                                "confidence": 0.9}})
+            p = self._pipeline(td, teacher)
+            p.handle_flow(_flow(1000.0, 0.10, dport=443), "gc")
+            (td / "decisions.jsonl").write_bytes(b"")   # external truncate
+            n = p.merge_teacher(teacher._corr, _time.time())
+            self.assertEqual(n, 0)
+            self.assertEqual((td / "decisions.jsonl").read_bytes(), b"")
+            evs = [e for e in _jsonl(td / "loop_events.jsonl")
+                   if e.get("type") == "teacher_merge_skipped"]
+            self.assertEqual(len(evs), 1)
+            self.assertEqual(evs[0]["reason"], "decisions.jsonl truncated")
+
+    def test_pipeline_keeps_no_per_flow_decision_list(self):
+        """The OOM fix: no attribute holds the run's decision dicts —
+        only the bounded decision count survives."""
+        with tempfile.TemporaryDirectory() as td:
+            p = self._pipeline(Path(td), _OkTeacher())
+            for i in range(7):
+                p.handle_flow(_flow(1000.0 + i, 0.10), "gc")
+            self.assertFalse(hasattr(p, "decisions"))
+            self.assertEqual(p.n_decisions, 7)
+
+    def test_report_aggregates_equal_disk_derived_values(self):
+        """The report is built from the bounded aggregates yet must carry
+        IDENTICAL values to deriving from the decision lines on disk
+        (old route_counts/emitter_counts/budget_summary over the jsonl
+        read back)."""
+        from nids.runtime import (budget_summary, emitter_counts,
+                                  route_counts)
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            p = self._pipeline(td, _OkTeacher())
+            for i in range(4):
+                p.handle_flow(_flow(1000.0 + i, 0.10), "gc")
+            p.handle_flow(_flow(1004.0, 0.95), "gc")              # attack
+            p.handle_flow(_flow(1005.0, float("nan")), "flush")   # error
+            rep = p.run_common_tail({"packets": 0})
+            dec = _jsonl(td / "decisions.jsonl")
+            self.assertEqual(len(dec), 6)
+            self.assertEqual(rep["flows"], 6)
+            self.assertEqual(rep["flows"], len(dec))
+            self.assertEqual(rep["route_counts"], route_counts(dec))
+            self.assertEqual(rep["route_counts"],
+                             {"confident_normal": 4,
+                              "confident_attack": 1, "uncertain": 1})
+            self.assertEqual(rep["emitter_counts"], emitter_counts(dec))
+            self.assertEqual(rep["emitter_counts"],
+                             {"gc": 5, "flush": 1})
+            self.assertEqual(rep["budgets"], budget_summary(dec))
+
+    def test_run_live_mode_uses_caller_stop_event(self):
+        """SIGTERM-race fix: the Event armed in cmd_live BEFORE the
+        scorer load must be the SAME event run_live_mode installs its
+        handlers on and hands to nids.capture.run_live — a preset stop
+        ends the run promptly instead of being lost."""
+        import threading
+        import nids.capture as capture_mod
+        from nids.runtime import run_live_mode
+        from scapy.all import IP, TCP, wrpcap
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            pcap = td / "tiny.pcap"
+            wrpcap(str(pcap),
+                   [IP(src="10.0.0.9", dst="10.0.0.10") /
+                    TCP(sport=1234, dport=80, flags="S")
+                    for _ in range(3)])
+            stop = threading.Event()
+            stop.set()                       # stop already requested
+            out = {}
+            with contextlib.redirect_stdout(io.StringIO()):
+                with mock.patch.object(capture_mod, "run_live",
+                                       wraps=capture_mod.run_live) as rl, \
+                     mock.patch("signal.signal"):
+                    t = threading.Thread(
+                        target=lambda: out.update(
+                            report=run_live_mode(
+                                "lo", str(pcap), str(td), _LiveScorer(),
+                                "unused-eve", teacher=_OkTeacher(),
+                                stop_event=stop)),
+                        daemon=True)
+                    t.start()
+                    t.join(timeout=30.0)
+            self.assertFalse(t.is_alive(),
+                             "run_live_mode ignored the preset stop")
+            rl.assert_called_once()
+            self.assertIs(rl.call_args.args[3], stop)
+            self.assertEqual(out["report"]["mode"], "live")
+            self.assertEqual(out["report"]["flows"], 0)
+            self.assertTrue((td / "live_report.json").is_file())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

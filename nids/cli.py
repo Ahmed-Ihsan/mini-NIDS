@@ -17,7 +17,12 @@ Provenance
 #               allocated a FRESH run-id directory under --out with a
 #               latest.json pointer — evidence is never overwritten or
 #               deleted; replay with an EXPLICIT --out stays an exact
-#               directory (evaluation/gates contract).
+#               directory (evaluation/gates contract);
+#            (7) SIGTERM-race fix: the stop Event armed in cmd_live
+#               BEFORE the scorer load is handed to run_live_mode — its
+#               handlers set the SAME event, so a stop arriving in the
+#               window between the post-load check and run_live_mode's
+#               own handler installation is honored instead of lost.
 
 Usage:
   python3 -m nids.cli replay PCAP [PCAP...] [--eve PATH] [--out DIR]
@@ -107,7 +112,8 @@ def cmd_live(args):
                            scorer, eve_path=args.eve, teacher=teacher,
                            record_features=args.record_features,
                            capture_file=args.capture_file,
-                           capture_err_log=err_log)
+                           capture_err_log=err_log,
+                           stop_event=stop)
     _finish_pointer(args.out, run_dir, report)
     return 0
 

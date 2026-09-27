@@ -43,7 +43,19 @@ Provenance
 #                error decision (route uncertain, verdict error, reason
 #                ingest_error) and ingestion continues; never hidden,
 #                never treated as normal;
+#           (11) memory hardening: the Pipeline retains NO per-decision
+#                state across a run — bounded aggregates only (decision
+#                count, route/emitter counts, scoring latencies in an
+#                8-byte-per-flow float array); the teacher label-merge
+#                and the audit-case enqueue STREAM this run's section
+#                of decisions.jsonl from the startup byte offset
+#                (prior-run lines copied verbatim), so a 48-72h live
+#                service no longer accumulates millions of decision
+#                dicts (OOM before live_report.json could be written);
+#                report values are unchanged — guarded byte-for-byte by
+#                tests/test_p0_hardening.py;
 """
+import array
 import json
 import os
 import queue as queue_mod
@@ -196,20 +208,32 @@ def emitter_counts(decisions):
     return out
 
 
-def budget_summary(decisions):
-    lat = np.array([d["scoring_latency_ms"] for d in decisions],
-                   dtype=np.float64)
-    tl = [d["teacher_latency_ms"] for d in decisions
-          if d["teacher_latency_ms"] is not None]
+def _budget_summary(latencies, teacher_lag_max, n):
+    """Budget block from bounded aggregates (delta 11): p50/p99 via
+    np.percentile over EVERY scoring latency (exact, 8 B/flow), plain
+    max, and the largest teacher lag over labeled lines (None if none).
+    Values are identical to the decision-list derivation."""
+    lat = np.array(latencies, dtype=np.float64)
     return {
-        "n": len(decisions),
+        "n": n,
         "scoring_p50_ms": round(float(np.percentile(lat, 50)), 2) if len(lat) else None,
         "scoring_p99_ms": round(float(np.percentile(lat, 99)), 2) if len(lat) else None,
         "scoring_max_ms": round(float(lat.max()), 2) if len(lat) else None,
-        "teacher_max_lag_ms": round(max(tl), 1) if tl else None,
+        "teacher_max_lag_ms": round(teacher_lag_max, 1)
+        if teacher_lag_max is not None else None,
         "budget_scoring_ms": 5000,
         "budget_teacher_ms": 60000,
     }
+
+
+def budget_summary(decisions):
+    """Compatibility wrapper (tests/tools import path): the same budget
+    block derived from a decision list. The Pipeline itself no longer
+    holds one (delta 11) — the report is built from the aggregates."""
+    lat = [d["scoring_latency_ms"] for d in decisions]
+    tl = [d["teacher_latency_ms"] for d in decisions
+          if d["teacher_latency_ms"] is not None]
+    return _budget_summary(lat, max(tl) if tl else None, len(decisions))
 
 
 class AuditWorker(threading.Thread):
@@ -331,7 +355,21 @@ class Pipeline:
         # P0-1: NO unlink here — evidence from a previous run in this
         # directory is preserved; run isolation is the caller's duty
         # (allocate_run_dir / CLI run-id directories).
-        self.decisions = []
+        # Delta 11: decisions.jsonl is the ONLY decision store. This
+        # byte offset marks where THIS run's lines begin — everything
+        # before it belongs to previous runs (P0-1 same-dir evidence)
+        # and must survive every rewrite verbatim. The run keeps only
+        # bounded aggregates (O(1) per flow): the count, route/emitter
+        # histograms, scoring latencies (8-byte doubles — exact
+        # p50/p99/max) and the largest labeled teacher lag. No decision
+        # list: a 48-72h live run can no longer OOM on x_raw records.
+        self._decisions_start = (self.decisions_path.stat().st_size
+                                 if self.decisions_path.is_file() else 0)
+        self.n_decisions = 0
+        self._route_counts = {}
+        self._emitter_counts = {}
+        self._scoring_latencies = array.array("d")
+        self._teacher_lag_max = None
         self.fused_sample = deque(maxlen=5000)
         self.record_features = record_features
         self.corr = {}
@@ -349,6 +387,17 @@ class Pipeline:
 
     def sink(self, event: dict):
         jappend(self.events_path, event)
+
+    def _count_decision(self, rec):
+        """Delta 11: fold one decision into the bounded aggregates —
+        the per-decision list is gone, so this + the jappend'ed line on
+        disk are the whole record. Caller holds self._lock."""
+        self.n_decisions += 1
+        self._route_counts[rec["route"]] = \
+            self._route_counts.get(rec["route"], 0) + 1
+        self._emitter_counts[rec["emitter"]] = \
+            self._emitter_counts.get(rec["emitter"], 0) + 1
+        self._scoring_latencies.append(rec["scoring_latency_ms"])
 
     def handle_flow(self, data: dict, emitter: str):
         """The scoring path: feature vector -> scorer -> one decision line.
@@ -386,7 +435,7 @@ class Pipeline:
         if self.record_features:
             rec["x_raw"] = [_num(v) for v in x]
         with self._lock:
-            self.decisions.append(rec)
+            self._count_decision(rec)
         self.fused_sample.append(s["fused"])
         jappend(self.decisions_path, rec)
         # Post-detection layer (delta 7): consumes the emitted decision;
@@ -484,7 +533,7 @@ class Pipeline:
         if self.record_features:
             rec["x_raw"] = None
         with self._lock:
-            self.decisions.append(rec)
+            self._count_decision(rec)
             self.ingest_errors["ingest_errors_total"] += 1
             self.ingest_errors["nan_feature_errors" if err_class == "nan_feature"
                                else "scoring_errors"] += 1
@@ -501,54 +550,102 @@ class Pipeline:
         self.correlation.submit(rec)
 
     def merge_teacher(self, corr: dict, teacher_done_ts: float) -> int:
+        """Delta 11: label-merge as a streaming rewrite of decisions.jsonl.
+        The run's decision list no longer exists in memory, so this
+        run's lines are read back from the bytes on disk: everything
+        before self._decisions_start (previous runs, P0-1) is copied
+        verbatim; a decision line whose canonical 5-tuple hits corr is
+        labeled exactly as before and re-serialized; every other line
+        is copied through with its ORIGINAL bytes. No labels => no
+        rewrite at all (file stays byte-identical)."""
+        if not corr:
+            return 0
+        p = self.decisions_path
+        start = self._decisions_start
+        # P0-1: this run must never resurrect or fabricate evidence. If
+        # the file shrank below our start offset (external truncation or
+        # deletion mid-run) there is nothing faithful to rewrite — skip
+        # loudly instead of writing a file the run did not produce.
+        if not p.is_file() or p.stat().st_size < start:
+            if start:
+                self.sink({"type": "teacher_merge_skipped",
+                           "reason": "decisions.jsonl truncated"})
+            return 0
+        tmp = p.with_suffix(".tmp")
         n = 0
-        with self._lock:
-            for r in self.decisions:
-                hit = corr.get(r["key"].rsplit("|", 1)[0])
-                if hit:
+        lag_max = None
+        with open(p, "rb") as fin, open(tmp, "wb") as fout:
+            left = start
+            while left:                    # previous runs: verbatim bytes
+                chunk = fin.read(min(left, 1 << 20))
+                if not chunk:
+                    break
+                fout.write(chunk)
+                left -= len(chunk)
+            for line in fin:               # this run's lines
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    fout.write(line)       # unparsable: copied verbatim
+                    continue
+                hit = None
+                wall = None
+                if isinstance(r, dict) and r.get("type") == "decision":
+                    key = r.get("key")
+                    wall = r.get("decision_wall_ts")
+                    if key is not None:
+                        hit = corr.get(str(key).rsplit("|", 1)[0])
+                if hit and wall is not None:
                     r["teacher_label"] = hit["teacher_label"]
                     r["teacher_confidence"] = hit["confidence"]
                     r["teacher_latency_ms"] = round(
-                        (teacher_done_ts - r["decision_wall_ts"]) * 1000.0, 1)
+                        (teacher_done_ts - wall) * 1000.0, 1)
+                    lag = r["teacher_latency_ms"]
+                    if lag_max is None or lag > lag_max:
+                        lag_max = lag
                     n += 1
-            lines = list(self.decisions)
-        # P0-1: the label-merge rewrite persists THIS run's lines only —
-        # it must never truncate evidence appended by previous runs.
-        # No labels => no rewrite at all (file stays byte-identical).
-        # Corner: if the file somehow holds FEWER lines than this run
-        # produced (external truncation mid-run), keep=[] is the safe
-        # choice — this run's labeled lines are never dropped.
+                    fout.write(json.dumps(r).encode("utf-8") + b"\n")
+                else:
+                    fout.write(line)       # original bytes, unchanged
         if n == 0:
-            return n
-        p = self.decisions_path
-        existing = p.read_text().splitlines() if p.is_file() else []
-        keep = existing[:-len(lines)] if len(existing) >= len(lines) else []
-        tmp = p.with_suffix(".tmp")
-        with open(tmp, "w") as f:
-            for l in keep:
-                f.write(l + "\n")
-            for r in lines:
-                f.write(json.dumps(r) + "\n")
-        tmp.replace(p)
+            tmp.unlink()                   # no labels: file untouched
+            return 0
+        with self._lock:                   # fold into the bounded budget
+            if (self._teacher_lag_max is None
+                    or lag_max > self._teacher_lag_max):
+                self._teacher_lag_max = lag_max
+        tmp.replace(p)                     # atomic: rewrite or nothing
         return n
 
     def enqueue_cases(self):
-        """Escalated (uncertain) flows -> audit queue (no update executor)."""
-        for r in list(self.decisions):
-            if r["route"] != "uncertain":
-                continue
-            hit = self.corr.get(r["key"].rsplit("|", 1)[0])
-            trusted = bool(hit and hit["confidence"] >= T_TRUST)
-            self.worker.submit({
-                "corpus": f"live:{self.mode}",
-                "split": "live",
-                "label": "unknown",
-                "correction": hit["teacher_label"] if hit else "unadjudicated",
-                "confidence": hit["confidence"] if hit else None,
-                "trusted": trusted,
-                "key": r["key"],
-                "fused": r["fused"],
-            })
+        """Escalated (uncertain) flows -> audit queue (no update executor).
+        Delta 11: streams this run's section of decisions.jsonl (from the
+        startup offset) instead of an in-memory decision list."""
+        p = self.decisions_path
+        if not p.is_file():
+            return
+        with open(p, "rb") as fh:
+            fh.seek(self._decisions_start)
+            for line in fh:
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(r, dict) or r.get("route") != "uncertain":
+                    continue
+                hit = self.corr.get(str(r["key"]).rsplit("|", 1)[0])
+                trusted = bool(hit and hit["confidence"] >= T_TRUST)
+                self.worker.submit({
+                    "corpus": f"live:{self.mode}",
+                    "split": "live",
+                    "label": "unknown",
+                    "correction": hit["teacher_label"] if hit
+                    else "unadjudicated",
+                    "confidence": hit["confidence"] if hit else None,
+                    "trusted": trusted,
+                    "key": r["key"],
+                    "fused": r["fused"],
+                })
 
     def run_common_tail(self, stats):
         # F2 (live validation 2026-09-20): drain the correlation channel
@@ -561,7 +658,11 @@ class Pipeline:
         correlation = self.correlation.stop_flush()
         agg = self.aggregator.stop_flush()
         teacher_done = time.time()
-        self.corr = self.teacher.correlate(self.decisions)
+        # Delta 11: no teacher in the tree consumes the flows argument
+        # (LiveTeacher, _DegradedTeacher, test stubs ignore it) — pass an
+        # empty tuple rather than materializing the run's decisions; the
+        # merge below works from the on-disk log instead.
+        self.corr = self.teacher.correlate(())
         n_labeled = self.merge_teacher(self.corr, teacher_done)
         self.enqueue_cases()
         self.worker.stop()
@@ -573,12 +674,17 @@ class Pipeline:
             "model_set": self.scorer.model_set,
             "load_info": self.scorer.load_info,
             "thresholds": self.scorer.tau,
-            "flows": len(self.decisions),
+            # Delta 11: report built from the bounded aggregates — values
+            # identical to the decision-list derivation (guarded by
+            # tests/test_p0_hardening.py)
+            "flows": self.n_decisions,
             "ingest": stats,
             "ingest_errors": dict(self.ingest_errors),
-            "route_counts": route_counts(self.decisions),
-            "emitter_counts": emitter_counts(self.decisions),
-            "budgets": budget_summary(self.decisions),
+            "route_counts": dict(self._route_counts),
+            "emitter_counts": dict(self._emitter_counts),
+            "budgets": _budget_summary(self._scoring_latencies,
+                                       self._teacher_lag_max,
+                                       self.n_decisions),
             "queue": {"n_cases": len(self.worker.cases),
                       "update": self.worker.update_result},
             "aggregation": agg,
@@ -630,10 +736,17 @@ def run_replay(pcaps, out_dir, scorer, teacher=None):
 
 def run_live_mode(iface, pcap_stream, out_dir, scorer, eve_path,
                   teacher=None, record_features=False,
-                  capture_file=None, capture_err_log=None):
+                  capture_file=None, capture_err_log=None,
+                  stop_event=None):
     """Live assembly (v13 run_live_mode; scorer/paths injected). F3:
     capture_file selects the no-drop file-tail producer instead of the
-    dumpcap stdout pipe."""
+    dumpcap stdout pipe. stop_event (SIGTERM-race fix): when the caller
+    armed a stop Event BEFORE the scorer load (cmd_live), that SAME
+    event is reused here — the handlers below set it and run_live
+    watches it, so a stop arriving between the caller's post-load check
+    and this function's handler installation can no longer be lost on
+    an event nobody reads. A pre-set event ends the run promptly (the
+    run_live watchdog + loop check it)."""
     from .capture import run_live
     p = Pipeline("live", scorer, out_dir, teacher=teacher,
                  record_features=record_features)
@@ -644,7 +757,7 @@ def run_live_mode(iface, pcap_stream, out_dir, scorer, eve_path,
     p.worker = AuditWorker(p.sink, p.out_dir)
     p.worker.attach_drift(scorer.ref_fused, p.fused_sample)
     p.worker.start()
-    stop = threading.Event()
+    stop = stop_event if stop_event is not None else threading.Event()
 
     def bye(signum, frame):
         stop.set()
