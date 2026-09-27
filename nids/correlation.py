@@ -27,6 +27,16 @@ Provenance
 #           V1.9 P0-1 hardening: startup no longer deletes
 #           correlation.jsonl — evidence is never destroyed; run
 #           isolation is the caller's duty (run-id directories).
+#           V1.9 GC hardening: event-time garbage collection keeps the
+#           channel's memory bounded in long live runs (tables grew one
+#           _SweepKey per key forever; _events kept every emitted sweep
+#           event and enrich_incident scanned it linearly). Provably
+#           inert keys are dropped on a submit-count cadence and the
+#           in-memory enrich join list is pruned at GC_HORIZON_S.
+#           MEMORY-ONLY by construction: GC runs AFTER a submit's
+#           detection work, reads no spec §8 parameter, and changes no
+#           emitted record, counter, or verdict — runs whose event-time
+#           span is under the horizon are byte-identical.
 """
 import heapq
 import json
@@ -46,6 +56,14 @@ L_BG_S = 1800.0            # long_persistent persistence bound
 QUIET_S = 5.0              # burst quiescence before an armed key emits
 MAX_KEYS_EVIDENCE = 256    # decision_keys cap (aggregator parity)
 MAX_PORTS_SAMPLE = 64      # sample cap on the counted dimension
+GC_HORIZON_S = 3600.0      # event-time GC horizon: MEMORY bound only,
+                           # NOT a spec section 8 parameter — must stay
+                           # >> T_V_S/T_H_S, W_BG_S and the aggregator's
+                           # MAX_LIFETIME_S + gap, so a collected key (or
+                           # a pruned join event) could not have
+                           # influenced any detection, emission, or
+                           # enrich join near the GC watermark
+GC_EVERY = 1024            # GC cadence: submits between GC passes
 
 
 class _SweepKey:
@@ -56,7 +74,7 @@ class _SweepKey:
     amortized O(1) per decision."""
     __slots__ = ("kind", "window", "threshold", "meta", "stamps",
                  "counts", "vals", "samples", "n_decisions", "verdict_mix",
-                 "keys", "key_list", "first_ts", "last_ts",
+                 "keys", "key_list", "first_ts", "last_ts", "last_touch",
                  "armed_since", "cooldown_until")
 
     def __init__(self, kind, window_s, threshold, meta):
@@ -74,10 +92,20 @@ class _SweepKey:
         self.key_list = []           # capped evidence copy
         self.first_ts = None         # first decision of this episode
         self.last_ts = None
+        self.last_touch = None       # GC stamp: max ts observed/emitted
         self.armed_since = None      # ts the threshold was crossed
         self.cooldown_until = None   # ts before which re-arming is off
 
+    def touch(self, ts):
+        """GC activity stamp: the max event ts this key observed or
+        emitted at. Cross-episode by design (reset_episode keeps it):
+        it is the GC's only notion of key staleness and never a
+        detection input."""
+        if self.last_touch is None or ts > self.last_touch:
+            self.last_touch = ts
+
     def observe(self, ts, val, rec):
+        self.touch(ts)
         self.stamps.append((ts, val))
         self.counts[val] = self.counts.get(val, 0) + 1
         if val not in self.vals:
@@ -154,6 +182,10 @@ class SweepCorrelator:
                              # armed keys awaiting proof of quiet/period
                              # in event time (live-mode liveness)
         self._seq = 0
+        self._max_ts = None  # max submit ts ever seen: the GC clock ONLY
+                             # — per-key event-time detection semantics
+                             # never read it
+        self._submits = 0    # GC cadence counter (GC_EVERY)
 
     def submit(self, rec, emit):
         ts = parse_ts(rec.get("ts"), fallback=rec.get("decision_wall_ts"))
@@ -171,6 +203,43 @@ class SweepCorrelator:
                    (src,), T_H_S, K_H, ts, dst, rec,
                    {"src_ip": src, "dst_ip": None, "protocol": None})
         self._emit_due(emit, ts)
+        # Event-time GC clock: advanced and checked AFTER this submit's
+        # detection work — a collected key is provably inert (see
+        # _gc), so the cadence never changes what is emitted. Returns
+        # whether a GC pass ran (the channel prunes its join list on
+        # the same beat).
+        self._max_ts = ts if self._max_ts is None else max(self._max_ts,
+                                                           ts)
+        self._submits += 1
+        if self._submits % GC_EVERY == 0:
+            self._gc()
+            return True
+        return False
+
+    def _gc(self):
+        """Event-time GC of PROVABLY inert keys (memory bound only —
+        never a detection input). An entry is collected only when no
+        future event time can distinguish it from a fresh key: it is
+        not armed, its last activity (last_touch) is older than
+        GC_HORIZON_S behind the GC clock, and any cooldown it holds
+        has expired past that horizon. The horizon is >> every window
+        (T_V/T_H, W_BG, MAX_LIFETIME + gap), so a key this stale would
+        be reset (episode span law) or lazily pruned before it could
+        arm — dropping it cannot change any emission. An armed key is
+        NEVER collected. Stale heap entries of collected keys are
+        already skipped by identity in _emit_due (table.get -> None);
+        entries not yet popped are popped as soon as any submit
+        reaches their due ts, so the heap cannot grow either."""
+        horizon = self._max_ts - GC_HORIZON_S
+        for table in (self._vert, self._horiz):
+            dead = [keyid for keyid, sk in table.items()
+                    if sk.armed_since is None
+                    and sk.last_touch is not None
+                    and sk.last_touch < horizon
+                    and (sk.cooldown_until is None
+                         or sk.cooldown_until < horizon)]
+            for keyid in dead:
+                del table[keyid]
 
     def _feed(self, emit, table, kind, keyid, window_s, threshold, ts,
               val, rec, meta):
@@ -188,6 +257,7 @@ class SweepCorrelator:
         if sk.armed_since is not None and (
                 ts - sk.last_ts >= QUIET_S
                 or ts - sk.armed_since >= sk.window):
+            sk.touch(ts)               # an emit is activity (GC stamp)
             emit(self._record(sk, kind))
             sk.cooldown_until = ts + sk.window  # event-time from emit
             sk.reset_episode()
@@ -219,6 +289,7 @@ class SweepCorrelator:
             sk = table.get(keyid)
             if sk is None or sk.armed_since != since:
                 continue
+            sk.touch(ts)               # an emit is activity (GC stamp)
             emit(self._record(sk, kind))
             sk.cooldown_until = ts + sk.window  # event-time from emit
             sk.reset_episode()
@@ -253,6 +324,7 @@ class SweepCorrelator:
                             (self._horiz, "sweep_horizontal")):
             for sk in table.values():
                 if sk.armed_since is not None:
+                    sk.touch(sk.last_ts)   # an emit is activity (GC)
                     emit(self._record(sk, kind))
                     sk.cooldown_until = None
                     sk.reset_episode()
@@ -292,7 +364,17 @@ class CorrelationChannel:
         with self._lock:
             if self._stopped:
                 return
-            self._corr.submit(rec, self._emit_locked)
+            if self._corr.submit(rec, self._emit_locked):
+                # GC pass ran: shrink the in-memory enrich join list on
+                # the same beat. Events whose last_ts is older than the
+                # horizon cannot overlap an incident closing near the
+                # watermark (incident lifetime <= MAX_LIFETIME_S <<
+                # GC_HORIZON_S). MEMORY-ONLY: _n_events and
+                # correlation.jsonl keep every event — evidence is
+                # never deleted, only the linear-scan join list.
+                cut = self._corr._max_ts - GC_HORIZON_S
+                self._events = [e for e in self._events
+                                if e["last_ts"] >= cut]
 
     def _emit_locked(self, event):
         self._append_locked(event)

@@ -451,7 +451,8 @@ def run_evaluation(fixtures_root, scenarios, out_dir, tol=DEFAULT_TOL_S,
                    scorer=None):
     """Fresh replay per scenario (no cache). Fixture verification
     happens BEFORE creating any run directory; a failed scenario is
-    recorded and never blocks the others."""
+    recorded and never blocks the others — a fixture drift AND a crash
+    inside replay/scoring are both isolated to their scenario entry."""
     from .runtime import run_replay
     root = Path(fixtures_root)
     out_dir = Path(out_dir)
@@ -471,17 +472,36 @@ def run_evaluation(fixtures_root, scenarios, out_dir, tol=DEFAULT_TOL_S,
         # onto (or delete) a previous invocation's evidence
         from .runtime import new_run_id
         run_dir = out_dir / name / f"run-{new_run_id()}"
-        run_replay([sdir / "mixed.pcap"], run_dir, scorer)
-        scenario = json.loads((sdir / "scenario.json").read_text())
-        rep = evaluate_run(run_dir, scenario, tol,
-                           baseline=PINNED_STEP2_BASELINES.get(name))
-        # Regression drift fails the SCENARIO loudly (regression_failed
-        # in its report); fixture verification semantics of all_ok are
-        # untouched — a drifted metric is not a drifted fixture.
-        (out_dir / name / "evaluation.json").write_text(
-            json.dumps(rep, indent=2) + "\n")
+        try:
+            run_replay([sdir / "mixed.pcap"], run_dir, scorer)
+            scenario = json.loads((sdir / "scenario.json").read_text())
+            rep = evaluate_run(run_dir, scenario, tol,
+                               baseline=PINNED_STEP2_BASELINES.get(name))
+            # Regression drift fails the SCENARIO loudly
+            # (regression_failed in its report); fixture verification
+            # semantics of all_ok are untouched — a drifted metric is
+            # not a drifted fixture.
+            (out_dir / name / "evaluation.json").write_text(
+                json.dumps(rep, indent=2) + "\n")
+        except Exception as e:
+            # Failure isolation (the docstring's promise): a crash in
+            # the replay (e.g. corrupt pcap), scenario.json parsing or
+            # scoring is recorded against THIS scenario only — the
+            # remaining scenarios still run and evaluation_report.json
+            # is still written. Fixtures verified True: drift was not
+            # the failure; scenario_errors counts these loudly.
+            merged["scenarios"][name] = {
+                "scenario": name, "fixtures_verified": True,
+                "error": f"{type(e).__name__}: {e}"[:500],
+                "run_dir": str(run_dir)}
+            continue
         merged["scenarios"][name] = rep
     merged["all_fixtures_verified"] = all_ok
+    # Crashed-but-verified scenarios (not fixture drift, which all_ok
+    # already counts) — the CLI's exit law fails the command on these.
+    merged["scenario_errors"] = sum(
+        1 for r in merged["scenarios"].values()
+        if "error" in r and r["fixtures_verified"])
     merged["regression_failed"] = any(
         r.get("regression_failed") for r in merged["scenarios"].values())
     (out_dir / "evaluation_report.json").write_text(

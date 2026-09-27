@@ -76,7 +76,7 @@
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
       "product/v1.9/nids/cli.py": {
-        "sha256": "43153d7aeae40668f70b2fabfd1314ed32d4453c88ba5fbea234ab136adc3214",
+        "sha256": "565982722f43d641d0996b11957a3f561d0518ed70ce27efa853d8f167835299",
         "state": "extracted",
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
@@ -86,12 +86,12 @@
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
       "product/v1.9/nids/evaluation.py": {
-        "sha256": "f093eb9310b69739cb16b865fff85d685f813e1a8dece288934c87288e0be6d9",
+        "sha256": "504c2ccb725286606088ca5de9afbcc7c12559366608d9ae7ca2e21516a91659",
         "state": "extracted",
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
       "product/v1.9/nids/correlation.py": {
-        "sha256": "642aec9fc309e7df64d1927c22e458883bcd0feb90ac55c3a209de28940c9eb0",
+        "sha256": "ac49babfb82e4fa6f4f001f9118c823b55e7fb7a03d09ad886524410a501ab84",
         "state": "extracted",
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       }

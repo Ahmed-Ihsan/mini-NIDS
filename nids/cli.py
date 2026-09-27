@@ -22,7 +22,12 @@ Provenance
 #               BEFORE the scorer load is handed to run_live_mode — its
 #               handlers set the SAME event, so a stop arriving in the
 #               window between the post-load check and run_live_mode's
-#               own handler installation is honored instead of lost.
+#               own handler installation is honored instead of lost;
+#            (8) evaluate exit law: a scenario that crashed mid-run is
+#               isolated to its report entry (error + run_dir) and
+#               counted in scenario_errors — the command fails (exit 1)
+#               but the remaining scenarios still run and
+#               evaluation_report.json is still written.
 
 Usage:
   python3 -m nids.cli replay PCAP [PCAP...] [--eve PATH] [--out DIR]
@@ -154,8 +159,12 @@ def cmd_evaluate(args):
                            "unmatched_incidents_count", "missed_windows",
                            "regression_drift", "regression_failed")})
     print(json.dumps(summary, indent=2))
+    # scenario_errors: scenarios that crashed mid-run with fixtures
+    # verified (fixture drift is covered by all_fixtures_verified) —
+    # the report was still written, but the command cannot exit 0.
     return 0 if (rep["all_fixtures_verified"]
-                 and not rep.get("regression_failed")) else 1
+                 and not rep.get("regression_failed")
+                 and not rep.get("scenario_errors")) else 1
 
 
 def cmd_refresh_manifest(args):
