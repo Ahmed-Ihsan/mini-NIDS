@@ -62,6 +62,16 @@ Provenance
 #                live_report.json could be written; the mirror
 #                (feedback_queue.jsonl) and every d7_trigger/report
 #                value are unchanged;
+#           (13) A1 single emission (2026-09-28): handle_flow keeps a
+#                bounded recent-key set (OrderedDict, cap
+#                RECENT_KEYS_MAX, oldest evicted) and suppresses a
+#                second emission of an already-decided key — counted in
+#                live_report.json.ingest.duplicates_suppressed plus one
+#                duplicate_suppressed loop event per 1,000; cicflowmeter
+#                handed the same flow to the pipeline twice (gc + sweep,
+#                484 keys / 4 h live run); first emission wins and the
+#                decision lines of every non-duplicate flow are
+#                byte-identical;
 """
 import array
 import json
@@ -71,7 +81,7 @@ import secrets
 import sys
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -88,6 +98,8 @@ PSI_THRESHOLD = 0.2   # D7 (audit signal only)
 PSI_MIN_SAMPLE = 200  # live PSI guard
 
 RUNTIME_VERSION = "V1.9"
+
+RECENT_KEYS_MAX = 65536  # A1 duplicate guard cap (oldest evicted)
 
 
 def jappend(path, obj: dict) -> None:
@@ -390,6 +402,11 @@ class Pipeline:
         self.ingest_errors = {"ingest_errors_total": 0,
                               "nan_feature_errors": 0,
                               "scoring_errors": 0}
+        # A1 (delta 13): recent keys already handed a decision — first
+        # emission of a key wins. Bounded: oldest entries evicted past
+        # RECENT_KEYS_MAX, so memory stays O(cap) on a 48-72h run.
+        self._recent_keys = OrderedDict()
+        self.duplicates_suppressed = 0
         self._lock = threading.Lock()
         self.correlation = CorrelationChannel(
             self.out_dir / "correlation.jsonl",
@@ -419,8 +436,22 @@ class Pipeline:
         (delta 7) consumes the emitted decision without altering it.
         P0-2: feature validation / scoring failures are isolated — the
         flow yields a structured error decision + ingest_error event and
-        ingestion continues (never hidden, never scored as normal)."""
+        ingestion continues (never hidden, never scored as normal).
+        A1 (delta 13): a key already handed a decision is suppressed
+        here — counted, never scored, never a second decision line."""
         t0 = time.perf_counter()
+        key = _safe_flow_key(data)
+        with self._lock:
+            if key in self._recent_keys:
+                self.duplicates_suppressed += 1
+                if self.duplicates_suppressed % 1000 == 0:
+                    self.sink({"type": "duplicate_suppressed",
+                               "n": self.duplicates_suppressed,
+                               "runtime_version": RUNTIME_VERSION})
+                return
+            self._recent_keys[key] = None
+            while len(self._recent_keys) > RECENT_KEYS_MAX:
+                self._recent_keys.popitem(last=False)   # evict OLDEST
         try:
             x = build_vector(data, self.scorer.features)
             if np.isnan(x).any():
@@ -431,7 +462,9 @@ class Pipeline:
             self._ingest_error(data, emitter, e, t0)
             return
         degraded = bool(getattr(self.teacher, "degraded", False))
-        rec = self._base_record(data, emitter, flow_key(data))
+        # A1: same key string as before (the guard computed it once) —
+        # decision lines stay byte-identical for every non-duplicate flow
+        rec = self._base_record(data, emitter, key)
         rec.update({
             "detector_context": s["pcts"],
             "fused": s["fused"],
@@ -692,7 +725,8 @@ class Pipeline:
             # identical to the decision-list derivation (guarded by
             # tests/test_p0_hardening.py)
             "flows": self.n_decisions,
-            "ingest": stats,
+            "ingest": {**stats,
+                       "duplicates_suppressed": self.duplicates_suppressed},
             "ingest_errors": dict(self.ingest_errors),
             "route_counts": dict(self._route_counts),
             "emitter_counts": dict(self._emitter_counts),

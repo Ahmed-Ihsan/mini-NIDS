@@ -830,6 +830,103 @@ class MemoryHardenedPipeline(unittest.TestCase):
             self.assertTrue((td / "live_report.json").is_file())
 
 
+# ------------------------------------------------------------------- A1
+# (single emission per flow, 2026-09-28: cicflowmeter handed the same
+# flow to the pipeline twice — gc + sweep, 484 keys / 4 h live run.
+# Root cause fixed in nids/flow.sweep (race regression:
+# tests/test_flow_sweep.py); the Pipeline recent-key guard here is the
+# defence-in-depth layer: first emission of a key wins, bounded memory.)
+
+
+class A1RecentKeyGuard(unittest.TestCase):
+    def _pipeline(self, td):
+        from nids.runtime import AuditWorker, Pipeline
+        p = Pipeline("replay", _CrashyScorer(), td, teacher=_OkTeacher())
+        p.worker = AuditWorker(p.sink, td)
+        p.worker.start()
+        return p
+
+    def test_duplicate_flow_emits_one_decision_line_and_is_counted(self):
+        """The measured live defect: the same key arriving twice (gc then
+        sweep) must yield ONE decision line; the counter and the report
+        field record the suppression; a different key is unaffected."""
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            p = self._pipeline(td)
+            p.handle_flow(_flow(1000.0, 0.10, dport=443), "gc")
+            p.handle_flow(_flow(1000.0, 0.10, dport=443), "sweep")  # dup
+            p.handle_flow(_flow(1001.0, 0.10, dport=443), "gc")     # new key
+            dec = _jsonl(td / "decisions.jsonl")
+            self.assertEqual(len(dec), 2)
+            keys = [d["key"] for d in dec]
+            self.assertEqual(len(set(keys)), 2)      # one line per key
+            self.assertEqual(p.duplicates_suppressed, 1)
+            self.assertEqual(p.n_decisions, 2)
+            rep = p.run_common_tail({"packets": 0})
+            self.assertEqual(rep["ingest"]["duplicates_suppressed"], 1)
+
+    def test_duplicate_of_errored_flow_is_suppressed_too(self):
+        """The guard runs FIRST, so an errored flow is recorded in the
+        recent keys and its duplicate is suppressed as well (the error
+        evidence stays: one ingest_error decision + event, unchanged)."""
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            p = self._pipeline(td)
+            p.handle_flow(_flow(1000.0, float("nan")), "gc")
+            p.handle_flow(_flow(1000.0, float("nan")), "sweep")
+            dec = _jsonl(td / "decisions.jsonl")
+            self.assertEqual(len(dec), 1)
+            self.assertEqual(dec[0]["reason"], "ingest_error")
+            evs = [e for e in _jsonl(td / "loop_events.jsonl")
+                   if e.get("type") == "ingest_error"]
+            self.assertEqual(len(evs), 1)
+            self.assertEqual(p.duplicates_suppressed, 1)
+
+    def test_every_1000th_suppression_writes_one_loop_event(self):
+        """Suppressed duplicates are never hidden silently: one
+        duplicate_suppressed event per 1,000 (n=1000, n=2000 here)."""
+        from nids.runtime import RUNTIME_VERSION
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            p = self._pipeline(td)
+            p.handle_flow(_flow(1000.0, 0.10), "gc")      # the original
+            for i in range(2500):                         # duplicates
+                p.handle_flow(_flow(1000.0, 0.10), "sweep")
+            evs = [e for e in _jsonl(td / "loop_events.jsonl")
+                   if e.get("type") == "duplicate_suppressed"]
+            self.assertEqual(len(evs), 2)
+            self.assertEqual(evs[0]["n"], 1000)
+            self.assertEqual(evs[1]["n"], 2000)
+            self.assertEqual(evs[1]["runtime_version"], RUNTIME_VERSION)
+            self.assertEqual(p.duplicates_suppressed, 2500)
+
+    def test_recent_keys_bounded_at_cap_and_oldest_evicted(self):
+        """Bounded memory (hardening rule): 200k DISTINCT keys never
+        leave more than RECENT_KEYS_MAX entries; eviction is
+        insertion-ordered (the OLDEST key is the one evicted), so a
+        re-emission of an evicted key is treated as a new flow."""
+        from nids.runtime import RECENT_KEYS_MAX, _safe_flow_key
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            p = self._pipeline(td)
+            p.aggregator = mock.Mock()     # post-detection channels are
+            p.correlation = mock.Mock()    # not what this test exercises
+            with mock.patch("nids.runtime.jappend"):
+                for i in range(200_000):
+                    p.handle_flow(_flow(1000.0 + i, 0.10), "gc")
+            self.assertEqual(len(p._recent_keys), RECENT_KEYS_MAX)
+            kept = _flow(1000.0 + (200_000 - RECENT_KEYS_MAX), 0.10)
+            dropped = _flow(1000.0 + (200_000 - RECENT_KEYS_MAX - 1), 0.10)
+            self.assertIn(_safe_flow_key(kept), p._recent_keys)
+            self.assertNotIn(_safe_flow_key(dropped), p._recent_keys)
+            # evicted key is NOT remembered: re-emission is a new flow
+            n_before = p.n_decisions
+            with mock.patch("nids.runtime.jappend"):
+                p.handle_flow(_flow(1000.0, 0.10), "gc")
+            self.assertEqual(p.n_decisions, n_before + 1)
+            self.assertEqual(p.duplicates_suppressed, 0)
+
+
 class AuditWorkerBoundedCounters(unittest.TestCase):
     """Memory hardening (2026-09-28): the worker mirrors cases to
     feedback_queue.jsonl but keeps ONLY two bounded counters — in
