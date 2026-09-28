@@ -37,7 +37,15 @@ Provenance
 #               rewrites an atomic live_report.partial.json on that
 #               interval so a run killed without a clean stop keeps its
 #               summary (spec 2026-09-28 §4 A2; the final report is
-#               unchanged).
+#               unchanged);
+#           (11) A4 archive (2026-09-28): new `archive` subcommand —
+#               gzips the JSONL evidence of FINISHED runs older than
+#               --older-than-days (finished = live_report.json present;
+#               the latest.json target run is never touched); each
+#               plain file is removed only after its .gz verifies
+#               byte-for-byte (streaming sha256, constant memory);
+#               --dry-run lists sizes and writes nothing (spec
+#               2026-09-28 §4 A4).
 
 Usage:
   python3 -m nids.cli replay PCAP [PCAP...] [--eve PATH] [--out DIR]
@@ -50,6 +58,7 @@ Usage:
   python3 -m nids.cli evaluate --fixtures ROOT [--scenarios S1 S2 S3]
                                [--out DIR] [--tol 0.05]
   python3 -m nids.cli refresh-manifest
+  python3 -m nids.cli archive --out ROOT --older-than-days N [--dry-run]
 """
 import argparse
 import json
@@ -187,6 +196,16 @@ def cmd_refresh_manifest(args):
     return 0 if not errors else 1
 
 
+def cmd_archive(args):
+    from .archive import archive_runs
+    result = archive_runs(args.out, args.older_than_days,
+                          dry_run=args.dry_run)
+    print(json.dumps(result, indent=2))
+    # a single file error fails the command, but every other file of
+    # every other run was still archived (report on disk/print)
+    return 0 if not result["errors"] else 1
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
         prog="nids", description="V1.9 product CLI (D28 weighted fusion)")
@@ -240,11 +259,26 @@ def main(argv=None):
         "refresh-manifest",
         help="re-pin runtime source SHAs (loud, existing entries only)")
 
+    ar = sub.add_parser(
+        "archive",
+        help="gzip the JSONL evidence of finished, old runs (A4: "
+             "archive, never delete unverified data)")
+    ar.add_argument("--out", default=str(DEFAULT_OUT),
+                    help="runs root whose run-<id> children are "
+                         "considered (default: %s)" % DEFAULT_OUT)
+    ar.add_argument("--older-than-days", type=float, required=True,
+                    help="archive only runs whose live_report.json is "
+                         "older than this many days (float)")
+    ar.add_argument("--dry-run", action="store_true",
+                    help="list what would be archived; write and "
+                         "remove nothing")
+
     args = ap.parse_args(argv)
     return {"replay": cmd_replay, "live": cmd_live, "status": cmd_status,
             "doctor": cmd_doctor, "verify": cmd_verify,
             "evaluate": cmd_evaluate,
-            "refresh-manifest": cmd_refresh_manifest}[args.cmd](args)
+            "refresh-manifest": cmd_refresh_manifest,
+            "archive": cmd_archive}[args.cmd](args)
 
 
 if __name__ == "__main__":

@@ -60,6 +60,51 @@ active run. Crash or restart never deletes prior evidence.
 
 ---
 
+## 1b. Archiving finished runs
+
+Long live runs grow the runs root by hundreds of MB per day
+(`decisions.jsonl` alone is ≈67 MB per 8 h with `--record-features`).
+The product never deletes evidence, so old runs are **archived**:
+
+```bash
+# always look first:
+python3 -m nids.cli archive --out out/live_runs/service \
+    --older-than-days 3 --dry-run
+
+# then archive for real:
+python3 -m nids.cli archive --out out/live_runs/service --older-than-days 3
+```
+
+What it does:
+
+- Considers only `run-*` directories that are **finished**
+  (`live_report.json` present) and **older** than `--older-than-days`.
+  The active run (`latest.json` target), unfinished runs and young runs
+  are skipped with a reason.
+- Gzips each run's JSONL evidence (`decisions.jsonl`,
+  `engine_decisions.jsonl`, `feedback_queue.jsonl`, `incidents.jsonl`,
+  `correlation.jsonl`, `loop_events.jsonl`, `triage.jsonl`) to
+  `<name>.gz`, **re-reads the archive and sha256-compares the
+  decompressed bytes**, and only then removes the plain file. A
+  mismatch keeps the plain file and is reported as an error — nothing
+  is ever deleted unverified.
+- Never touches `live_report*.json`, `engine_report.json`,
+  `engine_state.json`, pcap files, loose files in the runs root, or
+  anything outside `run-*` directories.
+- Exits 0 when every file verified; exits 1 if any file errored (the
+  report printed as JSON says which).
+
+Notes:
+
+- **Dry-run first** is the recommended workflow: it lists exactly what
+  would be archived and the plain sizes, and writes/removes nothing.
+- Consumers that read plain `.jsonl` (`status`, `engine`, `evaluate`)
+  cannot read an archived run: **`gunzip` the run's files first** if you
+  need to analyze it again. `live_report.json` and the engine reports
+  are never archived, so `status` stays meaningful for every run.
+
+---
+
 ## 2. Run OpenSearch (observability stack)
 
 Lives in `~/Documents/myProject/ops/observability/` (docker compose,
