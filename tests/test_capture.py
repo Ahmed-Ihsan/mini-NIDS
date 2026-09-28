@@ -7,6 +7,7 @@ speed (no drop-inducing backpressure) and parse a growing pcap.
 
 Real-capture tests are skipped when dumpcap/docker0 is unavailable.
 """
+import os
 import shutil
 import subprocess
 import tempfile
@@ -233,6 +234,79 @@ class RunLiveProducerExit(unittest.TestCase):
         self.assertIn("producer_exited", stats)
         self.assertFalse(stats["producer_exited"])
         self.assertFalse(stats["interrupted"])
+
+
+class SweeperJoinBeforeFlush(unittest.TestCase):
+    """Robustness 2026-09-28: run_live must JOIN the sweeper thread
+    (bounded) before flush_flows — sweep emits a flow after deleting it
+    from the session, so an in-flight pass racing the flush emitted the
+    same flow twice (emitters "sweep" + "flush" -> duplicate line)."""
+
+    def test_sweep_pass_finishes_before_flush_no_duplicate(self):
+        from cicflowmeter.flow_session import FlowSession
+        import nids.flow as flow_mod
+        from scapy.all import IP, TCP, Raw, wrpcap
+
+        events = []
+        sweep_started = threading.Event()
+        release = threading.Event()
+
+        def slow_sweep(session, now, on_flow, active_timeout=30.0):
+            events.append("sweep_start")
+            sweep_started.set()
+            release.wait(5.0)        # hold the pass "in-flight"
+            events.append("sweep_end")
+            return 0
+
+        real_flush = FlowSession.flush_flows
+
+        def recording_flush(inner_self):
+            events.append("flush")
+            return real_flush(inner_self)
+
+        with tempfile.TemporaryDirectory() as td:
+            pcap = Path(td) / "a.pcap"
+            wrpcap(str(pcap), [IP(src="10.0.0.1", dst="10.0.0.99") /
+                               TCP(sport=1000, dport=80) / Raw(b"x" * 20)])
+            payload = pcap.read_bytes()
+            fifo = Path(td) / "stream.pcap"
+            os.mkfifo(str(fifo))
+            stop = threading.Event()
+            seen = []
+            stats = {}
+
+            def produce():
+                with open(str(fifo), "wb") as w:
+                    w.write(payload)
+                    w.flush()
+                    # hold the FIFO open: the reader parks at EOF, so
+                    # the run is alive when the sweeper fires (~1 s)
+                    self.assertTrue(sweep_started.wait(5.0),
+                                    "sweeper never fired")
+                    time.sleep(0.1)
+
+            def runner():
+                with mock.patch.object(flow_mod, "sweep", slow_sweep), \
+                     mock.patch.object(FlowSession, "flush_flows",
+                                       recording_flush):
+                    stats["r"] = run_live(
+                        "lo", str(fifo),
+                        lambda d, e: seen.append(e), stop)
+
+            t = threading.Thread(target=runner, daemon=True)
+            tw = threading.Thread(target=produce, daemon=True)
+            t.start()
+            tw.start()
+            tw.join(timeout=10.0)
+            self.assertFalse(tw.is_alive(), "producer thread stuck")
+            release.set()            # the sweep pass may now finish
+            t.join(timeout=15.0)
+        self.assertFalse(t.is_alive(), "run_live hung on shutdown")
+        self.assertEqual(stats["r"]["packets"], 1)
+        # the in-flight pass fully returned BEFORE the flush ran
+        self.assertEqual(events, ["sweep_start", "sweep_end", "flush"])
+        # exactly one emission for the flow — no sweep+flush duplicate
+        self.assertEqual(seen, ["flush"])
 
 
 @unittest.skipUnless(HAVE_DUMPCAP and HAVE_DOCKER0 and HAVE_DOCKER_PEER,

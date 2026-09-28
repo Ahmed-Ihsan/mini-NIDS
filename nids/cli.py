@@ -27,7 +27,11 @@ Provenance
 #               isolated to its report entry (error + run_dir) and
 #               counted in scenario_errors — the command fails (exit 1)
 #               but the remaining scenarios still run and
-#               evaluation_report.json is still written.
+#               evaluation_report.json is still written;
+#            (9) robustness (2026-09-28): _finish_pointer writes
+#               latest.json via latest.json.tmp + atomic replace
+#               (mirrors allocate_run_dir) — a crash mid-write can no
+#               longer leave a truncated pointer that hides the run.
 
 Usage:
   python3 -m nids.cli replay PCAP [PCAP...] [--eve PATH] [--out DIR]
@@ -74,7 +78,9 @@ def _finish_pointer(runs_root, run_dir, report):
             timespec="seconds")
         ptr["flows"] = report.get("flows")
         ptr["report"] = str(Path(run_dir) / "live_report.json")
-        ptr_path.write_text(json.dumps(ptr, indent=2) + "\n")
+        ptr_tmp = ptr_path.parent / "latest.json.tmp"
+        ptr_tmp.write_text(json.dumps(ptr, indent=2) + "\n")
+        ptr_tmp.replace(ptr_path)    # atomic: a crash cannot truncate
     except (OSError, ValueError):
         pass
 

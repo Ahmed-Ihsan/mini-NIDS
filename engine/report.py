@@ -4,7 +4,11 @@ Provenance
 # origin:   new — V1.9 ensemble engine sidecar
 # source:   spec 2026-09-23-ensemble-engine-design.md §7; agreement
 #           joins on the product decision `key` (read-only)
-# delta:    advisory evidence only; never writes any product file.
+# delta:    advisory evidence only; never writes any product file;
+#           (2026-09-28) the agreement matrix and latency percentiles
+#           are read from RunTail's bounded counters + array (the
+#           per-key verdict dicts are gone — memory hardening); values
+#           are identical to the dict-join derivation.
 """
 import json
 from datetime import datetime, timezone
@@ -31,34 +35,11 @@ def build_report(tail):
     verdict_counts = dict(tail.session_verdict_counts)
     n_scored = tail.counters["scored"]
 
-    # agreement matrix: engine verdicts vs D28 verdicts by key (§7),
-    # BOTH sides restricted to this session's consumed keys
-    both = d28_only = engine_only = neither = 0
-    for key, ev in tail.engine_verdicts.items():
-        dv = tail.session_d28.get(key)
-        if dv is None:
-            continue               # engine line without a consumed D28 line
-        e_att = ev == "attack"
-        d_att = dv == "attack"
-        if e_att and d_att:
-            both += 1
-        elif d_att:
-            d28_only += 1
-        elif e_att:
-            engine_only += 1
-        else:
-            neither += 1
-    # unpaired D28 halves (§7: "unpaired keys count as neither-side for
-    # their missing half"): only a D28 attack verdict is d28_only
-    for key, dv in tail.session_d28.items():
-        if key in tail.engine_verdicts:
-            continue                       # paired in the loop above
-        if dv == "attack":
-            d28_only += 1
-        else:
-            neither += 1
-    unpaired = sum(1 for k in tail.engine_verdicts
-                   if k not in tail.session_d28)
+    # agreement matrix: folded incrementally by the tail as lines were
+    # consumed (both_attack / d28_only / engine_only / neither), plus
+    # the key-None pair and any unpaired engine half — same values the
+    # per-key dict join produced (§7)
+    agreement = tail.agreement_totals()
 
     report = {
         "runtime_version": ENGINE_VERSION,
@@ -76,9 +57,7 @@ def build_report(tail):
                    for name, a in model_alerts.items()},
         "ensemble": {"alerts": verdict_counts.get("attack", 0),
                      "verdict_counts": verdict_counts},
-        "agreement": {"both_attack": both, "d28_only": d28_only,
-                      "engine_only": engine_only, "neither": neither,
-                      "unpaired": unpaired},
+        "agreement": agreement,
         "latency_ms": {"p50": _pctl(tail.latencies_ms, 50),
                        "p99": _pctl(tail.latencies_ms, 99),
                        "max": (round(max(tail.latencies_ms), 3)

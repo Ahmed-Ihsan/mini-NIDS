@@ -5,8 +5,16 @@ Provenance
 # source:   spec 2026-09-23-ensemble-engine-design.md §6/§7/§8
 # delta:    byte-offset resume + inode reset + key dedup idempotence;
 #           product files are READ-ONLY here — the tailer writes ONLY
-#           engine_decisions.jsonl / engine_state.json (report: Task 5).
+#           engine_decisions.jsonl / engine_state.json (report: Task 5);
+#           memory hardening (2026-09-28): scoring latencies in an
+#           8-byte-per-line array and the agreement matrix folded
+#           incrementally (bounded counters + one None-key pair slot)
+#           instead of unbounded per-key verdict dicts — report values
+#           unchanged (None is the only key never deduplicated via
+#           `seen`, so its LAST (d28, engine) pair is kept and folded
+#           at report time, preserving dict-overwrite semantics).
 """
+import array
 import json
 import math
 import time
@@ -47,13 +55,19 @@ class RunTail:
                          "duplicates": 0,
                          "skipped": {"no_x_raw": 0, "bad_x_raw": 0,
                                      "error_verdict": 0, "score_error": 0}}
-        self.latencies_ms = []
-        self.engine_verdicts = {}      # key -> "attack"|"normal"
+        self.latencies_ms = array.array("d")   # 8 B per scored line
         # per-SESSION aggregates (report scope = this engine session;
         # emitted lines stay cumulative — review Important fix)
         self.session_model_alerts = {n: 0 for n in engine.thresholds}
         self.session_verdict_counts = {"attack": 0, "normal": 0}
-        self.session_d28 = {}          # key -> D28 verdict (this session)
+        # agreement matrix, folded incrementally per consumed line
+        # (2026-09-28): bounded counters instead of per-key verdict
+        # dicts. Every consumed D28 line pairs with its engine verdict
+        # in the same _poll_once step (or is an unpaired D28 half);
+        # key None (never added to `seen`) keeps only its LAST pair.
+        self.agreement = {"both_attack": 0, "d28_only": 0,
+                          "engine_only": 0, "neither": 0, "unpaired": 0}
+        self.none_pair = None   # key None: [d28_verdict, engine_verdict]
 
     # -- state ----------------------------------------------------------
     def _load_state(self):
@@ -82,6 +96,40 @@ class RunTail:
         seen.discard(None)
         return seen
 
+    # -- agreement fold (2026-09-28) -------------------------------------
+    def _observe(self, target, d28_v, engine_v):
+        """Fold ONE consumed line's (D28, engine) verdict pair into the
+        agreement counters — the exact classification previously in
+        report.py. engine_v None = an unpaired D28 half (skipped/failed
+        scoring)."""
+        if engine_v is None:
+            if d28_v == "attack":
+                target["d28_only"] += 1
+            else:
+                target["neither"] += 1
+            return
+        if d28_v is None:
+            return          # engine verdict without a consumed D28 line
+        e_att = engine_v == "attack"
+        d_att = d28_v == "attack"
+        if e_att and d_att:
+            target["both_attack"] += 1
+        elif d_att:
+            target["d28_only"] += 1
+        elif e_att:
+            target["engine_only"] += 1
+        else:
+            target["neither"] += 1
+
+    def agreement_totals(self):
+        """The bounded agreement matrix for the report: the incremental
+        counters plus the key-None pair folded in (dict-overwrite
+        semantics preserved — None is never in `seen`)."""
+        a = dict(self.agreement)
+        if self.none_pair is not None:
+            self._observe(a, self.none_pair[0], self.none_pair[1])
+        return a
+
     # -- emission -------------------------------------------------------
     def _emit(self, rec):
         line = {"type": "engine_decision", "key": rec.get("key"),
@@ -89,7 +137,9 @@ class RunTail:
                 "contract_hash": self.engine.contract_hash}
         reason = classify_line(rec, len(self.engine.features))
         if reason is None:
-            try:
+            paired = False          # engine verdict recorded (old dict
+            try:                    # semantics: an exception AFTER the
+                                    # write still paired the key)
                 t0 = time.perf_counter()
                 models_out, ens = self.engine.score_vector(rec["x_raw"])
                 lat = (time.perf_counter() - t0) * 1000.0
@@ -97,9 +147,18 @@ class RunTail:
                 line.update({"scored": True, "models": models_out,
                              "ensemble": ens})
                 self.counters["scored"] += 1
-                self.engine_verdicts[line["key"]] = ens["verdict"]
-                self.session_verdict_counts[ens["verdict"]] = \
-                    self.session_verdict_counts.get(ens["verdict"], 0) + 1
+                verdict = ens["verdict"]
+                if line["key"] is None:
+                    if self.none_pair is None:      # not via _poll_once
+                        self.agreement["unpaired"] += 1
+                    else:
+                        self.none_pair[1] = verdict
+                else:
+                    self._observe(self.agreement, rec.get("verdict"),
+                                  verdict)
+                paired = True
+                self.session_verdict_counts[verdict] = \
+                    self.session_verdict_counts.get(verdict, 0) + 1
                 for name, m in models_out.items():
                     if m["alert"]:
                         self.session_model_alerts[name] += 1
@@ -109,10 +168,14 @@ class RunTail:
                              "error": str(e)[:300],
                              "models": None, "ensemble": None})
                 self.counters["skipped"]["score_error"] += 1
+                if line["key"] is not None and not paired:
+                    self._observe(self.agreement, rec.get("verdict"), None)
         else:
             line.update({"scored": False, "skip_reason": reason,
                          "models": None, "ensemble": None})
             self.counters["skipped"][reason] += 1
+            if line["key"] is not None:
+                self._observe(self.agreement, rec.get("verdict"), None)
         line["runtime_version"] = ENGINE_VERSION
         line["provenance"] = {"top3_sha256": self.engine.payload_sha256}
         with open(self.out_path, "a") as f:
@@ -170,7 +233,15 @@ class RunTail:
             if rec.get("key") in seen:
                 self.counters["duplicates"] += 1
                 continue
-            self.session_d28[rec.get("key")] = rec.get("verdict")
+            if rec.get("key") is None:
+                # None is never added to `seen` (re-read on every poll):
+                # keep only its LAST (d28, engine) pair — same overwrite
+                # semantics the old per-key dicts had; folded at report
+                # time. Non-None keys are counted inside _emit.
+                if self.none_pair is None:
+                    self.none_pair = [rec.get("verdict"), None]
+                else:
+                    self.none_pair[0] = rec.get("verdict")
             self._emit(rec)
             if rec.get("key") is not None:
                 # merge_teacher rewrites decisions.jsonl via tmp+rename

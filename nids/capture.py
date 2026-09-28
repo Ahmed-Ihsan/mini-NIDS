@@ -8,7 +8,13 @@ Provenance
 #           (2026-09-27): PcapTailFile accepts producer_alive so a dead
 #           dumpcap ends the tail (no eternal EOF poll); DumpcapFileTail
 #           closes err_log + reaps the child on ctor failure and in stop();
-#           run_live closes pcap_stream src and reports producer_exited.
+#           run_live closes pcap_stream src and reports producer_exited;
+#           + sweeper join (2026-09-28): run_live keeps the sweeper
+#           thread and joins it (10 s timeout) after sweeper_stop.set()
+#           and BEFORE flush_flows — an in-flight sweep pass reads a
+#           flow outside the lock, deletes it, then emits, so a sweep
+#           racing the flush emitted the same flow twice (emitters
+#           "sweep" + "flush" -> duplicate decision line).
 """
 import os
 import struct
@@ -206,7 +212,8 @@ def run_live(iface, pcap_stream, on_flow, stop_event,
             except Exception:
                 pass
 
-    threading.Thread(target=sweeper, daemon=True).start()
+    sweeper_thread = threading.Thread(target=sweeper, daemon=True)
+    sweeper_thread.start()
 
     # Watchdog: dumpcap's stdout is block-buffered, so a read() can stall long
     # after stop_event fires. On stop, terminate the dumpcap child — the
@@ -239,6 +246,12 @@ def run_live(iface, pcap_stream, on_flow, stop_event,
         interrupted = True   # stream closed/short by the watchdog on stop
     finally:
         sweeper_stop.set()
+        # Sweeper join (2026-09-28): an in-flight sweep pass must fully
+        # finish BEFORE flush_flows — sweep reads a flow outside the
+        # lock, deletes it, then emits, so a sweep racing the flush
+        # emitted the same flow twice (emitters "sweep" and "flush").
+        # Bounded join: a stuck sweep must never hang shutdown.
+        sweeper_thread.join(timeout=10.0)
         # Dead-producer detection must run BEFORE stop(): an operator stop
         # terminates the child too, which would look identical to a crash.
         # producer_exited == child gone + no operator stop requested.

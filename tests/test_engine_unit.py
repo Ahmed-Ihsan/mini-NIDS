@@ -5,6 +5,7 @@ Provenance
 #           2026-09-23-ensemble-engine-design.md)
 # delta:    tests cover only engine/*; nids/, models/, config/ untouched
 """
+import array
 import numpy as np
 import pytest
 
@@ -437,3 +438,65 @@ class TestReportAgreement:
         assert report["agreement"]["d28_only"] == 1
         assert report["agreement"]["neither"] == 1
         assert report["agreement"]["unpaired"] == 0
+
+    def test_agreement_and_latency_mixed_scenario(self, tmp_path):
+        # memory hardening (2026-09-28): the agreement matrix is folded
+        # incrementally from bounded counters + one key-None pair slot
+        # (no per-key verdict dicts), latencies in an array.array("d").
+        # A duck-typed engine keeps the expected numbers hand-derived.
+        class _FakeEngine:
+            features = ["f1", "f2", "f3"]
+            thresholds = {"m1": 0.5}
+            contract_hash = "h"
+            payload_sha256 = "p"
+
+            def score_vector(self, x):
+                att = float(x[0]) >= 0.5
+                return ({"m1": {"score": float(x[0]), "threshold": 0.5,
+                                "alert": att}},
+                        {"alerts": 1 if att else 0,
+                         "verdict": "attack" if att else "normal",
+                         "rule": "majority2of2"})
+
+        rd = tmp_path / "run"
+        rd.mkdir()
+        _write_decisions(rd, [
+            # a: both attack -> both_attack; b: both normal -> neither
+            _decision("a|1", "1.0", [1.0] * 3, verdict="attack"),
+            _decision("b|2", "2.0", [0.0] * 3, verdict="normal"),
+            # c: D28 attack, engine normal -> d28_only
+            _decision("c|3", "3.0", [0.0] * 3, verdict="attack"),
+            # d: D28 normal, engine attack -> engine_only
+            _decision("d|4", "4.0", [1.0] * 3, verdict="normal"),
+            # e: no_x_raw skip, D28 normal -> neither
+            _decision("e|5", "5.0", None, verdict="normal"),
+            # f: no_x_raw skip, D28 attack -> d28_only
+            _decision("f|6", "6.0", None, verdict="attack"),
+            # None key (never deduplicated): attack/attack -> both_attack
+            _decision(None, "7.0", [1.0] * 3, verdict="attack"),
+        ])
+        tail = RunTail(rd, _FakeEngine(), poll_s=0.01)
+        report = tail.run(once=True)
+        # hand-derived with the old dict-join algorithm:
+        # both = {a, None}; d28_only = {c, f}; engine_only = {d};
+        # neither = {b, e}; engine keys all paired -> unpaired 0
+        assert report["agreement"] == {"both_attack": 2, "d28_only": 2,
+                                       "engine_only": 1, "neither": 2,
+                                       "unpaired": 0}
+        assert not hasattr(tail, "engine_verdicts")   # dicts are gone
+        assert not hasattr(tail, "session_d28")
+        assert isinstance(tail.latencies_ms, array.array)
+        assert len(tail.latencies_ms) == 5            # one per scored line
+        lat = report["latency_ms"]
+        assert lat["p50"] is not None and lat["p99"] is not None
+        assert lat["max"] is not None
+        assert 0 <= lat["p50"] <= lat["p99"] <= lat["max"]
+        # a LATER None-key line overwrites the pair (dict semantics):
+        # None becomes normal/normal -> neither; the old dict join
+        # likewise loses the earlier None pair from both_attack
+        _write_decisions(rd, [
+            _decision(None, "8.0", [0.0] * 3, verdict="normal")])
+        report2 = tail.run(once=True)                 # resume: only line 8
+        assert report2["agreement"] == {"both_attack": 1, "d28_only": 2,
+                                        "engine_only": 1, "neither": 3,
+                                        "unpaired": 0}

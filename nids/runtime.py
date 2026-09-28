@@ -54,6 +54,14 @@ Provenance
 #                dicts (OOM before live_report.json could be written);
 #                report values are unchanged — guarded byte-for-byte by
 #                tests/test_p0_hardening.py;
+#           (12) memory hardening follow-up (2026-09-28): AuditWorker
+#                keeps two bounded counters (n_cases, n_trusted)
+#                instead of materializing every mirrored case dict —
+#                degraded-teacher mode escalates EVERY flow, so a long
+#                live run OOMed on the case list before
+#                live_report.json could be written; the mirror
+#                (feedback_queue.jsonl) and every d7_trigger/report
+#                value are unchanged;
 """
 import array
 import json
@@ -243,7 +251,9 @@ class AuditWorker(threading.Thread):
 
     Provenance: v13 feedback.py FeedbackWorker; delta (1) update executor
     removed (update_bridge/run_update not carried — no promotion path);
-    (2) mirror path parameterized; (3) PSI carried from v06.
+    (2) mirror path parameterized; (3) PSI carried from v06; (4) delta 12:
+    bounded counters replace the per-case list (delta 12 in the module
+    header).
     """
 
     def __init__(self, sink, out_dir):
@@ -251,7 +261,10 @@ class AuditWorker(threading.Thread):
         self.q = queue_mod.Queue()
         self.sink = sink
         self.out_dir = Path(out_dir)
-        self.cases = []
+        # delta 12: bounded counters, never a case list — consumers only
+        # need len(cases) and the trusted count (d7_trigger + report)
+        self.n_cases = 0
+        self.n_trusted = 0
         self.update_result = {"denied": "V1.9 audit-only — no update path"}
         self.ref_fused = None
         self.live_fused = None
@@ -274,15 +287,16 @@ class AuditWorker(threading.Thread):
                 case = self.q.get(timeout=0.5)
             except queue_mod.Empty:
                 continue
-            self.cases.append(case)
+            self.n_cases += 1
+            if case.get("trusted"):
+                self.n_trusted += 1
             jappend(mirror, case)
         self._final_trigger()
 
     def _final_trigger(self):
-        trusted = sum(1 for c in self.cases if c.get("trusted"))
-        ev = {"type": "d7_trigger", "queue_trusted": trusted,
-              "n_cases": len(self.cases)}
-        fire = trusted >= TRIGGER_POOL
+        ev = {"type": "d7_trigger", "queue_trusted": self.n_trusted,
+              "n_cases": self.n_cases}
+        fire = self.n_trusted >= TRIGGER_POOL
         if self.live_fused is not None:
             sample = [float(x) for x in self.live_fused]
             if self.ref_fused is not None and len(sample) >= PSI_MIN_SAMPLE:
@@ -685,7 +699,7 @@ class Pipeline:
             "budgets": _budget_summary(self._scoring_latencies,
                                        self._teacher_lag_max,
                                        self.n_decisions),
-            "queue": {"n_cases": len(self.worker.cases),
+            "queue": {"n_cases": self.worker.n_cases,
                       "update": self.worker.update_result},
             "aggregation": agg,
             "correlation": correlation,

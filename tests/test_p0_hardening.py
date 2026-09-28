@@ -215,6 +215,24 @@ class P01PointerFollowUps(unittest.TestCase):
             self.assertEqual(ptr["flows"], 7)
             self.assertIn("finished_utc", ptr)
 
+    def test_finish_pointer_atomic_no_tmp_left(self):
+        """Robustness 2026-09-28: the annotation lands via
+        latest.json.tmp + atomic replace (mirrors allocate_run_dir) —
+        the pointer always parses and no .tmp file is left behind."""
+        from nids.cli import _finish_pointer
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            run_a = root / "run-a"
+            run_a.mkdir()
+            (root / "latest.json").write_text(json.dumps(
+                {"run_id": "run-a", "run_dir": str(run_a.resolve()),
+                 "mode": "live", "started_utc": "t0"}))
+            _finish_pointer(root, run_a, {"flows": 3})
+            self.assertFalse((root / "latest.json.tmp").exists())
+            ptr = json.loads((root / "latest.json").read_text())
+            self.assertEqual(ptr["flows"], 3)
+            self.assertIn("finished_utc", ptr)
+
     def test_resolve_prefers_pointer_over_stale_root_files(self):
         """A runs root with a LEGACY pre-P0-1 report sitting directly in
         it must still resolve through the latest.json pointer — the
@@ -810,6 +828,40 @@ class MemoryHardenedPipeline(unittest.TestCase):
             self.assertEqual(out["report"]["mode"], "live")
             self.assertEqual(out["report"]["flows"], 0)
             self.assertTrue((td / "live_report.json").is_file())
+
+
+class AuditWorkerBoundedCounters(unittest.TestCase):
+    """Memory hardening (2026-09-28): the worker mirrors cases to
+    feedback_queue.jsonl but keeps ONLY two bounded counters — in
+    degraded-teacher mode every flow is escalated, so the old per-case
+    list materialized millions of dicts on a long run (OOM before
+    live_report.json could be written)."""
+
+    def test_counters_replace_case_list_and_reach_d7_trigger(self):
+        from nids.runtime import AuditWorker
+        events = []
+        with tempfile.TemporaryDirectory() as td:
+            w = AuditWorker(events.append, Path(td))
+            self.assertFalse(hasattr(w, "cases"),
+                             "per-case list is back — OOM risk")
+            for i in range(60):
+                w.submit({"trusted": i < 7, "correction": "c",
+                          "key": f"k{i}"})
+            w.start()
+            w.stop()
+            w.join(timeout=5.0)
+            self.assertFalse(w.is_alive())
+            d7 = [e for e in events if e["type"] == "d7_trigger"]
+            self.assertEqual(len(d7), 1)
+            self.assertEqual(d7[0]["n_cases"], 60)
+            self.assertEqual(d7[0]["queue_trusted"], 7)
+            self.assertFalse(d7[0]["fires"])      # 7 < TRIGGER_POOL(50)
+            self.assertEqual(w.n_cases, 60)
+            self.assertEqual(w.n_trusted, 7)
+            # the mirror is untouched: every case still hit the jsonl
+            self.assertEqual(
+                len((Path(td) / "feedback_queue.jsonl").read_text()
+                    .splitlines()), 60)
 
 
 if __name__ == "__main__":
