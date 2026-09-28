@@ -102,6 +102,87 @@ Notes:
   cannot read an archived run: **`gunzip` the run's files first** if you
   need to analyze it again. `live_report.json` and the engine reports
   are never archived, so `status` stays meaningful for every run.
+- A run killed without a clean stop has no `live_report.json` (only
+  `live_report.partial.json`), so it counts as unfinished and is never
+  archived automatically.
+
+---
+
+## 1c. Operations notes (2026-09-28 log review)
+
+### Suricata is dropping packets
+
+Measured on 2026-09-28: `kernel_drops` 624,676 of 1,450,164 packets
+(43%) in `/var/log/suricata/eve.json` stats. Every teacher label and every
+Suricata-based rule sees only part of the traffic.
+
+The unit starts Suricata with
+`OPTIONS=--set af-packet.0.interface=wlp0s20f3 …`, so the first
+`af-packet` entry in `/etc/suricata/suricata.yaml` (written for `eth0`)
+is used with default ring size and `threads: auto` commented out. Edit
+that entry (needs sudo), then restart and re-measure:
+
+```yaml
+af-packet:
+  - interface: eth0            # overridden to wlp0s20f3 by OPTIONS
+    cluster-id: 99
+    cluster-type: cluster_flow
+    defrag: yes
+    use-mmap: yes
+    tpacket-v3: yes
+    ring-size: 16384           # packets per thread (default 2048)
+    block-size: 1048576
+```
+
+```bash
+sudo systemctl restart suricata
+# after a few minutes of normal traffic:
+tail -1 /var/log/suricata/eve.json | python3 -c \
+  "import json,sys; c=json.load(sys.stdin)['stats']['capture']; print(c['kernel_drops'], c['kernel_packets'])"
+```
+
+The drop ratio should fall well below 1%. Wi-Fi drivers can still drop
+before af-packet; if it stays high, try `cluster-type: cluster_qm` or a
+wired interface.
+
+### dnscat2 rules are not deployed
+
+The rules in `docs/dnscat2-detection-rules.md` (SIDs 9000001-9000003)
+are not in any loaded rule file, and they only cover
+`$HOME_NET -> $EXTERNAL_NET:53`. The lab tunnel went to an **internal**
+DNS server (`192.168.118.116`), so they would not fire even if loaded.
+
+1. Put the known resolvers in `DNS_SERVERS` (currently `"$HOME_NET"`,
+   which makes every internal host a "DNS server"), e.g.
+   `DNS_SERVERS: "[192.168.31.1]"`.
+2. Create `/var/lib/suricata/rules/local.rules` with the production rules
+   from the doc plus an internal-direction copy:
+
+   ```suricata
+   alert dns $HOME_NET any -> ![$DNS_SERVERS] 53 (msg:"LOCAL DNS query to non-resolver internal host"; flow:to_server; threshold:type limit, track by_src, count 1, seconds 300; classtype:policy-violation; sid:9000007; rev:1;)
+   alert dns $HOME_NET any -> $HOME_NET 53 (msg:"LOCAL DNS tunnel (internal) - long encoded subdomain label"; dns.query; pcre:"/^[a-z0-9]{40,}\./i"; classtype:trojan-activity; sid:9000008; rev:1;)
+   ```
+
+3. Add `- local.rules` under `rule-files:` in `suricata.yaml` (not via
+   `--set rule-files=…`, which failed silently in testing), then
+   `sudo suricatasc -c reload-rules`.
+
+### Capture file mode (`--capture-file`) needs a disk policy first
+
+`--capture-file` removes the 20-30% burst drops of the dumpcap pipe, but
+the pcap file is never rotated: this interface carries roughly 8 GB/day.
+Do **not** add it to `nids.service` until a size cap/rotation policy is
+decided (spec 2026-09-28 §4 A5, open decision D3).
+
+### After updating the code
+
+The running service keeps the old code in memory. After pulling new
+commits:
+
+```bash
+python3 -m nids.cli verify          # must end INTEGRITY: PASS
+systemctl --user restart nids.service
+```
 
 ---
 
