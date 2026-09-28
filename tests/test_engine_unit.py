@@ -44,6 +44,8 @@ class TestInfToMedianShim:
 import hashlib
 import json
 import pickle
+import threading
+import time
 from pathlib import Path
 
 import numpy as np
@@ -500,3 +502,145 @@ class TestReportAgreement:
         assert report2["agreement"] == {"both_attack": 1, "d28_only": 2,
                                         "engine_only": 1, "neither": 3,
                                         "unpaired": 0}
+
+
+class _ThreadEngine:
+    """Duck-typed engine as in TestReportAgreement — no sklearn."""
+    features = ["f1", "f2", "f3"]
+    thresholds = {"m1": 0.5}
+    contract_hash = "h"
+    payload_sha256 = "p"
+
+    def score_vector(self, x):
+        att = float(x[0]) >= 0.5
+        return ({"m1": {"score": float(x[0]), "threshold": 0.5,
+                        "alert": att}},
+                {"alerts": 1 if att else 0,
+                 "verdict": "attack" if att else "normal",
+                 "rule": "majority2of2"})
+
+
+class TestPeriodicReport:
+    """A3 (2026-09-28): a follow that dies without a clean stop must
+    not lose the whole session summary — the tail rewrites
+    engine_report.json (final: false) every report_every_s; the
+    stop/--once report stays final: true."""
+
+    @staticmethod
+    def _spy(monkeypatch, fail_first_periodic=False):
+        """Patch engine.report.build_report (the tail imports it at
+        call time); return the list of `final` flags per invocation;
+        the FIRST periodic (final=False) call raises when asked."""
+        import engine.report as report_mod
+        real = report_mod.build_report
+        calls = []
+
+        def spy(tail, final=True):
+            calls.append(final)
+            if fail_first_periodic and not final \
+                    and calls.count(False) == 1:
+                raise RuntimeError("boom")
+            return real(tail, final=final)
+
+        monkeypatch.setattr(report_mod, "build_report", spy)
+        return calls
+
+    @staticmethod
+    def _follow(tail, stop):
+        th = threading.Thread(target=tail.run,
+                              kwargs={"stop_event": stop})
+        th.start()
+        return th
+
+    def test_periodic_report_final_false_before_stop(self, tmp_path):
+        rd = tmp_path / "run"
+        rd.mkdir()
+        _write_decisions(rd, [_decision("k1|1", "1.0", [0.7] * 3)])
+        stop = threading.Event()
+        timer = threading.Timer(0.3, stop.set)
+        timer.start()
+        tail = RunTail(rd, _ThreadEngine(), poll_s=0.01,
+                       report_every_s=0.05)
+        try:
+            th = self._follow(tail, stop)
+            # bounded poll in THIS thread: a periodic report (final
+            # false) must appear long before the 0.3 s stop fires
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                rp = rd / "engine_report.json"
+                if rp.is_file():
+                    periodic = json.loads(rp.read_text())
+                    if periodic.get("final") is False:
+                        break
+                time.sleep(0.01)
+            else:
+                periodic = None
+            assert periodic is not None, \
+                "no periodic engine_report.json while following"
+            assert periodic["final"] is False
+        finally:
+            timer.join()
+            th.join(timeout=2.0)
+        assert not th.is_alive()
+        final = json.loads((rd / "engine_report.json").read_text())
+        assert final["final"] is True
+
+    def test_report_every_zero_only_final_report(self, tmp_path,
+                                                 monkeypatch):
+        calls = self._spy(monkeypatch)
+        rd = tmp_path / "run"
+        rd.mkdir()
+        _write_decisions(rd, [_decision("k1|1", "1.0", [0.7] * 3)])
+        stop = threading.Event()
+        timer = threading.Timer(0.15, stop.set)
+        timer.start()
+        tail = RunTail(rd, _ThreadEngine(), poll_s=0.01,
+                       report_every_s=0)
+        try:
+            th = self._follow(tail, stop)
+            th.join(timeout=2.0)
+        finally:
+            timer.join()
+            th.join(timeout=2.0)
+        assert not th.is_alive()
+        assert calls == [True]          # the final one, nothing before
+        report = json.loads((rd / "engine_report.json").read_text())
+        assert report["final"] is True
+
+    def test_once_writes_exactly_one_final_report(self, tmp_path,
+                                                  monkeypatch):
+        calls = self._spy(monkeypatch)
+        rd = tmp_path / "run"
+        rd.mkdir()
+        _write_decisions(rd, [_decision("k1|1", "1.0", [0.7] * 3)])
+        tail = RunTail(rd, _ThreadEngine(), poll_s=0.01,
+                       report_every_s=0.05)
+        report = tail.run(once=True)
+        assert calls == [True]
+        assert report["final"] is True
+        assert (rd / "engine_report.json").is_file()
+
+    def test_periodic_failure_does_not_stop_tail(self, tmp_path,
+                                                 monkeypatch, capsys):
+        calls = self._spy(monkeypatch, fail_first_periodic=True)
+        rd = tmp_path / "run"
+        rd.mkdir()
+        _write_decisions(rd, [_decision("k1|1", "1.0", [0.7] * 3)])
+        stop = threading.Event()
+        timer = threading.Timer(0.3, stop.set)
+        timer.start()
+        tail = RunTail(rd, _ThreadEngine(), poll_s=0.01,
+                       report_every_s=0.05)
+        try:
+            th = self._follow(tail, stop)
+            th.join(timeout=2.0)
+        finally:
+            timer.join()
+            th.join(timeout=2.0)
+        assert not th.is_alive(), "periodic failure must not stop the tail"
+        assert calls.count(False) >= 2  # the loop continued after it
+        assert calls[-1] is True
+        assert "engine: periodic report failed: boom" in \
+            capsys.readouterr().err
+        final = json.loads((rd / "engine_report.json").read_text())
+        assert final["final"] is True

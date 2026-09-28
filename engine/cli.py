@@ -2,15 +2,21 @@
 
 Usage:
   python -m engine.cli run --run-dir DIR [--once] [--poll-s S]
-                           [--manifest PATH]
+                           [--report-every S] [--manifest PATH]
   python -m engine.cli run --follow RUNS_ROOT [--poll-s S]
+                           [--report-every S]
   python -m engine.cli status --run-dir DIR
 
 Provenance
 # origin:   new — V1.9 ensemble engine sidecar
 # delta:    --follow resolves latest.json ONCE at start (spec Review
 #           Focus 5); SIGINT/SIGTERM drain + report; gate failures exit
-#           non-zero via EngineArtifactError (SystemExit subclass).
+#           non-zero via EngineArtifactError (SystemExit subclass);
+#           (2026-09-28, spec 2026-09-28 §4 A3) run gains
+#           --report-every S (default 300, 0 = off): periodic
+#           engine_report.json snapshots while following — a periodic
+#           failure never stops the tail; the final stop/--once report
+#           is unchanged.
 """
 import argparse
 import json
@@ -63,7 +69,8 @@ def cmd_run(args, _stop=None):
     if not once:
         signal.signal(signal.SIGINT, _bye)
         signal.signal(signal.SIGTERM, _bye)
-    tail = RunTail(run_dir, eng, poll_s=args.poll_s)
+    tail = RunTail(run_dir, eng, poll_s=args.poll_s,
+                   report_every_s=args.report_every)
     report = tail.run(once=once, stop_event=None if once else stop)
     print(json.dumps({k: report[k] for k in
                       ("runtime_version", "decisions_seen", "scored",
@@ -112,6 +119,9 @@ def main(argv=None, _stop=None):
     r.add_argument("--once", action="store_true",
                    help="consume to EOF, write report, exit")
     r.add_argument("--poll-s", type=float, default=1.0)
+    r.add_argument("--report-every", type=float, default=300.0,
+                   help="seconds between periodic engine_report.json "
+                        "snapshots while following (0 disables)")
     r.add_argument("--manifest", default=None,
                    help="override engine manifest path (tests)")
     r.set_defaults(fn=cmd_run)

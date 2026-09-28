@@ -12,11 +12,18 @@ Provenance
 #           instead of unbounded per-key verdict dicts — report values
 #           unchanged (None is the only key never deduplicated via
 #           `seen`, so its LAST (d28, engine) pair is kept and folded
-#           at report time, preserving dict-overwrite semantics).
+#           at report time, preserving dict-overwrite semantics);
+#           periodic report (2026-09-28, spec 2026-09-28 §4 A3):
+#           while following (never --once) the loop rewrites
+#           engine_report.json with final:false every report_every_s
+#           (default 300, 0 = off); a periodic failure prints one
+#           stderr line and the loop continues — the stop report
+#           stays final:true.
 """
 import array
 import json
 import math
+import sys
 import time
 from pathlib import Path
 
@@ -43,10 +50,11 @@ def classify_line(rec, n_features):
 class RunTail:
     """Tails ONE run dir's decisions.jsonl (spec §6)."""
 
-    def __init__(self, run_dir, engine, poll_s=1.0):
+    def __init__(self, run_dir, engine, poll_s=1.0, report_every_s=300.0):
         self.run_dir = Path(run_dir)
         self.engine = engine
         self.poll_s = poll_s
+        self.report_every_s = float(report_every_s)
         self.decisions_path = self.run_dir / "decisions.jsonl"
         self.out_path = self.run_dir / "engine_decisions.jsonl"
         self.state_path = self.run_dir / "engine_state.json"
@@ -251,12 +259,22 @@ class RunTail:
         self._save_state(offset + consumed, st)
 
     def run(self, once=False, stop_event=None):
+        from .report import build_report
         seen = self._seen_keys()
         state = self._load_state()
+        last_report = time.monotonic()      # the interval clock: start
         while True:
             self._poll_once(seen, self._load_state() or state)
             if once:
                 break
+            if (self.report_every_s > 0 and time.monotonic()
+                    - last_report >= self.report_every_s):
+                last_report = time.monotonic()   # one attempt / interval
+                try:                             # a failure never stops
+                    build_report(self, final=False)   # the tail (§8)
+                except Exception as e:
+                    print(f"engine: periodic report failed: {e}",
+                          file=sys.stderr)
             if stop_event is not None and stop_event.is_set():
                 break
             time.sleep(self.poll_s)

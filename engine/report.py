@@ -8,7 +8,12 @@ Provenance
 #           (2026-09-28) the agreement matrix and latency percentiles
 #           are read from RunTail's bounded counters + array (the
 #           per-key verdict dicts are gone — memory hardening); values
-#           are identical to the dict-join derivation.
+#           are identical to the dict-join derivation;
+#           (2026-09-28, A3) build_report gains final=True — the §7
+#           dict gains "final" right after "scope": false for the
+#           tail's periodic snapshots (spec 2026-09-28 §4 A3), true
+#           for the stop/--once report. Schema otherwise unchanged;
+#           the write stays the same tmp+replace atomic rename.
 """
 import json
 from datetime import datetime, timezone
@@ -25,12 +30,14 @@ def _pctl(values, q):
     return round(float(np.percentile(np.asarray(values), q)), 3)
 
 
-def build_report(tail):
-    """Full §7 report from a finished RunTail; writes engine_report.json.
+def build_report(tail, final=True):
+    """Full §7 report from a RunTail; writes engine_report.json.
 
     Scope: THIS engine session. Aggregates derive only from lines this
     session consumed/emitted (review Important fix) — engine_decisions
-    .jsonl stays cumulative on disk; the report never mixes scopes."""
+    .jsonl stays cumulative on disk; the report never mixes scopes.
+    final=False marks a mid-session periodic snapshot (A3); the
+    stop/--once report is final=True."""
     model_alerts = dict(tail.session_model_alerts)
     verdict_counts = dict(tail.session_verdict_counts)
     n_scored = tail.counters["scored"]
@@ -44,6 +51,7 @@ def build_report(tail):
     report = {
         "runtime_version": ENGINE_VERSION,
         "scope": "session",
+        "final": final,
         "run_dir": str(tail.run_dir.resolve()),
         "generated": datetime.now(timezone.utc).isoformat(
             timespec="seconds"),
