@@ -961,5 +961,212 @@ class AuditWorkerBoundedCounters(unittest.TestCase):
                     .splitlines()), 60)
 
 
+# ------------------------------------------------------------------- A2
+# (checkpoint report, 2026-09-28: a run killed without a clean stop —
+# power-off, SIGKILL, OOM — used to leave NO report at all; a real 8 h
+# run lost its whole summary that way. live_report.partial.json is now
+# rewritten atomically (tmp + replace) on a checkpoint interval from
+# the bounded aggregates only; the final live_report.json is unchanged
+# and still written only at a clean stop; the partial file is evidence
+# (P0-1) and never deleted.)
+
+
+class A2PartialReportCheckpoint(unittest.TestCase):
+    def _pipeline(self, td, n_flows=3):
+        from nids.runtime import AuditWorker, Pipeline
+        p = Pipeline("live", _CrashyScorer(), td, teacher=_OkTeacher())
+        p.worker = AuditWorker(p.sink, td)
+        p.worker.start()
+        for i in range(n_flows):
+            p.handle_flow(_flow(1000.0 + i, 0.10), "gc")
+        return p
+
+    @staticmethod
+    def _no_lists(o):
+        """No list anywhere in the snapshot => no per-decision data is
+        even representable in the partial report."""
+        if isinstance(o, list):
+            return False
+        if isinstance(o, dict):
+            return all(A2PartialReportCheckpoint._no_lists(v)
+                       for v in o.values())
+        return True
+
+    def test_write_partial_bounded_snapshot_valid_json_no_tmp_left(self):
+        import time as _time
+        from nids.runtime import Pipeline
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            p = self._pipeline(td, n_flows=4)
+            p.write_partial(_time.time())
+            path = td / "live_report.partial.json"
+            self.assertTrue(path.is_file())
+            r = json.loads(path.read_text())
+            self.assertFalse(r["final"])
+            for k in ("version", "mode", "generated", "uptime_s", "flows",
+                      "ingest_errors", "duplicates_suppressed",
+                      "route_counts", "emitter_counts", "budgets",
+                      "queue", "run_dir"):
+                self.assertIn(k, r, k)
+            self.assertEqual(r["flows"], 4)
+            self.assertEqual(r["route_counts"], {"confident_normal": 4})
+            self.assertEqual(r["emitter_counts"], {"gc": 4})
+            self.assertEqual(r["duplicates_suppressed"], 0)
+            self.assertEqual(r["queue"], {"n_cases": 0, "n_trusted": 0})
+            self.assertEqual(r["run_dir"], str(td))
+            self.assertNotIn("decisions", r)
+            self.assertTrue(self._no_lists(r), "per-decision data leaked")
+            self.assertFalse(
+                (td / "live_report.partial.json.tmp").exists())
+            # a checkpoint may fire before the worker is wired: 0/0
+            bare = Pipeline("live", _CrashyScorer(), td,
+                            teacher=_OkTeacher())
+            self.assertEqual(bare.partial_snapshot(_time.time())["queue"],
+                             {"n_cases": 0, "n_trusted": 0})
+
+    def test_write_partial_failure_never_raises_keeps_previous(self):
+        """Atomicity: any failure inside the checkpoint (tmp write or
+        replace) must neither escape write_partial nor damage the
+        previous partial file — the last good checkpoint survives."""
+        import time as _time
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            p = self._pipeline(td)
+            p.write_partial(_time.time())
+            path = td / "live_report.partial.json"
+            good = path.read_text()
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                with mock.patch.object(Path, "write_text",
+                                       side_effect=OSError("disk full")):
+                    p.write_partial(_time.time())      # must NOT raise
+            self.assertEqual(path.read_text(), good)
+            self.assertFalse(
+                (td / "live_report.partial.json.tmp").exists())
+            self.assertIn("NIDS: partial report failed", err.getvalue())
+
+    def test_checkpoint_thread_writes_on_interval_and_stops_cleanly(self):
+        import time as _time
+        from nids.runtime import CheckpointThread
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            p = self._pipeline(td)
+            beats = []
+            orig = p.write_partial
+
+            def _beating(wall):
+                orig(wall)
+                beats.append(1)
+
+            p.write_partial = _beating
+            t = CheckpointThread(p, _time.time(), 0.05)
+            self.assertTrue(t.daemon)   # a crash must never block exit
+            t.start()
+            deadline = _time.time() + 5.0
+            while len(beats) < 2 and _time.time() < deadline:
+                _time.sleep(0.01)
+            self.assertGreaterEqual(len(beats), 2)
+            path = td / "live_report.partial.json"
+            self.assertTrue(path.is_file())
+            self.assertFalse(json.loads(path.read_text())["final"])
+            t.stop()
+            t.join(timeout=5.0)
+            self.assertFalse(t.is_alive())
+            settled = len(beats)        # stopped: no beat past the stop
+            _time.sleep(0.15)
+            self.assertEqual(len(beats), settled)
+
+    def test_checkpoint_interval_zero_writes_nothing(self):
+        """--checkpoint-s 0 disables the checkpoint entirely: the thread
+        must not write even one partial file."""
+        import time as _time
+        from nids.runtime import CheckpointThread
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            p = self._pipeline(td)
+            t = CheckpointThread(p, _time.time(), 0)
+            t.start()
+            _time.sleep(0.2)
+            self.assertFalse(
+                (td / "live_report.partial.json").exists())
+            t.stop()
+            t.join(timeout=5.0)
+            self.assertFalse(t.is_alive())
+
+    def test_status_running_shows_partial_report_block(self):
+        from nids.runtime import status
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            run_dir = root / "run-live"
+            run_dir.mkdir()
+            (run_dir / "decisions.jsonl").write_text(
+                '{"type":"decision"}\n' * 3)
+            (run_dir / "live_report.partial.json").write_text(json.dumps(
+                {"version": "V1.9", "mode": "live", "final": False,
+                 "generated": "2026-09-28T10:00:00+00:00",
+                 "uptime_s": 125.3, "flows": 3,
+                 "route_counts": {"confident_normal": 3}}))
+            (root / "latest.json").write_text(json.dumps(
+                {"run_id": "run-live", "run_dir": str(run_dir.resolve()),
+                 "mode": "live", "started_utc": "t0"}))
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                status(root)
+            out = json.loads(buf.getvalue())
+            self.assertEqual(out["status"], "running")   # keys unchanged
+            self.assertEqual(out["run_id"], "run-live")
+            self.assertEqual(out["flows_so_far"], 3)
+            self.assertEqual(out["partial_report"],
+                             {"generated": "2026-09-28T10:00:00+00:00",
+                              "uptime_s": 125.3, "flows": 3,
+                              "route_counts": {"confident_normal": 3}})
+
+    def test_status_survives_corrupt_partial_file(self):
+        """A truncated or non-dict partial file must never crash
+        status: the running block prints, the partial block is skipped."""
+        from nids.runtime import status
+        for garbage in ('{"final": fals', "[1, 2]"):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                run_dir = root / "run-live"
+                run_dir.mkdir()
+                (run_dir / "decisions.jsonl").write_text(
+                    '{"type":"decision"}\n')
+                (run_dir / "live_report.partial.json").write_text(garbage)
+                (root / "latest.json").write_text(json.dumps(
+                    {"run_id": "run-live",
+                     "run_dir": str(run_dir.resolve()),
+                     "mode": "live", "started_utc": "t0"}))
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    status(root)
+                out = json.loads(buf.getvalue())
+                self.assertEqual(out["status"], "running")
+                self.assertEqual(out["flows_so_far"], 1)
+                self.assertNotIn("partial_report", out)
+
+    def test_run_replay_writes_no_partial_file(self):
+        """A2 scope: the checkpoint thread is LIVE-only — replay is
+        deterministic and short, and its run dir must stay free of
+        live_report.partial.json (replay outputs byte-identical, no
+        new file)."""
+        from scapy.all import IP, TCP, wrpcap
+        from nids.runtime import run_replay
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            pcap = td / "tiny.pcap"
+            wrpcap(str(pcap),
+                   [IP(src="10.0.0.9", dst="10.0.0.10") /
+                    TCP(sport=1234, dport=80, flags="S")
+                    for _ in range(3)])
+            out_dir = td / "replay-run"
+            with contextlib.redirect_stdout(io.StringIO()):
+                run_replay([str(pcap)], str(out_dir), _LiveScorer(),
+                           teacher=_OkTeacher())
+            self.assertTrue((out_dir / "live_report.json").is_file())
+            self.assertFalse(
+                (out_dir / "live_report.partial.json").exists())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

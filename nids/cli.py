@@ -31,12 +31,19 @@ Provenance
 #            (9) robustness (2026-09-28): _finish_pointer writes
 #               latest.json via latest.json.tmp + atomic replace
 #               (mirrors allocate_run_dir) — a crash mid-write can no
-#               longer leave a truncated pointer that hides the run.
+#               longer leave a truncated pointer that hides the run;
+#           (10) A2 checkpoint (2026-09-28): live gains --checkpoint-s
+#               (seconds, default 60, 0 = off) — run_live_mode
+#               rewrites an atomic live_report.partial.json on that
+#               interval so a run killed without a clean stop keeps its
+#               summary (spec 2026-09-28 §4 A2; the final report is
+#               unchanged).
 
 Usage:
   python3 -m nids.cli replay PCAP [PCAP...] [--eve PATH] [--out DIR]
   python3 -m nids.cli live -i IFACE [--pcap-stream FIFO] [--eve PATH]
                         [--out DIR] [--record-features]
+                        [--checkpoint-s S]
   python3 -m nids.cli status  [--out DIR]
   python3 -m nids.cli doctor  [--out DIR] [--eve PATH]
   python3 -m nids.cli verify
@@ -124,7 +131,8 @@ def cmd_live(args):
                            record_features=args.record_features,
                            capture_file=args.capture_file,
                            capture_err_log=err_log,
-                           stop_event=stop)
+                           stop_event=stop,
+                           checkpoint_s=args.checkpoint_s)
     _finish_pointer(args.out, run_dir, report)
     return 0
 
@@ -206,6 +214,10 @@ def main(argv=None):
                     help="runs root: each live run gets a fresh "
                          "run-<id> dir + latest.json pointer (P0-1)")
     lv.add_argument("--record-features", action="store_true")
+    lv.add_argument("--checkpoint-s", type=float, default=60,
+                    help="A2: seconds between atomic live_report."
+                         "partial.json checkpoints (default 60; "
+                         "0 disables)")
 
     st = sub.add_parser("status", help="last run summary")
     st.add_argument("--out", default=str(DEFAULT_OUT))

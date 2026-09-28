@@ -72,6 +72,18 @@ Provenance
 #                484 keys / 4 h live run); first emission wins and the
 #                decision lines of every non-duplicate flow are
 #                byte-identical;
+#           (14) A2 checkpoint (2026-09-28): a daemon thread rewrites
+#                live_report.partial.json ATOMICALLY (tmp + replace)
+#                every checkpoint_s seconds (run_live_mode only;
+#                --checkpoint-s, default 60, 0 = off) from the bounded
+#                aggregates ONLY — a run killed without a clean stop
+#                (power-off, SIGKILL, OOM: an 8 h run lost its report
+#                this way) loses at most one interval of summary
+#                instead of the whole report; the final live_report.json
+#                is unchanged and still written only at a clean end;
+#                the partial file is evidence (P0-1) and is never
+#                deleted; status() surfaces it while no final report
+#                exists; never consulted by any gate;
 """
 import array
 import json
@@ -378,6 +390,10 @@ class Pipeline:
         self.decisions_path = self.out_dir / "decisions.jsonl"
         self.events_path = self.out_dir / "loop_events.jsonl"
         self.report_path = self.out_dir / "live_report.json"
+        # A2 (delta 14): periodic checkpoint of the bounded aggregates —
+        # a DIFFERENT file; the final report above keeps its contract
+        # (its presence still means the run finished cleanly)
+        self.partial_report_path = self.out_dir / "live_report.partial.json"
         # P0-1: NO unlink here — evidence from a previous run in this
         # directory is preserved; run isolation is the caller's duty
         # (allocate_run_dir / CLI run-id directories).
@@ -694,6 +710,54 @@ class Pipeline:
                     "fused": r["fused"],
                 })
 
+    def partial_snapshot(self, started_wall):
+        """A2 (delta 14): partial-report body from the BOUNDED
+        aggregates only. Copies happen under self._lock; the percentile
+        math (_budget_summary) runs on the copied latency array outside
+        it, so a checkpoint never holds the lock across heavy work.
+        Never any per-decision list: this is O(1) state, always."""
+        with self._lock:
+            n = self.n_decisions
+            route = dict(self._route_counts)
+            emitter = dict(self._emitter_counts)
+            lat = self._scoring_latencies[:]      # array copy, 8 B/flow
+            teacher_lag_max = self._teacher_lag_max
+            errors = dict(self.ingest_errors)
+            duplicates = self.duplicates_suppressed
+        worker = getattr(self, "worker", None)
+        return {
+            "version": RUNTIME_VERSION,
+            "mode": self.mode,
+            "final": False,
+            "generated": datetime.now(timezone.utc).isoformat(
+                timespec="seconds"),
+            "uptime_s": round(max(time.time() - started_wall, 0.0), 1),
+            "flows": n,
+            "ingest_errors": errors,
+            "duplicates_suppressed": duplicates,
+            "route_counts": route,
+            "emitter_counts": emitter,
+            "budgets": _budget_summary(lat, teacher_lag_max, n),
+            # bounded worker counters (delta 12); 0/0 before the worker
+            # is wired (a checkpoint can fire that early)
+            "queue": {"n_cases": getattr(worker, "n_cases", 0),
+                      "n_trusted": getattr(worker, "n_trusted", 0)},
+            "run_dir": str(self.out_dir),
+        }
+
+    def write_partial(self, started_wall):
+        """A2 (delta 14): atomic partial-report checkpoint (tmp +
+        replace). Never raises — a checkpoint failure must never kill
+        the run or the capture thread; it is reported once to stderr
+        and the previous partial file (if any) stays intact."""
+        try:
+            snap = self.partial_snapshot(started_wall)
+            tmp = self.out_dir / "live_report.partial.json.tmp"
+            tmp.write_text(json.dumps(snap, indent=2))
+            tmp.replace(self.partial_report_path)
+        except Exception as e:
+            print(f"NIDS: partial report failed: {e!r}", file=sys.stderr)
+
     def run_common_tail(self, stats):
         # F2 (live validation 2026-09-20): drain the correlation channel
         # BEFORE the aggregator closes its incidents — an armed key with no
@@ -756,6 +820,31 @@ class Pipeline:
         return report
 
 
+class CheckpointThread(threading.Thread):
+    """A2 (delta 14): rewrites live_report.partial.json every
+    checkpoint_s until stopped. Daemon: a crash/power-off must never be
+    blocked by this thread at interpreter exit. The wait-then-write
+    loop does its file I/O strictly OUTSIDE self._lock (see
+    Pipeline.partial_snapshot — copies under the lock, math and I/O
+    outside). An interval of 0 (or less) disables writing entirely:
+    wait(None) blocks until stop() instead of busy-looping."""
+
+    def __init__(self, pipeline, started_wall, checkpoint_s):
+        super().__init__(daemon=True)
+        self.pipeline = pipeline
+        self.started_wall = started_wall
+        self.checkpoint_s = checkpoint_s
+        self._stop = threading.Event()
+
+    def stop(self):
+        self._stop.set()
+
+    def run(self):
+        interval = self.checkpoint_s if self.checkpoint_s > 0 else None
+        while not self._stop.wait(interval):
+            self.pipeline.write_partial(self.started_wall)
+
+
 def run_replay(pcaps, out_dir, scorer, teacher=None):
     """Replay assembly (v13 run_replay; scorer/teacher injected)."""
     from .capture import run_replay_pcaps
@@ -785,7 +874,7 @@ def run_replay(pcaps, out_dir, scorer, teacher=None):
 def run_live_mode(iface, pcap_stream, out_dir, scorer, eve_path,
                   teacher=None, record_features=False,
                   capture_file=None, capture_err_log=None,
-                  stop_event=None):
+                  stop_event=None, checkpoint_s=60):
     """Live assembly (v13 run_live_mode; scorer/paths injected). F3:
     capture_file selects the no-drop file-tail producer instead of the
     dumpcap stdout pipe. stop_event (SIGTERM-race fix): when the caller
@@ -794,7 +883,10 @@ def run_live_mode(iface, pcap_stream, out_dir, scorer, eve_path,
     watches it, so a stop arriving between the caller's post-load check
     and this function's handler installation can no longer be lost on
     an event nobody reads. A pre-set event ends the run promptly (the
-    run_live watchdog + loop check it)."""
+    run_live watchdog + loop check it). A2 (delta 14): checkpoint_s > 0
+    starts the partial-report daemon thread with the run (interval in
+    seconds; 0 = off); it is stopped and joined BEFORE run_common_tail,
+    so the final report never races a partial write."""
     from .capture import run_live
     p = Pipeline("live", scorer, out_dir, teacher=teacher,
                  record_features=record_features)
@@ -805,6 +897,11 @@ def run_live_mode(iface, pcap_stream, out_dir, scorer, eve_path,
     p.worker = AuditWorker(p.sink, p.out_dir)
     p.worker.attach_drift(scorer.ref_fused, p.fused_sample)
     p.worker.start()
+    started = time.time()
+    ckpt = None
+    if checkpoint_s > 0:          # A2 (delta 14): 0 disables
+        ckpt = CheckpointThread(p, started, checkpoint_s)
+        ckpt.start()
     stop = stop_event if stop_event is not None else threading.Event()
 
     def bye(signum, frame):
@@ -819,6 +916,9 @@ def run_live_mode(iface, pcap_stream, out_dir, scorer, eve_path,
     stats = run_live(iface, pcap_stream, p.handle_flow, stop,
                      capture_file=capture_file,
                      err_log=capture_err_log)
+    if ckpt is not None:          # A2: stop BEFORE the tail — the final
+        ckpt.stop()               # report must never race a partial write
+        ckpt.join(timeout=5.0)
     p.teacher.stop()
     report = p.run_common_tail(stats)
     report["run_dir"] = str(p.out_dir)
@@ -836,7 +936,9 @@ def status(out_dir):
     P0-1: resolves through the latest.json run pointer when out_dir is
     a runs root (no live_report.json beside the pointer). Monitoring:
     an ACTIVE run (pointer present, report not yet written) reports
-    running identity + live decision count instead of 'no report yet'."""
+    running identity + live decision count instead of 'no report yet';
+    A2 (delta 14) adds the last live_report.partial.json checkpoint
+    when one exists (best effort, never a gate input)."""
     run_dir, run_id = resolve_run_dir(out_dir)
     rep = Path(run_dir) / "live_report.json"
     if rep.is_file():
@@ -856,14 +958,30 @@ def status(out_dir):
             if dec.is_file():
                 with open(dec, "rb") as fh:
                     n = sum(1 for _ in fh)
-            print(json.dumps({
+            out = {
                 "status": "running",
                 "run_id": p.get("run_id"),
                 "run_dir": str(run_dir),
                 "mode": p.get("mode"),
                 "started_utc": p.get("started_utc"),
                 "flows_so_far": n,
-            }, indent=2))
+            }
+            # A2 (delta 14): surface the last partial-report checkpoint
+            # while the run is active — best effort only: a truncated /
+            # corrupt partial file must never crash status and is
+            # required by no gate.
+            partial = Path(run_dir) / "live_report.partial.json"
+            if partial.is_file():
+                try:
+                    pr = json.loads(partial.read_text())
+                    if isinstance(pr, dict):
+                        out["partial_report"] = {
+                            k: pr.get(k) for k in
+                            ("generated", "uptime_s", "flows",
+                             "route_counts")}
+                except (OSError, ValueError):
+                    pass
+            print(json.dumps(out, indent=2))
             return
         except (OSError, ValueError):
             pass

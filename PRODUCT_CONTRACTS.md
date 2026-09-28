@@ -35,7 +35,7 @@ Teacher fields (`teacher_label`, `teacher_confidence`) MAY be back-filled as
 
 ### 1.1 P0 Hardening Addendum (V1.9)
 
-Three owner-approved hardening deltas extend this contract without touching
+Four owner-approved hardening deltas extend this contract without touching
 the frozen detector (weights/thresholds/calibration/artifacts unchanged):
 
 1. **Run lifecycle (P0-1).** Startup NEVER deletes evidence: `decisions.jsonl`,
@@ -60,6 +60,18 @@ the frozen detector (weights/thresholds/calibration/artifacts unchanged):
    `immutable_artifacts` pins in PRODUCT_MANIFEST.json; missing manifest,
    missing pin, or mismatch REFUSES startup
    (`ArtifactIntegrityError`).
+4. **Checkpoint report (A2, 2026-09-28).** While a live run is active, the
+   runtime rewrites `live_report.partial.json` in the run directory
+   ATOMICALLY (tmp + replace) every `--checkpoint-s` seconds (default 60,
+   `0` disables), built ONLY from the bounded aggregates with
+   `final: false` — never any per-decision data. A run killed without a
+   clean stop (power-off, SIGKILL, OOM) therefore keeps a summary at most
+   one interval stale. The partial file is evidence (P0-1) and is never
+   deleted — the final report supersedes it but does not remove it; it is
+   required by no gate or test; and the final `live_report.json` remains
+   the only end-of-run report, still written only at a clean stop.
+   `status` shows the last checkpoint (`partial_report`) while no final
+   report exists.
 
 ## 2. Health / Status Schema (v1)
 
