@@ -460,3 +460,105 @@ infrastructure rule to notice the resolver itself was wrong.
   values (`ValueError` naming the bad value); the CLI validates
   BEFORE the scorer load and any run-dir allocation — an invalid list
   prints the reason to stderr and exits 2, starting nothing.
+
+## 8. Triage Layer (V1.10)
+
+Post-detection allow/IOC triage (`nids/triage.py`; spec:
+`docs/superpowers/specs/2026-09-28-v110-hardening-and-triage-design.md`
+section 5 B4). Two SEPARATE, strictly controlled mechanisms applied
+AFTER detection; a precision tool with hard safety rails, not a volume
+reducer (measured safe yield ≈ 2% allow / 0.3% ioc of `uncertain`).
+
+- **decisions.jsonl is NEVER changed.** The frozen detector, its
+  verdicts, routes and the raw decision log are untouched; triage
+  consumes already-emitted decision records and writes only its own
+  additive evidence. With triage disabled (no `--triage` given) every
+  output file is byte-identical to the pre-V1.10 runtime and no
+  `triage.jsonl` is created.
+- **File format** (`--triage FILE`, JSON; ship
+  `config/triage.example.json` = `{"version": 1, "entries": []}` —
+  the shipped list is EMPTY except entries the owner approves):
+
+  ```json
+  {"version": 1, "entries": [
+    {"id": "mndp-broadcast", "kind": "allow",
+     "match": {"remote": "192.168.31.255", "port": 5678, "proto": "udp"},
+     "reason": "MikroTik MNDP discovery broadcast", "owner": "ahmed",
+     "added": "2026-09-29", "expires": "2026-12-31"}]}
+  ```
+
+  `match.remote` is a required IP or CIDR; `match.port` an optional
+  service port; `match.proto` optional `tcp|udp|any` (default `any`).
+  Unknown keys at the top level, in an entry, or in `match` are
+  REFUSED (a typo must never silently widen a rule — this is why the
+  example file cannot carry a `_comment` key).
+
+- **Load-time refusals** (`load_triage` raises `TriageConfigError`
+  (a `ValueError`) whose message names the entry id and the reason;
+  the CLI validates BEFORE the scorer load and any run-dir
+  allocation — an invalid file prints the reason to stderr and exits
+  2, starting nothing): unknown/missing `version`; missing/empty/
+  duplicate `id`; `kind` not `allow|ioc`; missing/empty `reason`,
+  `owner`, `added` or `expires`; `expires` not an ISO date or earlier
+  than the current UTC date; missing `match.remote` (port-only
+  entries are refused); unparseable IP/CIDR; an `allow` entry with
+  `port == 53` (DNS is never allow-listable — tunnels ride the
+  legitimate resolver); an `allow` network broader than /24 (IPv4)
+  or /64 (IPv6); an `ioc` network broader than /16 (IPv4) or /48
+  (IPv6); any 0.0.0.0/0-style "everything" network; more than 200
+  allow entries. `expires == today` is still valid at load.
+- **Match semantics:** a decision MATCHES an entry when the entry's
+  `remote` network contains EITHER endpoint IP of the decision's
+  `attrs`, AND (no port given OR the decision's SERVICE port equals
+  it — the service side is the lower numeric port, the same identity
+  law as `nids.correlation._pair_identity`, so a request flow and its
+  response match the same entry), AND the protocol matches
+  (`tcp`="6", `udp`="17"; `any` wildcards). Unparseable/placeholder
+  endpoints never match.
+- **The two mechanisms (separate):**
+
+  | Rule | Applies to | Effect | Never |
+  |---|---|---|---|
+  | `allow` | `route == uncertain AND verdict == normal` | `triage_route = confident_normal` | changes an `attack` verdict: an attack on an allow-listed destination writes the `allowlisted_attack` tag and keeps its route — it stays visible and its detector incident still forms |
+  | `ioc` | any scored decision (error/fused-null decisions are skipped) | `triage_route = confident_attack`; an incident forms | mutates the original record |
+
+- **IOC-first precedence:** ioc entries are evaluated before allow
+  entries (known-bad wins); an ioc match on a decision that also
+  matches an allow entry is an ioc conversion.
+- **IOC incident copy:** for an ioc match whose raw verdict is NOT
+  already `attack`, the runtime submits a SHALLOW COPY of the record
+  to the aggregator with `verdict="attack"`, `reason="ioc_match"`,
+  `route="confident_attack"` — the aggregator groups by canonical
+  reason, so an ioc incident (signature `ioc_match`) never merges
+  with a detector incident. For a raw verdict already `attack` no
+  copy is submitted (the detector incident already exists). `rec` is
+  never mutated.
+- **Expiry:** every entry MUST carry a future-dated `expires`. During
+  a run, an entry whose `expires` is before the decision's own
+  wall-clock UTC date is ignored (never applied) and its id is
+  recorded once in `expired_warned`; the first ignore emits ONE
+  loop event `{"type": "triage_entry_expired", "rule_id", …}`.
+- **triage.jsonl record** (one line per CHANGED decision only;
+  unchanged decisions produce no line): `{"type": "triage", "key",
+  "ts", "rule_id", "kind", "raw_route", "raw_verdict",
+  "triage_route", "tag" (only when present), "runtime_version"}`.
+- **Counters and reporting:** per-entry hit counters (a hit = the
+  entry produced a change: conversion, ioc conversion, or
+  allowlisted_attack tag) and the `allowlisted_attack` counter live
+  in `TriageRules`; the final `live_report.json` gains a `"triage"`
+  block `{"enabled": true, "entries", "allow_entries", "ioc_entries",
+  "hits": {id: n}, "allowlisted_attack", "expired_ignored": [ids]}`
+  ONLY when the layer is enabled — disabled runs carry no `triage`
+  key.
+- **Offline validation:** `python3 -m nids.cli triage-sim --triage
+  FILE --runs ROOT [--json]` streams the recorded runs (immediate
+  `run-*` children of ROOT plus a loose root decisions.jsonl),
+  deduplicates flow keys per run (first line wins — old runs contain
+  duplicate emissions), lists runs whose only decisions file is
+  `decisions.jsonl.gz` as skipped, and reports per rule: kind,
+  matched decisions, conversions to confident_normal /
+  confident_attack, allowlisted_attack tags, runs matched; and
+  totals: decisions, uncertain, uncertain+normal, converted counts
+  with their % of uncertain (allow) and of uncertain+normal (ioc).
+  Read-only: it never writes anything. Run triage-sim BEFORE enabling
+  any entry.

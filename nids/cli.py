@@ -52,15 +52,28 @@ Provenance
 #               load and any run-dir allocation (an invalid list
 #               prints the reason to stderr and exits 2, starting
 #               nothing); omitted = the unexpected-DNS-server detector
-#               stays DISABLED (spec 2026-09-28 §5 B3).
+#               stays DISABLED (spec 2026-09-28 §5 B3);
+#           (13) B4 triage (2026-09-28): live/replay gain --triage
+#               FILE — the operator's allow/IOC triage rules
+#               (nids.triage.load_triage), validated BEFORE the scorer
+#               load and any run-dir allocation (an invalid file
+#               prints the reason to stderr and exits 2, starting
+#               nothing; omitted = the layer is DISABLED and every
+#               output stays byte-identical). New OFFLINE subcommand
+#               `triage-sim --triage FILE --runs ROOT [--json]`:
+#               read-only simulation over recorded runs — deduped
+#               decisions per run, per-rule converted counts and
+#               totals with their % of uncertain / uncertain+normal,
+#               runs whose only decisions file is .gz listed as
+#               skipped; writes nothing (spec 2026-09-28 §5 B4).
 
 Usage:
   python3 -m nids.cli replay PCAP [PCAP...] [--eve PATH] [--out DIR]
-                        [--known-resolvers IP[,IP...]]
+                        [--known-resolvers IP[,IP...]] [--triage FILE]
   python3 -m nids.cli live -i IFACE [--pcap-stream FIFO] [--eve PATH]
                         [--out DIR] [--record-features]
                         [--checkpoint-s S]
-                        [--known-resolvers IP[,IP...]]
+                        [--known-resolvers IP[,IP...]] [--triage FILE]
   python3 -m nids.cli status  [--out DIR]
   python3 -m nids.cli doctor  [--out DIR] [--eve PATH]
   python3 -m nids.cli verify
@@ -68,6 +81,7 @@ Usage:
                                [--out DIR] [--tol 0.05]
   python3 -m nids.cli refresh-manifest
   python3 -m nids.cli archive --out ROOT --older-than-days N [--dry-run]
+  python3 -m nids.cli triage-sim --triage FILE --runs ROOT [--json]
 """
 import argparse
 import json
@@ -126,27 +140,50 @@ def _known_resolvers_or_exit(args):
         return 2
 
 
+def _triage_rules_or_exit(args):
+    """B4: load/validate --triage BEFORE anything expensive happens
+    (scorer load, run-dir allocation) — same refusal law as B3. An
+    invalid file (TriageConfigError/OSError/JSON error) prints the
+    reason to stderr and returns 2; omitted = the layer is DISABLED
+    (None flows through and every output stays byte-identical)."""
+    if getattr(args, "triage", None) is None:
+        return None
+    from .triage import load_triage
+    try:
+        return load_triage(args.triage)
+    except (ValueError, OSError) as e:   # TriageConfigError is a ValueError
+        print("nids: invalid --triage: %s" % e, file=sys.stderr)
+        return 2
+
+
 def cmd_replay(args):
-    # B3 (delta 12): validation FIRST — an invalid list must refuse to
-    # start (exit 2) without loading the scorer or littering a run dir
+    # B3/B4 (deltas 12/13): validation FIRST — an invalid list or
+    # triage file must refuse to start (exit 2) without loading the
+    # scorer or littering a run dir
     resolvers = _known_resolvers_or_exit(args)
     if resolvers == 2:
+        return 2
+    triage = _triage_rules_or_exit(args)
+    if triage == 2:
         return 2
     from .alerts import LiveTeacher
     from .runtime import allocate_run_dir, run_replay
     teacher = LiveTeacher(args.eve) if args.eve else None
     out_dir = args.out or str(allocate_run_dir(DEFAULT_OUT, "replay"))
     run_replay(args.pcaps, out_dir, _scorer(), teacher=teacher,
-               known_resolvers=resolvers)
+               known_resolvers=resolvers, triage=triage)
     return 0   # report is on disk; a truthy return here would exit(1)
 
 
 def cmd_live(args):
-    # B3 (delta 12): validation BEFORE the scorer load / run dir, like
-    # cmd_replay — and before the signal handlers, which are only
-    # needed once the (30s) load begins
+    # B3/B4 (deltas 12/13): validation BEFORE the scorer load / run
+    # dir, like cmd_replay — and before the signal handlers, which are
+    # only needed once the (30s) load begins
     resolvers = _known_resolvers_or_exit(args)
     if resolvers == 2:
+        return 2
+    triage = _triage_rules_or_exit(args)
+    if triage == 2:
         return 2
     import signal
     import threading
@@ -179,7 +216,7 @@ def cmd_live(args):
                            capture_err_log=err_log,
                            stop_event=stop,
                            checkpoint_s=args.checkpoint_s,
-                           known_resolvers=resolvers)
+                           known_resolvers=resolvers, triage=triage)
     _finish_pointer(args.out, run_dir, report)
     return 0
 
@@ -244,6 +281,154 @@ def cmd_archive(args):
     return 0 if not result["errors"] else 1
 
 
+def _sim_run_dirs(runs_root):
+    """The sim's run universe: immediate run-* children of ROOT
+    (sorted, for deterministic output) plus ROOT itself when it holds
+    a decisions.jsonl (legacy pre-P0-1 layout)."""
+    root = Path(runs_root)
+    out = []
+    if (root / "decisions.jsonl").is_file():
+        out.append(root)
+    out.extend(p for p in sorted(root.glob("run-*")) if p.is_dir())
+    return out
+
+
+def _wall_date(wall):
+    """A decision's own wall-clock UTC date (B4 expiry law: each
+    decision is judged on the day it was decided, so a replay of old
+    runs behaves exactly like the original run did)."""
+    try:
+        return datetime.fromtimestamp(float(wall),
+                                      timezone.utc).date()
+    except (TypeError, ValueError, OSError, OverflowError):
+        return None
+
+
+def _triage_sim(rules, runs_root):
+    """B4: offline, read-only simulation of a triage file over the
+    recorded runs under ROOT. Streams every decisions.jsonl (constant
+    memory), deduplicates flow keys per run (first line wins — old
+    runs contain duplicate emissions, see spec §4 A1) and applies
+    evaluate exactly as the runtime would. Runs with only
+    decisions.jsonl.gz are listed as skipped, never read. Writes
+    nothing."""
+    per_rule = {e.id: {"kind": e.kind, "matched": 0,
+                       "to_confident_normal": 0,
+                       "to_confident_attack": 0,
+                       "allowlisted_attack": 0, "_runs": set()}
+                for e in rules.entries}
+    totals = {"decisions": 0, "uncertain": 0, "uncertain_normal": 0,
+              "allow_converted": 0, "ioc_converted": 0,
+              "duplicates_suppressed": 0}
+    runs = []
+    skipped = []
+    for run_dir in _sim_run_dirs(runs_root):
+        dec = run_dir / "decisions.jsonl"
+        if not dec.is_file():
+            if (run_dir / "decisions.jsonl.gz").is_file():
+                skipped.append(run_dir.name or str(run_dir))
+            continue
+        name = run_dir.name or str(run_dir)
+        seen = set()
+        n_dec = 0
+        n_dup = 0
+        with open(dec, "r") as fh:
+            for line in fh:
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                k = rec.get("key")
+                if k in seen:            # first emission wins (A1)
+                    n_dup += 1
+                    continue
+                seen.add(k)
+                n_dec += 1
+                route = rec.get("route")
+                verdict = rec.get("verdict")
+                if route == "uncertain":
+                    totals["uncertain"] += 1
+                    if verdict == "normal":
+                        totals["uncertain_normal"] += 1
+                today = _wall_date(rec.get("decision_wall_ts")) \
+                    or rules.load_today
+                res = rules.evaluate(rec, today)
+                if res is None:
+                    continue
+                st = per_rule[res["rule_id"]]
+                st["matched"] += 1
+                st["_runs"].add(name)
+                if res["kind"] == "ioc":
+                    st["to_confident_attack"] += 1
+                    totals["ioc_converted"] += 1
+                elif res.get("tag") == "allowlisted_attack":
+                    st["allowlisted_attack"] += 1
+                elif res["triage_route"] == "confident_normal":
+                    st["to_confident_normal"] += 1
+                    totals["allow_converted"] += 1
+        runs.append({"run": name, "decisions": n_dec,
+                     "duplicates_suppressed": n_dup})
+        totals["decisions"] += n_dec
+        totals["duplicates_suppressed"] += n_dup
+    rules_out = {}
+    for eid, st in per_rule.items():
+        st = dict(st)
+        st["runs"] = sorted(st.pop("_runs"))
+        rules_out[eid] = st
+    n_unc = totals["uncertain"]
+    n_un = totals["uncertain_normal"]
+    totals["allow_pct_of_uncertain"] = (
+        round(totals["allow_converted"] * 100.0 / n_unc, 2)
+        if n_unc else None)
+    totals["ioc_pct_of_uncertain_normal"] = (
+        round(totals["ioc_converted"] * 100.0 / n_un, 2)
+        if n_un else None)
+    return {"runs": runs, "skipped": skipped, "rules": rules_out,
+            "totals": totals}
+
+
+def _print_sim(res):
+    for r in res["runs"]:
+        print("run %s: %d decisions (%d duplicates suppressed)"
+              % (r["run"], r["decisions"], r["duplicates_suppressed"]))
+    for eid, st in res["rules"].items():
+        print("rule %s [%s]:" % (eid, st["kind"]))
+        print("  matched               %d" % st["matched"])
+        print("  -> confident_normal   %d" % st["to_confident_normal"])
+        print("  -> confident_attack   %d" % st["to_confident_attack"])
+        print("  allowlisted_attack    %d" % st["allowlisted_attack"])
+        print("  runs: %s" % (", ".join(st["runs"]) or "-"))
+    t = res["totals"]
+    print("totals:")
+    print("  decisions %d (duplicates suppressed %d)"
+          % (t["decisions"], t["duplicates_suppressed"]))
+    print("  uncertain %d  uncertain+normal %d"
+          % (t["uncertain"], t["uncertain_normal"]))
+    print("  allow converted %d (%s%% of uncertain)"
+          % (t["allow_converted"], t["allow_pct_of_uncertain"]))
+    print("  ioc converted %d (%s%% of uncertain+normal)"
+          % (t["ioc_converted"], t["ioc_pct_of_uncertain_normal"]))
+    if res["skipped"]:
+        print("skipped (decisions.jsonl.gz only): %s"
+              % ", ".join(res["skipped"]))
+
+
+def cmd_triage_sim(args):
+    # B4 (delta 13): the same refusal law as live/replay — an invalid
+    # file prints the reason and exits 2 before any reading starts
+    triage = _triage_rules_or_exit(args)
+    if triage == 2:
+        return 2
+    res = _triage_sim(triage, args.runs)
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        _print_sim(res)
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
         prog="nids", description="V1.9 product CLI (D28 weighted fusion)")
@@ -262,6 +447,11 @@ def main(argv=None):
                          "DNS resolvers (operator list; validated "
                          "before start); omitted = the unexpected-"
                          "DNS-server detector is disabled")
+    rp.add_argument("--triage", default=None,
+                    help="B4: JSON file of allow/IOC triage rules "
+                         "(validated before start; invalid file "
+                         "refuses to start); omitted = the triage "
+                         "layer is disabled")
 
     lv = sub.add_parser("live", help="live mode on an interface")
     lv.add_argument("-i", "--iface", required=True)
@@ -285,6 +475,11 @@ def main(argv=None):
                          "DNS resolvers (operator list; validated "
                          "before start); omitted = the unexpected-"
                          "DNS-server detector is disabled")
+    lv.add_argument("--triage", default=None,
+                    help="B4: JSON file of allow/IOC triage rules "
+                         "(validated before start; invalid file "
+                         "refuses to start); omitted = the triage "
+                         "layer is disabled")
 
     st = sub.add_parser("status", help="last run summary")
     st.add_argument("--out", default=str(DEFAULT_OUT))
@@ -321,12 +516,28 @@ def main(argv=None):
                     help="list what would be archived; write and "
                          "remove nothing")
 
+    ts = sub.add_parser(
+        "triage-sim",
+        help="B4: offline read-only simulation of a triage file over "
+             "recorded runs (never writes anything)")
+    ts.add_argument("--triage", required=True,
+                    help="B4: JSON file of allow/IOC triage rules "
+                         "(validated first; invalid file exits 2)")
+    ts.add_argument("--runs", required=True,
+                    help="runs root: every immediate run-<id> child "
+                         "(and the root itself when it holds "
+                         "decisions.jsonl) is simulated")
+    ts.add_argument("--json", action="store_true",
+                    help="print the report as a JSON object instead "
+                         "of text")
+
     args = ap.parse_args(argv)
     return {"replay": cmd_replay, "live": cmd_live, "status": cmd_status,
             "doctor": cmd_doctor, "verify": cmd_verify,
             "evaluate": cmd_evaluate,
             "refresh-manifest": cmd_refresh_manifest,
-            "archive": cmd_archive}[args.cmd](args)
+            "archive": cmd_archive,
+            "triage-sim": cmd_triage_sim}[args.cmd](args)
 
 
 if __name__ == "__main__":

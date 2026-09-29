@@ -93,6 +93,26 @@ Provenance
 #                correlation.jsonl; with NO list the detector is
 #                DISABLED and every existing output stays
 #                byte-identical (spec 2026-09-28 §5 B3);
+#           (16) B4 triage (2026-09-28): an optional injected
+#                TriageRules (nids.triage, validated by load_triage)
+#                runs AFTER detection in handle_flow — after the
+#                decision line is on disk and the aggregator and
+#                correlation have consumed the record unchanged.
+#                evaluate() may return an allow conversion
+#                (uncertain+normal -> confident_normal), an allowlisted
+#                attack TAG (route untouched), or an ioc match
+#                (confident_attack + a SHALLOW-COPY record with
+#                verdict="attack", reason="ioc_match",
+#                route="confident_attack" submitted to the aggregator
+#                so an incident forms; never submitted twice for an
+#                already-attack verdict). Changed decisions get ONE
+#                line in triage.jsonl; a first-seen expired entry gets
+#                ONE triage_entry_expired loop event;
+#                decisions.jsonl is never rewritten and stays
+#                byte-identical; the live_report.json gains a `triage`
+#                block ONLY when the layer is enabled (with triage=None
+#                every output is byte-identical to delta 15)
+#                (spec 2026-09-28 §5 B4).
 """
 import array
 import json
@@ -390,7 +410,8 @@ class Pipeline:
     queue)."""
 
     def __init__(self, mode, scorer, out_dir, teacher=None,
-                 record_features=False, known_resolvers=None):
+                 record_features=False, known_resolvers=None,
+                 triage=None):
         self.mode = mode
         self.scorer = scorer
         self.teacher = teacher if teacher is not None else _DegradedTeacher()
@@ -399,6 +420,14 @@ class Pipeline:
         self.decisions_path = self.out_dir / "decisions.jsonl"
         self.events_path = self.out_dir / "loop_events.jsonl"
         self.report_path = self.out_dir / "live_report.json"
+        # B4 (delta 16): injected TriageRules (nids.triage) or None.
+        # None = layer disabled: triage.jsonl is never created and the
+        # report carries no `triage` key (byte-identical outputs).
+        self.triage = triage
+        self.triage_path = self.out_dir / "triage.jsonl"
+        # handle_flow runs on the capture AND the sweeper thread: the
+        # rule counters and triage.jsonl appends are serialized here
+        self._triage_lock = threading.Lock()
         # A2 (delta 14): periodic checkpoint of the bounded aggregates —
         # a DIFFERENT file; the final report above keeps its contract
         # (its presence still means the run finished cleanly)
@@ -518,6 +547,60 @@ class Pipeline:
         # Post-detection correlation channel (Step 3, delta 8): consumes
         # EVERY decision (attack + normal + uncertain); additive only.
         self.correlation.submit(rec)
+        # Post-detection triage (B4, delta 16): consumes the SAME
+        # already-emitted record; the decision line above is on disk
+        # and is never altered — triage only writes its own additive
+        # evidence (triage.jsonl / loop events) and, for an ioc match
+        # on a non-attack verdict, submits a SHALLOW COPY to the
+        # aggregator so an incident forms.
+        if self.triage is not None:
+            self._triage_after_detection(rec)
+
+    def _triage_after_detection(self, rec):
+        """B4 (delta 16): apply the injected TriageRules to one
+        already-emitted decision. Never mutates `rec`; never touches
+        decisions.jsonl. One triage.jsonl line per CHANGED decision;
+        one triage_entry_expired loop event per rule id the first time
+        its expiry is hit in this run (event emitted BEFORE the run's
+        first change/ignore it belongs to)."""
+        today = datetime.fromtimestamp(rec["decision_wall_ts"],
+                                       timezone.utc).date()
+        with self._triage_lock:
+            warned_before = set(self.triage.expired_warned)
+            res = self.triage.evaluate(rec, today)
+            newly_expired = sorted(self.triage.expired_warned
+                                   - warned_before)
+            self._write_triage(rec, res)
+        for rule_id in newly_expired:
+            self.sink({"type": "triage_entry_expired",
+                       "rule_id": rule_id,
+                       "runtime_version": RUNTIME_VERSION})
+        if res is not None and res["kind"] == "ioc" \
+                and rec["verdict"] != "attack":
+            # The aggregator groups by canonical reason, so an ioc
+            # incident (signature ioc_match) never merges with a
+            # detector incident for the same pair. The copy is shallow:
+            # nothing downstream mutates the shared attrs dict.
+            copy = dict(rec)
+            copy["verdict"] = "attack"
+            copy["reason"] = "ioc_match"
+            copy["route"] = "confident_attack"
+            self.aggregator.submit(copy)
+
+    def _write_triage(self, rec, res):
+        """One triage.jsonl line per CHANGED decision (caller holds
+        self._triage_lock)."""
+        if res is None:
+            return
+        line = {"type": "triage", "key": rec["key"], "ts": rec["ts"],
+                "rule_id": res["rule_id"], "kind": res["kind"],
+                "raw_route": rec["route"],
+                "raw_verdict": rec["verdict"],
+                "triage_route": res["triage_route"],
+                "runtime_version": RUNTIME_VERSION}
+        if "tag" in res:
+            line["tag"] = res["tag"]
+        jappend(self.triage_path, line)
 
     def _flow_summary(self, data):
         def _pkts_sum(f, b):
@@ -827,6 +910,10 @@ class Pipeline:
                 "d28_fusion.json artifact",
             ],
         }
+        # B4 (delta 16): the `triage` block exists ONLY when the layer
+        # is enabled — disabled runs keep today's exact report keys.
+        if self.triage is not None:
+            report["triage"] = self.triage.summary()
         return report
 
 
@@ -855,13 +942,16 @@ class CheckpointThread(threading.Thread):
             self.pipeline.write_partial(self.started_wall)
 
 
-def run_replay(pcaps, out_dir, scorer, teacher=None, known_resolvers=None):
+def run_replay(pcaps, out_dir, scorer, teacher=None, known_resolvers=None,
+               triage=None):
     """Replay assembly (v13 run_replay; scorer/teacher injected). B3
     (delta 15): known_resolvers feeds the correlation channel's DNS
-    detector (None = disabled)."""
+    detector (None = disabled). B4 (delta 16): triage (a TriageRules
+    or None) runs post-detection; None keeps every output
+    byte-identical and creates no triage.jsonl."""
     from .capture import run_replay_pcaps
     p = Pipeline("replay", scorer, out_dir, teacher=teacher,
-                 known_resolvers=known_resolvers)
+                 known_resolvers=known_resolvers, triage=triage)
     if p.teacher.degraded:
         p.sink({"type": "teacher_warning", "warning": p.teacher.warning})
     p.worker = AuditWorker(p.sink, p.out_dir)
@@ -887,7 +977,8 @@ def run_replay(pcaps, out_dir, scorer, teacher=None, known_resolvers=None):
 def run_live_mode(iface, pcap_stream, out_dir, scorer, eve_path,
                   teacher=None, record_features=False,
                   capture_file=None, capture_err_log=None,
-                  stop_event=None, checkpoint_s=60, known_resolvers=None):
+                  stop_event=None, checkpoint_s=60, known_resolvers=None,
+                  triage=None):
     """Live assembly (v13 run_live_mode; scorer/paths injected). F3:
     capture_file selects the no-drop file-tail producer instead of the
     dumpcap stdout pipe. stop_event (SIGTERM-race fix): when the caller
@@ -899,11 +990,13 @@ def run_live_mode(iface, pcap_stream, out_dir, scorer, eve_path,
     run_live watchdog + loop check it). A2 (delta 14): checkpoint_s > 0
     starts the partial-report daemon thread with the run (interval in
     seconds; 0 = off); it is stopped and joined BEFORE run_common_tail,
-    so the final report never races a partial write."""
+    so the final report never races a partial write. B4 (delta 16):
+    triage (a TriageRules or None) runs post-detection; None keeps
+    every output byte-identical and creates no triage.jsonl."""
     from .capture import run_live
     p = Pipeline("live", scorer, out_dir, teacher=teacher,
                  record_features=record_features,
-                 known_resolvers=known_resolvers)
+                 known_resolvers=known_resolvers, triage=triage)
     if p.teacher.degraded:
         p.sink({"type": "teacher_warning", "warning": p.teacher.warning})
         print(f"WARNING: {p.teacher.warning}")
