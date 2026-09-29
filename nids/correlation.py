@@ -54,9 +54,24 @@ Provenance
 #           (dnscat2, default settings). Strictly additive B2: the
 #           incident "beacon_event_ids" key appears ONLY on a match —
 #           beacon-less incident lines are byte-identical.
+#           2026-09-28 V1.10 B3: additive DnsServerCorrelator beside
+#           the sweep/beacon correlators — DNS traffic whose SERVICE
+#           port is 53 (tcp/udp, same lower-port identity law as B1)
+#           toward a server OUTSIDE the operator-configured known-
+#           resolver list emits dns_unexpected_server records (DNS-
+#           ids) per (client_ip, server_ip) pair: ONE on first sight,
+#           then at most once per 900 s of event time (each record
+#           carrying exactly the flows since the previous emit), plus
+#           ONE end-of-run flush of the pending window, so every
+#           qualifying flow is counted in exactly one record. With NO
+#           configured list the detector is DISABLED (it must never
+#           guess what normal is). No verdict, route, incident join,
+#           or decisions.jsonl line is touched: the records go to
+#           correlation.jsonl and their own counter only.
 #           Spec: docs/superpowers/specs/2026-09-28-v110-hardening-and-triage-design.md
 """
 import heapq
+import ipaddress
 import json
 import statistics
 import threading
@@ -90,6 +105,32 @@ BEACON_MAX_SD = 0.005      # B1: max population sd of fused inside the band
 BEACON_WINDOW = 64         # B1: (ts, fused, key) samples kept per pair
 BEACON_COOLDOWN_S = 900.0  # B1: per-pair event-time re-fire cooldown
 MAX_BEACON_PAIRS = 20000   # B1: global pair-table cap (evict oldest touch)
+DNS_UNEXPECTED_COOLDOWN_S = 900.0  # B3: per-pair event-time re-fire
+                                   # cooldown (count window between emits)
+
+
+def parse_known_resolvers(values):
+    """Validate/normalize the operator-supplied resolver list (B3).
+    Accepts an iterable of strings, each possibly a comma-separated
+    list; whitespace is stripped; every entry must parse with
+    ipaddress.ip_address (ValueError NAMING the bad value) and is
+    normalized to its canonical string form. Empty input -> an empty
+    frozenset (the detector stays disabled — it never guesses what
+    normal is)."""
+    out = set()
+    if values is None:
+        return frozenset()
+    for v in values:
+        for part in str(v).split(","):
+            part = part.strip()
+            if not part:
+                continue
+            try:
+                out.add(str(ipaddress.ip_address(part)))
+            except ValueError:
+                raise ValueError(
+                    "invalid known resolver IP: %r" % part) from None
+    return frozenset(out)
 
 
 class _SweepKey:
@@ -357,6 +398,30 @@ class SweepCorrelator:
         self._due = []
 
 
+def _pair_identity(attrs, proto):
+    """Module-level pair identity (client_ip, server_ip, service_port,
+    protocol) shared by the beacon (B1) and DNS (B3) correlators: the
+    service side is the endpoint with the LOWER numeric port (tie or
+    non-numeric port => dst), so a request flow and its response merge
+    into ONE pair. None for placeholder ports (mirrors the sweep
+    placeholder law: missing attrs are not peers and never count)."""
+    src = str(attrs.get("src_ip"))
+    dst = str(attrs.get("dst_ip"))
+    sport = str(attrs.get("src_port"))
+    dport = str(attrs.get("dst_port"))
+    if sport in ("", "None") or dport in ("", "None"):
+        return None
+    try:
+        ps = int(sport)
+        pd = int(dport)
+    except ValueError:
+        return (src, dst, dport, proto)   # non-numeric => dst serves
+    if ps < pd:                           # src holds the lower port
+        return (dst, src, sport, proto)
+    return (src, dst, dport, proto)       # tie or dst lower: dst
+                                          # is the service side
+
+
 class _BeaconPair:
     """One tracked pair's beacon state (B1). Event-time only: a
     bounded ring of the last BEACON_WINDOW (ts, fused, key) samples,
@@ -406,23 +471,9 @@ class BeaconCorrelator:
     @staticmethod
     def _identity(attrs, proto):
         """Pair identity (client_ip, server_ip, service_port,
-        protocol) — or None for placeholder ports (mirrors the sweep
-        placeholder law: missing attrs are not peers and never count)."""
-        src = str(attrs.get("src_ip"))
-        dst = str(attrs.get("dst_ip"))
-        sport = str(attrs.get("src_port"))
-        dport = str(attrs.get("dst_port"))
-        if sport in ("", "None") or dport in ("", "None"):
-            return None
-        try:
-            ps = int(sport)
-            pd = int(dport)
-        except ValueError:
-            return (src, dst, dport, proto)   # non-numeric => dst serves
-        if ps < pd:                           # src holds the lower port
-            return (dst, src, sport, proto)
-        return (src, dst, dport, proto)       # tie or dst lower: dst
-                                              # is the service side
+        protocol) — or None for placeholder ports. The law lives in
+        the module-level _pair_identity (shared with B3)."""
+        return _pair_identity(attrs, proto)
 
     def submit(self, rec, emit):
         ts = parse_ts(rec.get("ts"), fallback=rec.get("decision_wall_ts"))
@@ -510,6 +561,188 @@ class BeaconCorrelator:
         }
 
 
+class _DnsPair:
+    """One tracked pair's B3 state. Event-time only: the COUNTS SINCE
+    THE PREVIOUS EMIT (n, first/last ts, first MAX_KEYS_EVIDENCE
+    decision keys, the window's protocol token), the emit watermark
+    (the cooldown anchor), and a persistent GC stamp. No verdict/score
+    state: this channel never decides."""
+    __slots__ = ("pairid", "protocol", "n", "first_ts", "last_ts",
+                 "last_emit_ts", "last_flow_ts", "keys")
+
+    def __init__(self, pairid):
+        self.pairid = pairid       # (client_ip, server_ip)
+        self.protocol = None       # window's first qualifying flow
+        self.n = 0                 # flows since the previous emit
+        self.first_ts = None       # window min ts
+        self.last_ts = None        # window max ts (record evidence)
+        self.last_emit_ts = None   # event time of the last emitted fire
+        self.last_flow_ts = None   # max ts EVER observed (GC stamp —
+                                   # survives the emit reset, like the
+                                   # beacon pair's last_ts)
+        self.keys = []             # first MAX_KEYS_EVIDENCE, arrival
+
+
+class DnsServerCorrelator:
+    """B3 (V1.10) — unexpected-DNS-server channel. Consumes EVERY
+    decision record and qualifies a decision when its SERVICE port is
+    53 (same lower-port identity law as B1, so a request flow and its
+    response merge into ONE (client_ip, server_ip) pair) and its
+    protocol token is "6" or "17". Exclusions: the server is a
+    CONFIGURED known resolver (the operator's list — never guessed),
+    either endpoint is loopback, or the server is multicast; records
+    with an unparseable ts, placeholder ports or unparseable IPs are
+    ignored (mDNS never qualifies — :5353 is not :53). A qualifying
+    pair emits ONE dns_unexpected_server record when FIRST seen, then
+    at most once per DNS_UNEXPECTED_COOLDOWN_S of event time — each
+    emit carrying exactly the flows since the previous emit — plus one
+    END-OF-RUN flush of the pending window (drain), so every
+    qualifying flow is counted in exactly one record. DISABLED unless
+    the caller passes a non-empty known_resolvers frozenset (validated
+    by parse_known_resolvers): the detector must never guess what
+    normal is. Additive only: never touches verdicts, routes, incident
+    joins, or decisions.jsonl. Bounded memory: OrderedDict pair table
+    capped at MAX_BEACON_PAIRS (evicts least-recently-touched); GC on
+    the channel's existing GC beat drops pairs idle beyond
+    GC_HORIZON_S; a pair whose next flow arrives > GC_HORIZON_S after
+    its last starts a FRESH episode (same episode law as the beacon
+    correlator — a collected pair behaves exactly as an uncollected
+    one). O(1) per submit."""
+
+    def __init__(self, known_resolvers=None, runtime_version="V1.9"):
+        self.runtime_version = str(runtime_version)
+        self._known = frozenset(known_resolvers or ())
+        self.enabled = bool(self._known)
+        self.resolver_list = sorted(self._known)   # record/params form
+        self._pairs = OrderedDict()  # pid -> _DnsPair, last-touch
+                                     # order (cap evicts the front)
+        self._seq = 0
+        self._max_ts = None          # max submit ts ever seen: the GC
+                                     # clock ONLY (same law as sweep)
+
+    def submit(self, rec, emit):
+        if not self.enabled:
+            return
+        ts = parse_ts(rec.get("ts"), fallback=rec.get("decision_wall_ts"))
+        if ts is None:
+            return
+        a = rec.get("attrs") or {}
+        proto = canonical_token(a.get("protocol", ""))
+        if proto not in ("6", "17"):
+            return
+        ident = _pair_identity(a, proto)
+        if ident is None or ident[2] != "53":
+            return                  # not :53 service traffic
+        try:
+            cip = ipaddress.ip_address(ident[0])
+            sip = ipaddress.ip_address(ident[1])
+        except ValueError:
+            return                  # unparseable IPs are ignored
+        if str(sip) in self._known:
+            return                  # configured resolver: expected
+        if sip.is_multicast or cip.is_loopback or sip.is_loopback:
+            return                  # loopback/multicast: outside the rule
+        # Event-time GC clock (same law as sweep/beacon): advanced by
+        # every qualifying decision, read by gc() ONLY.
+        self._max_ts = ts if self._max_ts is None else max(self._max_ts,
+                                                           ts)
+        key = rec.get("key")
+        pid = (ident[0], ident[1])
+        dp = self._pairs.get(pid)
+        if dp is None:
+            # Global cap first: a NEW pair beyond MAX_BEACON_PAIRS
+            # evicts the least-recently-touched pair (front).
+            if len(self._pairs) >= MAX_BEACON_PAIRS:
+                _, evicted = self._pairs.popitem(last=False)
+                self._flush(evicted, emit)   # never lose pending flows
+            dp = self._pairs[pid] = _DnsPair(pid)
+        elif dp.last_flow_ts is not None \
+                and ts - dp.last_flow_ts > GC_HORIZON_S:
+            # A pair silent for longer than the GC horizon starts a NEW
+            # episode — exactly what a GC eviction would have done, so
+            # whether the GC beat collected it changes nothing. Its
+            # pending window is flushed first (as the GC would).
+            self._flush(dp, emit)
+            dp = self._pairs[pid] = _DnsPair(pid)
+        self._pairs.move_to_end(pid)   # last-touch order for the cap
+        if dp.n == 0:                  # fresh window anchors the token
+            dp.protocol = proto
+        dp.n += 1
+        if dp.first_ts is None or ts < dp.first_ts:
+            dp.first_ts = ts
+        if dp.last_ts is None or ts > dp.last_ts:
+            dp.last_ts = ts
+        if dp.last_flow_ts is None or ts > dp.last_flow_ts:
+            dp.last_flow_ts = ts
+        if key is not None and len(dp.keys) < MAX_KEYS_EVIDENCE:
+            dp.keys.append(key)
+        if dp.last_emit_ts is not None \
+                and ts - dp.last_emit_ts < DNS_UNEXPECTED_COOLDOWN_S:
+            return
+        dp.last_emit_ts = ts           # event time; wall clock never
+        emit(self._record(dp))
+        dp.n = 0                       # the record carried this window;
+        dp.first_ts = None             # counting restarts after it
+        dp.last_ts = None
+        dp.keys = []
+
+    def gc(self, emit):
+        """Event-time GC of stale pairs (memory bound only — never a
+        detection input), run by the channel on the SAME GC beat as
+        the sweep table GC and the beacon/join-list prunes: a pair
+        whose last activity is older than GC_HORIZON_S behind the GC
+        clock would be reset by submit() on its next flow anyway (gap
+        > GC_HORIZON_S starts a new episode — the cooldown is shorter
+        than the horizon), so dropping it changes which records exist
+        only by flushing its pending window now instead of on its next
+        flow or at end of run — every flow is still counted once.
+        The cap bounds the table even between beats."""
+        if self._max_ts is None:
+            return
+        horizon = self._max_ts - GC_HORIZON_S
+        dead = [pid for pid, dp in self._pairs.items()
+                if dp.last_flow_ts is not None
+                and dp.last_flow_ts < horizon]
+        for pid in dead:
+            self._flush(self._pairs.pop(pid), emit)
+
+    def _flush(self, dp, emit):
+        """Emit a pair's PENDING (unemitted) window, if any, and clear
+        it. Called before a pair's state is dropped or reset, so no
+        qualifying flow is ever lost (count conservation)."""
+        if dp.n > 0:
+            emit(self._record(dp))
+            dp.n = 0
+            dp.first_ts = None
+            dp.last_ts = None
+            dp.keys = []
+
+    def drain(self, emit):
+        """End-of-run flush (end_of_run semantics, mirroring the sweep
+        correlator's drain): every pair with a PENDING (unemitted)
+        window emits one final record, so counts conserve across the
+        run — every qualifying flow lands in exactly one record.
+        Idempotent: windows are cleared on emit."""
+        for dp in self._pairs.values():
+            self._flush(dp, emit)
+
+    def _record(self, dp):
+        self._seq += 1
+        return {
+            "type": "dns_unexpected_server",
+            "event_id": "DNS-%06d" % self._seq,
+            "client_ip": dp.pairid[0],
+            "server_ip": dp.pairid[1],
+            "protocol": dp.protocol,
+            "n": dp.n,
+            "first_ts": dp.first_ts,
+            "last_ts": dp.last_ts,
+            "decision_keys": list(dp.keys),
+            "known_resolvers": self.resolver_list,
+            "runtime_version": self.runtime_version,
+        }
+
+
 class CorrelationChannel:
     """Owns correlation.jsonl, the COR-/TAG- id sequences, and a
     threading.Lock around file appends (spec section 3). Sweep submits
@@ -520,7 +753,8 @@ class CorrelationChannel:
     aggregator). Event-driven and event-time: no sweeper thread,
     byte-deterministic replay."""
 
-    def __init__(self, path, runtime_version="V1.9"):
+    def __init__(self, path, runtime_version="V1.9",
+                 known_resolvers=None):
         self.path = Path(path)
         self.runtime_version = str(runtime_version)
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -532,10 +766,14 @@ class CorrelationChannel:
         self._lock = threading.Lock()
         self._corr = SweepCorrelator(runtime_version)
         self._beacon = BeaconCorrelator(runtime_version)  # B1 (V1.10)
+        # B3 (V1.10): the frozenset is caller-validated
+        # (parse_known_resolvers); empty/None disables the detector
+        self._dns = DnsServerCorrelator(known_resolvers, runtime_version)
         self._tag_seq = 0
         self._n_events = 0
         self._n_beacons = 0
         self._n_tags = 0
+        self._n_dns_unexpected = 0
         self._events = []          # emitted sweep events (enrich joins)
         self._beacon_events = []   # emitted beacon events (B2 joins)
         self._bg = {}              # group_key -> {"last_seens","first_seen"}
@@ -553,6 +791,9 @@ class CorrelationChannel:
             # contents define sweep_event_ids of existing incidents
             # (those must stay byte-identical).
             self._beacon.submit(rec, self._emit_beacon_locked)
+            # B3: same stream, own counter, NO join list (no incident
+            # join for this record type — contract section 7.3).
+            self._dns.submit(rec, self._emit_dns_locked)
             if gc_ran:
                 # GC pass ran: shrink the in-memory enrich join lists
                 # on the same beat. Events whose last_ts is older than
@@ -567,6 +808,7 @@ class CorrelationChannel:
                 self._beacon_events = [e for e in self._beacon_events
                                        if e["last_ts"] >= cut]
                 self._beacon.gc()
+                self._dns.gc(self._emit_dns_locked)
 
     def _emit_locked(self, event):
         self._append_locked(event)
@@ -577,6 +819,10 @@ class CorrelationChannel:
         self._append_locked(event)
         self._beacon_events.append(event)
         self._n_beacons += 1
+
+    def _emit_dns_locked(self, event):
+        self._append_locked(event)
+        self._n_dns_unexpected += 1
 
     def _append_locked(self, obj):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -650,17 +896,19 @@ class CorrelationChannel:
             return {"correlation": corr}
 
     def stop_flush(self):
-        """Idempotent: drain armed sweeps (end_of_run), stop accepting,
-        return the live_report summary block (spec section 6). Beacons
-        drain nothing (they fire at submit time only) — the counter is
-        final once submits stop."""
+        """Idempotent: drain armed sweeps and pending B3 pair windows
+        (end_of_run), stop accepting, return the live_report summary
+        block (spec section 6). Beacons drain nothing (they fire at
+        submit time only) — the counter is final once submits stop."""
         with self._lock:
             if not self._stopped:
                 self._corr.drain(self._emit_locked)
+                self._dns.drain(self._emit_dns_locked)   # B3: pending
                 self._stopped = True
             return {"sweep_events": self._n_events,
                     "background_tags": self._n_tags,
                     "beacon_events": self._n_beacons,
+                    "dns_unexpected_events": self._n_dns_unexpected,
                     "params": {"T_V_s": T_V_S, "T_H_s": T_H_S,
                                "K_V": K_V, "K_H": K_H,
                                "N_BG": N_BG, "W_BG_s": W_BG_S,
@@ -671,4 +919,10 @@ class CorrelationChannel:
                                    "BAND_HI": BEACON_BAND_HI,
                                    "MAX_SD": BEACON_MAX_SD,
                                    "WINDOW": BEACON_WINDOW,
-                                   "COOLDOWN_S": BEACON_COOLDOWN_S}}}
+                                   "COOLDOWN_S": BEACON_COOLDOWN_S},
+                               "dns_unexpected": {
+                                   "enabled": self._dns.enabled,
+                                   "known_resolvers":
+                                       self._dns.resolver_list,
+                                   "COOLDOWN_S":
+                                       DNS_UNEXPECTED_COOLDOWN_S}}}

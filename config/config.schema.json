@@ -59,6 +59,18 @@
         "path": {"type": "string"}
       },
       "required": ["kind"]
+    },
+    "known_resolvers": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "anyOf": [
+          {"format": "ipv4"},
+          {"format": "ipv6"}
+        ]
+      },
+      "default": [],
+      "description": "operational list of legitimate DNS resolvers for the B3 detector; empty = detector disabled"
     }
   },
   "additionalProperties": false,

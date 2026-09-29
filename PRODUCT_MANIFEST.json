@@ -61,7 +61,7 @@
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
       "product/v1.9/nids/runtime.py": {
-        "sha256": "ee37f854e26860c45d037cdce520c0631739bc171bf3addee2c6b85777d673d6",
+        "sha256": "c455a4bb43a2783c60d84a24f3a194aeddca906111badb8741803131ee31c5d9",
         "state": "extracted",
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
@@ -76,7 +76,7 @@
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
       "product/v1.9/nids/cli.py": {
-        "sha256": "742cedf52502f1cedf9f139b53c1fbeafc4f3bf2af33791c2a510ac78742428d",
+        "sha256": "2f22280912f517ee1b4be4c208dc28de61b866fafd99751b541286dec19fb5e3",
         "state": "extracted",
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
@@ -91,7 +91,7 @@
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
       "product/v1.9/nids/correlation.py": {
-        "sha256": "6c46de47ee48b538649ccf1cd1a083f4de4b3122ddcaee0e02f840d00a6ca0af",
+        "sha256": "4e43140382915d91b6f98469c1fe0a3140701870331920ccc87e023340c705b3",
         "state": "extracted",
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
@@ -106,7 +106,7 @@
   "config_schema": {
     "version": "v1",
     "path": "config/config.schema.json",
-    "sha256": "d921b10a570c4a5b5ca901967e182319370ca3a431fc2dd08758c134f45493f9",
+    "sha256": "9e18380b485669170f1eccf62c83a0ba170033f3ed229cd07c5eac13dc6c8e04",
     "operational_keys_only": true,
     "forbidden_categories_rejected": true
   },

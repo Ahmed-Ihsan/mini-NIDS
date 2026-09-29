@@ -84,6 +84,15 @@ Provenance
 #                the partial file is evidence (P0-1) and is never
 #                deleted; status() surfaces it while no final report
 #                exists; never consulted by any gate;
+#           (15) B3 known resolvers (2026-09-28): the optional
+#                operator-supplied known_resolvers list flows through
+#                run_replay/run_live_mode into the CorrelationChannel's
+#                additive DnsServerCorrelator (nids.correlation) — DNS
+#                :53 traffic toward a resolver OUTSIDE the list is
+#                reported as dns_unexpected_server records in
+#                correlation.jsonl; with NO list the detector is
+#                DISABLED and every existing output stays
+#                byte-identical (spec 2026-09-28 §5 B3);
 """
 import array
 import json
@@ -381,7 +390,7 @@ class Pipeline:
     queue)."""
 
     def __init__(self, mode, scorer, out_dir, teacher=None,
-                 record_features=False):
+                 record_features=False, known_resolvers=None):
         self.mode = mode
         self.scorer = scorer
         self.teacher = teacher if teacher is not None else _DegradedTeacher()
@@ -426,7 +435,8 @@ class Pipeline:
         self._lock = threading.Lock()
         self.correlation = CorrelationChannel(
             self.out_dir / "correlation.jsonl",
-            runtime_version=RUNTIME_VERSION)
+            runtime_version=RUNTIME_VERSION,
+            known_resolvers=known_resolvers)   # B3 (delta 15): None/disabled
         self.aggregator = AlertAggregator(
             self.out_dir / "incidents.jsonl",
             runtime_version=RUNTIME_VERSION,
@@ -845,10 +855,13 @@ class CheckpointThread(threading.Thread):
             self.pipeline.write_partial(self.started_wall)
 
 
-def run_replay(pcaps, out_dir, scorer, teacher=None):
-    """Replay assembly (v13 run_replay; scorer/teacher injected)."""
+def run_replay(pcaps, out_dir, scorer, teacher=None, known_resolvers=None):
+    """Replay assembly (v13 run_replay; scorer/teacher injected). B3
+    (delta 15): known_resolvers feeds the correlation channel's DNS
+    detector (None = disabled)."""
     from .capture import run_replay_pcaps
-    p = Pipeline("replay", scorer, out_dir, teacher=teacher)
+    p = Pipeline("replay", scorer, out_dir, teacher=teacher,
+                 known_resolvers=known_resolvers)
     if p.teacher.degraded:
         p.sink({"type": "teacher_warning", "warning": p.teacher.warning})
     p.worker = AuditWorker(p.sink, p.out_dir)
@@ -874,7 +887,7 @@ def run_replay(pcaps, out_dir, scorer, teacher=None):
 def run_live_mode(iface, pcap_stream, out_dir, scorer, eve_path,
                   teacher=None, record_features=False,
                   capture_file=None, capture_err_log=None,
-                  stop_event=None, checkpoint_s=60):
+                  stop_event=None, checkpoint_s=60, known_resolvers=None):
     """Live assembly (v13 run_live_mode; scorer/paths injected). F3:
     capture_file selects the no-drop file-tail producer instead of the
     dumpcap stdout pipe. stop_event (SIGTERM-race fix): when the caller
@@ -889,7 +902,8 @@ def run_live_mode(iface, pcap_stream, out_dir, scorer, eve_path,
     so the final report never races a partial write."""
     from .capture import run_live
     p = Pipeline("live", scorer, out_dir, teacher=teacher,
-                 record_features=record_features)
+                 record_features=record_features,
+                 known_resolvers=known_resolvers)
     if p.teacher.degraded:
         p.sink({"type": "teacher_warning", "warning": p.teacher.warning})
         print(f"WARNING: {p.teacher.warning}")

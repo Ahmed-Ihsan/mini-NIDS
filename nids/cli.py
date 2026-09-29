@@ -45,13 +45,22 @@ Provenance
 #               plain file is removed only after its .gz verifies
 #               byte-for-byte (streaming sha256, constant memory);
 #               --dry-run lists sizes and writes nothing (spec
-#               2026-09-28 §4 A4).
+#               2026-09-28 §4 A4);
+#           (12) B3 known resolvers (2026-09-28): live/replay gain
+#               --known-resolvers IP[,IP...] — the operator's list of
+#               legitimate DNS resolvers; validated BEFORE the scorer
+#               load and any run-dir allocation (an invalid list
+#               prints the reason to stderr and exits 2, starting
+#               nothing); omitted = the unexpected-DNS-server detector
+#               stays DISABLED (spec 2026-09-28 §5 B3).
 
 Usage:
   python3 -m nids.cli replay PCAP [PCAP...] [--eve PATH] [--out DIR]
+                        [--known-resolvers IP[,IP...]]
   python3 -m nids.cli live -i IFACE [--pcap-stream FIFO] [--eve PATH]
                         [--out DIR] [--record-features]
                         [--checkpoint-s S]
+                        [--known-resolvers IP[,IP...]]
   python3 -m nids.cli status  [--out DIR]
   python3 -m nids.cli doctor  [--out DIR] [--eve PATH]
   python3 -m nids.cli verify
@@ -101,16 +110,44 @@ def _finish_pointer(runs_root, run_dir, report):
         pass
 
 
+def _known_resolvers_or_exit(args):
+    """B3: parse/validate --known-resolvers BEFORE anything expensive
+    happens (scorer load, run-dir allocation). Returns the validated
+    frozenset, or None when the option was not given; on an invalid
+    value prints the reason to stderr and returns 2 (the caller
+    returns it unchanged)."""
+    if getattr(args, "known_resolvers", None) is None:
+        return None
+    from .correlation import parse_known_resolvers
+    try:
+        return parse_known_resolvers([args.known_resolvers])
+    except ValueError as e:
+        print("nids: invalid --known-resolvers: %s" % e, file=sys.stderr)
+        return 2
+
+
 def cmd_replay(args):
+    # B3 (delta 12): validation FIRST — an invalid list must refuse to
+    # start (exit 2) without loading the scorer or littering a run dir
+    resolvers = _known_resolvers_or_exit(args)
+    if resolvers == 2:
+        return 2
     from .alerts import LiveTeacher
     from .runtime import allocate_run_dir, run_replay
     teacher = LiveTeacher(args.eve) if args.eve else None
     out_dir = args.out or str(allocate_run_dir(DEFAULT_OUT, "replay"))
-    run_replay(args.pcaps, out_dir, _scorer(), teacher=teacher)
+    run_replay(args.pcaps, out_dir, _scorer(), teacher=teacher,
+               known_resolvers=resolvers)
     return 0   # report is on disk; a truthy return here would exit(1)
 
 
 def cmd_live(args):
+    # B3 (delta 12): validation BEFORE the scorer load / run dir, like
+    # cmd_replay — and before the signal handlers, which are only
+    # needed once the (30s) load begins
+    resolvers = _known_resolvers_or_exit(args)
+    if resolvers == 2:
+        return 2
     import signal
     import threading
     from .alerts import LiveTeacher
@@ -141,7 +178,8 @@ def cmd_live(args):
                            capture_file=args.capture_file,
                            capture_err_log=err_log,
                            stop_event=stop,
-                           checkpoint_s=args.checkpoint_s)
+                           checkpoint_s=args.checkpoint_s,
+                           known_resolvers=resolvers)
     _finish_pointer(args.out, run_dir, report)
     return 0
 
@@ -219,6 +257,11 @@ def main(argv=None):
     rp.add_argument("--out", default=None,
                     help="exact output directory (default: a fresh "
                          "run-<id> dir under %s)" % DEFAULT_OUT)
+    rp.add_argument("--known-resolvers", default=None,
+                    help="B3: comma-separated IPs of the legitimate "
+                         "DNS resolvers (operator list; validated "
+                         "before start); omitted = the unexpected-"
+                         "DNS-server detector is disabled")
 
     lv = sub.add_parser("live", help="live mode on an interface")
     lv.add_argument("-i", "--iface", required=True)
@@ -237,6 +280,11 @@ def main(argv=None):
                     help="A2: seconds between atomic live_report."
                          "partial.json checkpoints (default 60; "
                          "0 disables)")
+    lv.add_argument("--known-resolvers", default=None,
+                    help="B3: comma-separated IPs of the legitimate "
+                         "DNS resolvers (operator list; validated "
+                         "before start); omitted = the unexpected-"
+                         "DNS-server detector is disabled")
 
     st = sub.add_parser("status", help="last run summary")
     st.add_argument("--out", default=str(DEFAULT_OUT))

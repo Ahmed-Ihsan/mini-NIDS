@@ -388,7 +388,75 @@ score STABILITY separates it cleanly from benign pairs.
   `background_tag` audit trail are byte-identical to section 7.
   Consumers (triage, analyst queue) treat an ABSENT
   `beacon_event_ids` as no-beacon and
-  `background_suspect == true AND beacon_event_ids != []` as NOT
-  background. `live_report.json`'s `correlation` block gains
-  `beacon_events` (fired count) and `params.beacon` (the constants
-  above).
+   `background_suspect == true AND beacon_event_ids != []` as NOT
+   background. `live_report.json`'s `correlation` block gains
+   `beacon_events` (fired count) and `params.beacon` (the constants
+   above).
+
+### 7.3 dns_unexpected_server record (V1.10)
+
+Additive post-detection channel beside the sweep/beacon correlators
+(spec: `docs/superpowers/specs/2026-09-28-v110-hardening-and-triage-design.md`
+section 5 B3). Motivation (measured): the dnscat2 lab host
+(192.168.118.111) tunneled data by sending DNS (port 53) directly to
+another internal host (192.168.118.116) that is not a legitimate
+resolver — 13,814 Suricata dns events, 0 alerts, and no
+infrastructure rule to notice the resolver itself was wrong.
+
+- **Disabled unless configured (binding):** the detector runs ONLY
+  with a non-empty operator-supplied resolver list
+  (`--known-resolvers IP[,IP…]` on `live`/`replay`; the operational
+  `config` schema carries the same `known_resolvers` list). With no
+  list it is DISABLED — it must never guess what normal is — and
+  every existing output stays byte-identical.
+- **Operator obligation:** the list must contain EVERY legitimate
+  resolver of each monitored network. A client querying any unlisted
+  resolver is reported, so an incomplete list is loud by design (the
+  environment's real resolver, the router, and any public resolvers in
+  use must all be listed).
+- Qualification: a decision whose SERVICE port is 53 (tcp or udp;
+  same lower-numeric-port identity law as `beacon_pair`, so a request
+  flow `A:p → B:53` and its response `B:53 → A:p` are ONE
+  (client_ip, server_ip) pair) and whose protocol token is `6` or
+  `17`. Exclusions: the server is in the configured set; either
+  endpoint is loopback (127.0.0.0/8, ::1); the server is multicast
+  (mDNS never qualifies — :5353 is never :53); decisions with an
+  unparseable ts, placeholder ports, or unparseable IPs are ignored.
+- Record fields: `type` (`dns_unexpected_server`), `event_id`
+  (`DNS-%06d`, own sequence), `client_ip`, `server_ip`, `protocol`,
+  `n` (flows SINCE THE PREVIOUS EMIT for this pair; the first emit
+  carries 1), `first_ts` / `last_ts` (event-time epoch floats of that
+  window), `decision_keys` (first 256 of the window, arrival order),
+  `known_resolvers` (the sorted configured list — evidence of what
+  "expected" meant), `runtime_version`.
+- Emission law: ONE record when the pair is FIRST seen, then at most
+  once per `DNS_UNEXPECTED_COOLDOWN_S (900 s)` of event time — each
+  emit firing on a later flow once the cooldown has elapsed and
+  carrying exactly the flows since the previous emit — plus ONE
+  end-of-run flush of the pending window (`stop_flush` drain,
+  end_of_run semantics like the sweep correlator). Every qualifying
+  flow is therefore counted in exactly one record: whenever a pair's
+  state is dropped or reset (new episode after a gap, GC, cap
+  eviction) its pending window is flushed as a record first. Consumers
+  must not count events as distinct incidents.
+- Bounded memory: pair table (`OrderedDict` keyed `(client_ip,
+  server_ip)`) capped at `MAX_BEACON_PAIRS = 20000`, evicting the
+  least-recently-touched pair; pair-table GC drops pairs idle beyond
+  `GC_HORIZON_S` on the channel's existing GC beat; a pair whose next
+  flow arrives more than `GC_HORIZON_S` after its last starts a NEW
+  episode (fresh window, no cooldown anchor — same episode law as
+  `beacon_pair`). GC and cap eviction flush the dropped pair's pending
+  window, so they change only WHEN that record is written (earlier
+  than the next flow or end of run), never which flows are counted.
+- **Never** changes a verdict, route, incident tagger rule, incident
+  join (`sweep_event_ids` / `beacon_event_ids`), or any
+  decisions.jsonl line: purely additive to `correlation.jsonl` (which
+  carries this fourth record type under a V1.10 runtime) and the
+  `live_report.json` `correlation` block (`dns_unexpected_events`
+  counter; `params.dns_unexpected` = `{enabled, known_resolvers,
+  COOLDOWN_S}`).
+- Startup validation: `parse_known_resolvers` (nids.correlation)
+  normalizes every entry to its canonical IP form and REFUSES invalid
+  values (`ValueError` naming the bad value); the CLI validates
+  BEFORE the scorer load and any run-dir allocation — an invalid list
+  prints the reason to stderr and exits 2, starting nothing.
