@@ -1,0 +1,29 @@
+{
+  "tol_s": 2.0,
+  "attacks": [
+    {
+      "name": "portscan-nmap",
+      "pcap": "tests/fixtures/lab_attacks/portscan.pcap",
+      "attack_type": "port_scan",
+      "attacker_ip": "192.168.1.50",
+      "start": "2026-09-29 14:00:00",
+      "end": "2026-09-29 14:03:00",
+      "mitre": "T1046"
+    },
+    {
+      "name": "dns-tunnel-dnscat2",
+      "pcap": "tests/fixtures/lab_attacks/dnscat2.pcap",
+      "attack_type": "dns_tunnel",
+      "attacker_ip": "192.168.1.50",
+      "start": "2026-09-29 14:10:00",
+      "end": "2026-09-29 14:40:00",
+      "mitre": "T1071.004"
+    }
+  ],
+  "baselines": [
+    {
+      "name": "clean-browsing",
+      "pcap": "tests/fixtures/lab_attacks/clean.pcap"
+    }
+  ]
+}

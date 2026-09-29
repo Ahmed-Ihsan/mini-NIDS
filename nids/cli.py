@@ -80,6 +80,20 @@ Provenance
 #               --out resolves the active run through latest.json;
 #               exit 2 when the run has no decisions file; NEVER
 #               writes anything (spec 2026-09-28 §5 B5).
+#           (15) lab-eval (2026-09-30): new OFFLINE audit subcommand
+#               `lab-eval --labels FILE [--out DIR] [--tol S] [--json]`
+#               — scores a USER-captured lab attack matrix (pcaps +
+#               attacker-IP/window labels, nids.labeval) into
+#               detection-rate / time-to-detect / false-positive rows;
+#               fresh deterministic replay per labeled entry; an
+#               invalid labels file prints the reason and exits 2
+#               BEFORE the scorer load or any replay; an entry whose
+#               replay crashed is recorded as an error row and fails
+#               the command (exit 1) without blocking the others.
+#               Additive audit tooling: the frozen detector, its
+#               artifacts and every product output path are untouched
+#               (spec: docs/superpowers/specs/2026-09-30-lab-attack-
+#               evaluation-design.md).
 
 Usage:
   python3 -m nids.cli replay PCAP [PCAP...] [--eve PATH] [--out DIR]
@@ -98,6 +112,8 @@ Usage:
   python3 -m nids.cli triage-sim --triage FILE --runs ROOT [--json]
   python3 -m nids.cli queue [--run DIR | --out ROOT] [--top N]
                         [--min-fused X] [--json]
+  python3 -m nids.cli lab-eval --labels FILE [--out DIR] [--tol S]
+                        [--json]
 """
 import argparse
 import json
@@ -510,6 +526,30 @@ def cmd_queue(args):
     return 0
 
 
+def cmd_lab_eval(args):
+    # lab-eval (delta 15): refusal law first — an invalid labels file
+    # prints the reason and exits 2 BEFORE the scorer load or any
+    # replay starts (same law as --known-resolvers / --triage)
+    from .labeval import format_report, load_labels, run_lab_eval
+    try:
+        load_labels(args.labels)
+    except ValueError as e:
+        print("nids: invalid --labels: %s" % e, file=sys.stderr)
+        return 2
+    result = run_lab_eval(args.labels, args.out, _scorer(), tol=args.tol)
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(format_report(result))
+    # entry failures fail the command (exit 1); the report was still
+    # printed/written — and a clean run returns 0 explicitly (a truthy
+    # value here would exit(1), see cmd_replay)
+    if any("error" in e for e in
+           result["attacks"] + result["baselines"]):
+        return 1
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
         prog="nids", description="V1.9 product CLI (D28 weighted fusion)")
@@ -633,6 +673,22 @@ def main(argv=None):
                    help="print the report as a JSON object instead "
                         "of text")
 
+    lab = sub.add_parser("lab-eval",
+        help="score a lab attack-matrix (pcaps + attacker-IP/window labels) — "
+             "detection rate, time-to-detect, false positives; audit tooling, "
+             "detector untouched")
+    lab.add_argument("--labels", required=True,
+                     help="JSON labels file (see docs/superpowers/specs/"
+                          "2026-09-30-lab-attack-evaluation-design.md)")
+    lab.add_argument("--out", default=str(PRODUCT / "out" / "lab_eval"),
+                     help="root dir for per-entry replay run dirs")
+    lab.add_argument("--tol", type=float, default=None,
+                     help="time tolerance seconds (overrides labels "
+                          "tol_s; default 2.0)")
+    lab.add_argument("--json", action="store_true",
+                     help="print the report as a JSON object instead "
+                          "of the table")
+
     args = ap.parse_args(argv)
     return {"replay": cmd_replay, "live": cmd_live, "status": cmd_status,
             "doctor": cmd_doctor, "verify": cmd_verify,
@@ -640,7 +696,8 @@ def main(argv=None):
             "refresh-manifest": cmd_refresh_manifest,
             "archive": cmd_archive,
             "triage-sim": cmd_triage_sim,
-            "queue": cmd_queue}[args.cmd](args)
+            "queue": cmd_queue,
+            "lab-eval": cmd_lab_eval}[args.cmd](args)
 
 
 if __name__ == "__main__":

@@ -23,6 +23,7 @@ python3 -m nids.cli replay PCAP [--eve PATH] [--out DIR]
 python3 -m nids.cli live -i wlp0s20f3 --eve /var/log/suricata/eve.json
 python3 -m nids.cli status --out DIR
 python3 -m nids.cli evaluate --fixtures ROOT [--scenarios S1 S2 S3]
+python3 -m nids.cli lab-eval --labels FILE [--out DIR] [--tol S]
 python3 -m nids.cli refresh-manifest
 ```
 
@@ -64,6 +65,11 @@ Service: see `service/README.md` (systemd **user** unit, no root).
   (spec: `docs/superpowers/specs/2026-09-19-alert-aggregation-design.md`).
 - `nids/evaluation.py` — offline aggregation evaluation on the D27
   benchmark (`evaluate` command); audit tooling, detector untouched.
+- `nids/labeval.py` — offline lab attack-matrix evaluation (`lab-eval`
+  command): scores user-captured pcaps + attacker-IP/window labels into
+  detection-rate / time-to-detect / false-positive rows; additive audit
+  tooling, detector untouched (spec:
+  `docs/superpowers/specs/2026-09-30-lab-attack-evaluation-design.md`).
 - `nids/correlation.py` — post-detection correlation channel
   (`correlation.jsonl` + additive incident `correlation` object; schema
   in PRODUCT_CONTRACTS §7); detector verdicts untouched (spec:
