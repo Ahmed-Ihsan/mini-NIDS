@@ -65,7 +65,21 @@ Provenance
 #               decisions per run, per-rule converted counts and
 #               totals with their % of uncertain / uncertain+normal,
 #               runs whose only decisions file is .gz listed as
-#               skipped; writes nothing (spec 2026-09-28 §5 B4).
+#               skipped; writes nothing (spec 2026-09-28 §5 B4);
+#           (14) B5 analyst queue (2026-09-29): new OFFLINE READ-ONLY
+#               subcommand `queue [--run DIR | --out ROOT] [--top N]
+#               [--min-fused X] [--json]` — streams one run's
+#               decisions.jsonl(.gz) (nids.queue.build_queue), groups
+#               the route=uncertain decisions by service endpoint
+#               (correlation._pair_identity), attaches the run's
+#               beacon_pair / dns_unexpected_server / sweep_event and
+#               triage.jsonl annotations, and prints the ranked queue
+#               (beacon/DNS-annotated endpoints first, fully
+#               allow-triaged groups last, marked BENIGN) — the
+#               dnscat2 tunnel is the first row an analyst sees;
+#               --out resolves the active run through latest.json;
+#               exit 2 when the run has no decisions file; NEVER
+#               writes anything (spec 2026-09-28 §5 B5).
 
 Usage:
   python3 -m nids.cli replay PCAP [PCAP...] [--eve PATH] [--out DIR]
@@ -82,6 +96,8 @@ Usage:
   python3 -m nids.cli refresh-manifest
   python3 -m nids.cli archive --out ROOT --older-than-days N [--dry-run]
   python3 -m nids.cli triage-sim --triage FILE --runs ROOT [--json]
+  python3 -m nids.cli queue [--run DIR | --out ROOT] [--top N]
+                        [--min-fused X] [--json]
 """
 import argparse
 import json
@@ -429,6 +445,71 @@ def cmd_triage_sim(args):
     return 0
 
 
+def _queue_annotations(r):
+    """The row's annotation badges, e.g.
+    `BEACON×5 DNS×7 IOC×142 SWEEP×2 BENIGN`."""
+    ann = []
+    if r["beacon_event_ids"]:
+        ann.append("BEACON×%d" % len(r["beacon_event_ids"]))
+    if r["dns_unexpected_event_ids"]:
+        ann.append("DNS×%d" % len(r["dns_unexpected_event_ids"]))
+    if r["triage"].get("ioc"):
+        ann.append("IOC×%d" % r["triage"]["ioc"])
+    if r["sweep_events"]:
+        ann.append("SWEEP×%d" % r["sweep_events"])
+    if r["triaged_benign"]:
+        ann.append("BENIGN")
+    return " ".join(ann) if ann else "-"
+
+
+def _print_queue(res):
+    """Compact fixed-width table: rank, client -> server:port/proto,
+    flows, fused mean/sd/max, annotations; then the totals line."""
+    print("run: %s" % res["run_dir"])
+    print("  #  client           -> server:port/proto        flows"
+          "  fused mean/sd/max    annotations")
+    for i, r in enumerate(res["rows"], 1):
+        mean = ("%.3f" % r["fused_mean"]
+                if r["fused_mean"] is not None else "-")
+        sd = ("%.3f" % r["fused_sd"]
+              if r["fused_sd"] is not None else "-")
+        mx = ("%.3f" % r["fused_max"]
+              if r["fused_max"] is not None else "-")
+        target = "%s:%s/%s" % (r["server_ip"], r["service_port"],
+                               r["protocol"])
+        print("  %-2d %-16s -> %-23s %6d  %s/%s/%s  %s"
+              % (i, r["client_ip"], target, r["flows"], mean, sd, mx,
+                 _queue_annotations(r)))
+    print("totals: decisions %d (%d duplicates skipped, %d unparsable"
+          " lines), uncertain %d in %d groups, showing %d rows"
+          % (res["decisions"], res["duplicates_skipped"],
+             res["unparsable_lines"], res["uncertain"], res["groups"],
+             len(res["rows"])))
+
+
+def cmd_queue(args):
+    # B5 (delta 14): READ-ONLY analyst report — resolves the run,
+    # refuses (exit 2) when there is no decisions file, and never
+    # writes anything.
+    from .runtime import resolve_run_dir
+    if args.run:
+        run_dir = Path(args.run)   # exact run dir wins over --out
+    else:
+        run_dir, _ = resolve_run_dir(args.out)
+    if not ((run_dir / "decisions.jsonl").is_file()
+            or (run_dir / "decisions.jsonl.gz").is_file()):
+        print("nids: no decisions.jsonl(.gz) in run dir: %s"
+              % run_dir, file=sys.stderr)
+        return 2
+    from .queue import build_queue
+    res = build_queue(run_dir, top=args.top, min_fused=args.min_fused)
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        _print_queue(res)
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
         prog="nids", description="V1.9 product CLI (D28 weighted fusion)")
@@ -531,13 +612,35 @@ def main(argv=None):
                     help="print the report as a JSON object instead "
                          "of text")
 
+    q = sub.add_parser(
+        "queue",
+        help="B5: ranked, annotated list of a run's route-uncertain "
+             "service endpoints (READ-ONLY, writes nothing)")
+    q.add_argument("--run", default=None,
+                   help="exact run directory to review (wins over "
+                        "--out when both are given)")
+    q.add_argument("--out", default=str(DEFAULT_OUT),
+                   help="runs root whose ACTIVE run (latest.json "
+                        "target) is reviewed (default: %s)"
+                        % DEFAULT_OUT)
+    q.add_argument("--top", type=int, default=50,
+                   help="show only the first N ranked rows "
+                        "(default 50)")
+    q.add_argument("--min-fused", type=float, default=None,
+                   help="drop groups whose max fused score is below "
+                        "this value")
+    q.add_argument("--json", action="store_true",
+                   help="print the report as a JSON object instead "
+                        "of text")
+
     args = ap.parse_args(argv)
     return {"replay": cmd_replay, "live": cmd_live, "status": cmd_status,
             "doctor": cmd_doctor, "verify": cmd_verify,
             "evaluate": cmd_evaluate,
             "refresh-manifest": cmd_refresh_manifest,
             "archive": cmd_archive,
-            "triage-sim": cmd_triage_sim}[args.cmd](args)
+            "triage-sim": cmd_triage_sim,
+            "queue": cmd_queue}[args.cmd](args)
 
 
 if __name__ == "__main__":

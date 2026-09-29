@@ -76,7 +76,7 @@
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
       "product/v1.9/nids/cli.py": {
-        "sha256": "6eea6b92cdcb13657e86b83cd302e932fcb25d1ab589a9476eef75fe669a5f98",
+        "sha256": "40a0eab3b269193d7b5ee1ce5a6bb01dca392ce443649af1226f18edbcbebfb3",
         "state": "extracted",
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
@@ -102,6 +102,11 @@
       },
       "product/v1.9/nids/triage.py": {
         "sha256": "3a556f011ba6b24e3c80669b024e1b631aaa6bc07aa6f4321185f9c9d38a629e",
+        "state": "extracted",
+        "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
+      },
+      "product/v1.9/nids/queue.py": {
+        "sha256": "acb9fda57bb8492c3c620a57cebe2ba63ece0572970ebcd657bc687fdb4a6ad6",
         "state": "extracted",
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       }

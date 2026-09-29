@@ -108,7 +108,44 @@ Notes:
 
 ---
 
-## 1c. Operations notes (2026-09-28 log review)
+## 1c. Reviewing the uncertain queue
+
+43% of all decisions are route `uncertain` (tens of thousands per day) —
+nobody can review those line by line, and the recorded dnscat2 tunnel sat
+almost entirely in that bucket. The **read-only** `queue` command
+collapses one run's uncertain decisions into a short ranked list of
+service endpoints, with the correlation and triage evidence attached:
+
+```bash
+# the active run of the default runs root (latest.json):
+python3 -m nids.cli queue
+
+# an exact run directory; only endpoints whose fused score reached 0.97:
+python3 -m nids.cli queue --run out/live_runs/service/run-<id> --min-fused 0.97
+
+# full report as JSON (for scripting):
+python3 -m nids.cli queue --out out/live_runs/service --json
+```
+
+Each row is one service endpoint (`client -> server:port/proto`; a
+request flow and its response merge into one row) with its flow count,
+fused mean/sd/max, first/last timestamps and sample flow keys. Rows are
+ranked so the interesting endpoints come first: endpoints with a
+`beacon_pair` or `dns_unexpected_server` correlation event, then ones
+with an IOC triage hit, then by mean fused score, then by flow count.
+A group the triage layer converted entirely to `confident_normal` is
+kept for completeness but ranked last and marked `BENIGN`.
+Annotations per row: `BEACON×n` (pair-stability beacon events),
+`DNS×n` (unexpected DNS server), `IOC×n` (ioc triage), `SWEEP×n`
+(sweep events from this client), `BENIGN`.
+
+The command never writes anything — it is safe to run against any run,
+including the active one. `--top N` (default 50) limits the rows.
+Archived (`.gz`-only) runs are read transparently.
+
+---
+
+## 1d. Operations notes (2026-09-28 log review)
 
 ### Suricata is dropping packets
 
