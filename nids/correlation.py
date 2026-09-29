@@ -37,11 +37,30 @@ Provenance
 #           detection work, reads no spec §8 parameter, and changes no
 #           emitted record, counter, or verdict — runs whose event-time
 #           span is under the horizon are byte-identical.
+#           2026-09-28 V1.10 B1/B2: additive BeaconCorrelator beside
+#           the sweep correlator — a PAIR-STABILITY score channel that
+#           emits beacon_pair records (BCN- ids) when one (client,
+#           server, service_port, protocol) pair holds a stable
+#           near-threshold fused median (the dnscat2 gray-zone shape
+#           the frozen per-flow detector scores just under its
+#           threshold). CorrelationChannel feeds it every decision and
+#           enrich_incident gains the additive "beacon_event_ids"
+#           join; background tagger rules and sweep_event_ids are
+#           untouched. The constants are score heuristics pinned in
+#           THIS module — never read from or written to the model
+#           artifacts, never detector thresholds. No verdict, route,
+#           or decisions.jsonl line is created, altered, or
+#           suppressed; experimental: derived from ONE attack sample
+#           (dnscat2, default settings). Strictly additive B2: the
+#           incident "beacon_event_ids" key appears ONLY on a match —
+#           beacon-less incident lines are byte-identical.
+#           Spec: docs/superpowers/specs/2026-09-28-v110-hardening-and-triage-design.md
 """
 import heapq
 import json
+import statistics
 import threading
-from collections import deque
+from collections import OrderedDict, deque
 from pathlib import Path
 
 from .aggregation import canonical_token, parse_ts
@@ -64,6 +83,13 @@ GC_HORIZON_S = 3600.0      # event-time GC horizon: MEMORY bound only,
                            # influenced any detection, emission, or
                            # enrich join near the GC watermark
 GC_EVERY = 1024            # GC cadence: submits between GC passes
+MIN_FLOWS_BEACON = 20      # B1: minimum scored samples before a pair may fire
+BEACON_BAND_LO = 0.980     # B1: median fused band low (just below att)
+BEACON_BAND_HI = 0.990     # B1: median fused band high (exclusive)
+BEACON_MAX_SD = 0.005      # B1: max population sd of fused inside the band
+BEACON_WINDOW = 64         # B1: (ts, fused, key) samples kept per pair
+BEACON_COOLDOWN_S = 900.0  # B1: per-pair event-time re-fire cooldown
+MAX_BEACON_PAIRS = 20000   # B1: global pair-table cap (evict oldest touch)
 
 
 class _SweepKey:
@@ -331,6 +357,159 @@ class SweepCorrelator:
         self._due = []
 
 
+class _BeaconPair:
+    """One tracked pair's beacon state (B1). Event-time only: a
+    bounded ring of the last BEACON_WINDOW (ts, fused, key) samples,
+    the pair's own span stamps, and the emit watermark (the cooldown
+    anchor). No verdict/score state: this channel never decides."""
+    __slots__ = ("pairid", "samples", "first_ts", "last_ts",
+                 "last_emit_ts")
+
+    def __init__(self, pairid):
+        self.pairid = pairid       # (client_ip, server_ip, port, proto)
+        self.samples = deque(maxlen=BEACON_WINDOW)
+        self.first_ts = None       # min ts ever observed for the pair
+        self.last_ts = None        # max ts ever observed (GC stamp)
+        self.last_emit_ts = None   # event time of the last emitted fire
+
+
+class BeaconCorrelator:
+    """B1 (V1.10) — pair-stability beacon channel. Consumes EVERY
+    decision record and tracks one ring of the last BEACON_WINDOW
+    (ts, fused, key) samples per (client_ip, server_ip, service_port,
+    protocol) pair — the service side is the endpoint with the LOWER
+    numeric port (tie or non-numeric port => dst), so a request flow
+    and its response merge into ONE pair. A pair FIRES at submit time
+    when its window holds >= MIN_FLOWS_BEACON scored samples whose
+    median fused sits in [BEACON_BAND_LO, BEACON_BAND_HI) with
+    population sd < BEACON_MAX_SD, and its cooldown has elapsed
+    (event-time from the last emit). The frozen D28 detector scores
+    this shape ~0.984 — under its 0.99 threshold — so per-flow verdicts
+    scatter into gray_zone; the pair-level score STABILITY separates it
+    from benign pairs (measured on recorded service runs). Additive
+    only: a fire emits ONE beacon_pair record and never touches
+    verdicts, routes, or decisions.jsonl. The constants are score
+    heuristics pinned in THIS module (never model artifacts, never
+    consulted by the scorer). EXPERIMENTAL: derived from one attack
+    sample (dnscat2, default settings) — see the contract, section
+    7.2. O(BEACON_WINDOW) per submit of a mature pair; fires at submit
+    time only (no drain — end-of-run emits nothing for beacons)."""
+
+    def __init__(self, runtime_version="V1.9"):
+        self.runtime_version = str(runtime_version)
+        self._pairs = OrderedDict()  # pid -> _BeaconPair, last-touch
+                                     # order (cap evicts the front)
+        self._seq = 0
+        self._max_ts = None          # max submit ts ever seen: the GC
+                                     # clock ONLY (same law as sweep)
+
+    @staticmethod
+    def _identity(attrs, proto):
+        """Pair identity (client_ip, server_ip, service_port,
+        protocol) — or None for placeholder ports (mirrors the sweep
+        placeholder law: missing attrs are not peers and never count)."""
+        src = str(attrs.get("src_ip"))
+        dst = str(attrs.get("dst_ip"))
+        sport = str(attrs.get("src_port"))
+        dport = str(attrs.get("dst_port"))
+        if sport in ("", "None") or dport in ("", "None"):
+            return None
+        try:
+            ps = int(sport)
+            pd = int(dport)
+        except ValueError:
+            return (src, dst, dport, proto)   # non-numeric => dst serves
+        if ps < pd:                           # src holds the lower port
+            return (dst, src, sport, proto)
+        return (src, dst, dport, proto)       # tie or dst lower: dst
+                                              # is the service side
+
+    def submit(self, rec, emit):
+        ts = parse_ts(rec.get("ts"), fallback=rec.get("decision_wall_ts"))
+        if ts is None:
+            return
+        fused = rec.get("fused")
+        if fused is None:              # error decisions carry no score
+            return
+        pid = self._identity(rec.get("attrs") or {},
+                             canonical_token((rec.get("attrs") or {})
+                                             .get("protocol", "")))
+        if pid is None:
+            return
+        self._max_ts = ts if self._max_ts is None else max(self._max_ts,
+                                                           ts)
+        bp = self._pairs.get(pid)
+        if bp is None:
+            # Global cap first: a NEW pair beyond MAX_BEACON_PAIRS
+            # evicts the least-recently-touched pair (front).
+            if len(self._pairs) >= MAX_BEACON_PAIRS:
+                self._pairs.popitem(last=False)
+            bp = self._pairs[pid] = _BeaconPair(pid)
+        elif bp.last_ts is not None and ts - bp.last_ts > GC_HORIZON_S:
+            # A pair silent for longer than the GC horizon starts a NEW
+            # episode: its old ring never mixes with fresh samples. This
+            # is exactly what a GC eviction would have done, so whether
+            # the GC beat happened to collect the pair changes nothing.
+            bp = self._pairs[pid] = _BeaconPair(pid)
+        bp.samples.append((ts, float(fused), rec.get("key")))
+        if bp.first_ts is None or ts < bp.first_ts:
+            bp.first_ts = ts
+        if bp.last_ts is None or ts > bp.last_ts:
+            bp.last_ts = ts
+        self._pairs.move_to_end(pid)   # last-touch order for the cap
+        if len(bp.samples) < MIN_FLOWS_BEACON:
+            return
+        fuseds = [s[1] for s in bp.samples]
+        med = statistics.median(fuseds)
+        if not BEACON_BAND_LO <= med < BEACON_BAND_HI:
+            return
+        if statistics.pstdev(fuseds) >= BEACON_MAX_SD:
+            return
+        if bp.last_emit_ts is not None \
+                and ts - bp.last_emit_ts < BEACON_COOLDOWN_S:
+            return
+        bp.last_emit_ts = ts           # event time; wall clock never
+        emit(self._record(bp, med))
+
+    def gc(self):
+        """Event-time GC of stale pairs (memory bound only — never a
+        detection input), run by the channel on the SAME GC beat as
+        the sweep table GC and the join-list prunes: a pair whose last
+        activity is older than GC_HORIZON_S behind the GC clock would
+        be reset by submit() on its next sample anyway (gap >
+        GC_HORIZON_S starts a new episode, cooldown included — the
+        cooldown is shorter than the horizon), so dropping it changes
+        no emission. The ring and the cap bound memory even between
+        beats."""
+        if self._max_ts is None:
+            return
+        horizon = self._max_ts - GC_HORIZON_S
+        dead = [pid for pid, bp in self._pairs.items()
+                if bp.last_ts is not None and bp.last_ts < horizon]
+        for pid in dead:
+            del self._pairs[pid]
+
+    def _record(self, bp, med):
+        self._seq += 1
+        fuseds = [s[1] for s in bp.samples]
+        return {
+            "type": "beacon_pair",
+            "event_id": "BCN-%06d" % self._seq,
+            "client_ip": bp.pairid[0],
+            "server_ip": bp.pairid[1],
+            "service_port": bp.pairid[2],
+            "protocol": bp.pairid[3],
+            "n": len(bp.samples),
+            "median_fused": round(med, 6),
+            "sd_fused": round(statistics.pstdev(fuseds), 6),
+            "first_ts": min(s[0] for s in bp.samples),
+            "last_ts": max(s[0] for s in bp.samples),
+            "decision_keys": [s[2] for s in bp.samples],
+            "experimental": True,
+            "runtime_version": self.runtime_version,
+        }
+
+
 class CorrelationChannel:
     """Owns correlation.jsonl, the COR-/TAG- id sequences, and a
     threading.Lock around file appends (spec section 3). Sweep submits
@@ -352,10 +531,13 @@ class CorrelationChannel:
         # run's absent file (evaluation harness null-section rule)
         self._lock = threading.Lock()
         self._corr = SweepCorrelator(runtime_version)
+        self._beacon = BeaconCorrelator(runtime_version)  # B1 (V1.10)
         self._tag_seq = 0
         self._n_events = 0
+        self._n_beacons = 0
         self._n_tags = 0
         self._events = []          # emitted sweep events (enrich joins)
+        self._beacon_events = []   # emitted beacon events (B2 joins)
         self._bg = {}              # group_key -> {"last_seens","first_seen"}
         self._stopped = False
 
@@ -364,22 +546,37 @@ class CorrelationChannel:
         with self._lock:
             if self._stopped:
                 return
-            if self._corr.submit(rec, self._emit_locked):
-                # GC pass ran: shrink the in-memory enrich join list on
-                # the same beat. Events whose last_ts is older than the
-                # horizon cannot overlap an incident closing near the
-                # watermark (incident lifetime <= MAX_LIFETIME_S <<
-                # GC_HORIZON_S). MEMORY-ONLY: _n_events and
+            gc_ran = self._corr.submit(rec, self._emit_locked)
+            # B1: the beacon correlator consumes the same decision
+            # stream under the same lock. Its events go to their OWN
+            # join list and counter — never self._events, whose
+            # contents define sweep_event_ids of existing incidents
+            # (those must stay byte-identical).
+            self._beacon.submit(rec, self._emit_beacon_locked)
+            if gc_ran:
+                # GC pass ran: shrink the in-memory enrich join lists
+                # on the same beat. Events whose last_ts is older than
+                # the horizon cannot overlap an incident closing near
+                # the watermark (incident lifetime <= MAX_LIFETIME_S <<
+                # GC_HORIZON_S). MEMORY-ONLY: _n_events, _n_beacons and
                 # correlation.jsonl keep every event — evidence is
-                # never deleted, only the linear-scan join list.
+                # never deleted, only the linear-scan join lists.
                 cut = self._corr._max_ts - GC_HORIZON_S
                 self._events = [e for e in self._events
                                 if e["last_ts"] >= cut]
+                self._beacon_events = [e for e in self._beacon_events
+                                       if e["last_ts"] >= cut]
+                self._beacon.gc()
 
     def _emit_locked(self, event):
         self._append_locked(event)
         self._events.append(event)
         self._n_events += 1
+
+    def _emit_beacon_locked(self, event):
+        self._append_locked(event)
+        self._beacon_events.append(event)
+        self._n_beacons += 1
 
     def _append_locked(self, obj):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -397,12 +594,28 @@ class CorrelationChannel:
         2. long_persistent — t - first_incident_first_seen >= L_BG.
         The "correlation" object is returned for EVERY incident closed
         while the channel is wired (uniform shape; background_suspect
-        true iff a rule matched)."""
+        true iff a rule matched) — with ONE V1.10 addition: the
+        "beacon_event_ids" key appears ONLY when a beacon event
+        matches (strictly additive; contract section 7.2)."""
         with self._lock:
             sweep_ids = [e["event_id"] for e in self._events
                          if e["src_ip"] == incident["src_ip"]
                          and e["first_ts"] <= incident["last_seen"]
                          and incident["first_seen"] <= e["last_ts"]]
+            # B2 (V1.10): additive beacon join — pair identity is
+            # DIRECTION-AGNOSTIC ({client, server} == {src, dst}) and
+            # the time law mirrors the sweep join. STRICTLY ADDITIVE:
+            # the "beacon_event_ids" key is added ONLY when at least
+            # one beacon event matches — with no match the returned
+            # dict (and the incident line) is byte-identical to
+            # pre-V1.10, so runs without beacons change nothing.
+            # Tagger rules and sweep_event_ids semantics are untouched.
+            beacon_ids = [e["event_id"] for e in self._beacon_events
+                          if {e["client_ip"], e["server_ip"]} ==
+                          {incident["src_ip"], incident["dst_ip"]}
+                          and e["protocol"] == incident["protocol"]
+                          and e["first_ts"] <= incident["last_seen"]
+                          and incident["first_seen"] <= e["last_ts"]]
             st = self._bg.setdefault(incident["group_key"],
                                      {"last_seens": [],
                                       "first_seen": incident["first_seen"]})
@@ -429,20 +642,33 @@ class CorrelationChannel:
                     "rule": rule,
                     "ts": t,
                 })
-            return {"correlation": {"background_suspect": suspect,
-                                    "rule": rule,
-                                    "sweep_event_ids": sweep_ids}}
+            corr = {"background_suspect": suspect,
+                    "rule": rule,
+                    "sweep_event_ids": sweep_ids}
+            if beacon_ids:
+                corr["beacon_event_ids"] = beacon_ids  # match ONLY
+            return {"correlation": corr}
 
     def stop_flush(self):
         """Idempotent: drain armed sweeps (end_of_run), stop accepting,
-        return the live_report summary block (spec section 6)."""
+        return the live_report summary block (spec section 6). Beacons
+        drain nothing (they fire at submit time only) — the counter is
+        final once submits stop."""
         with self._lock:
             if not self._stopped:
                 self._corr.drain(self._emit_locked)
                 self._stopped = True
             return {"sweep_events": self._n_events,
                     "background_tags": self._n_tags,
+                    "beacon_events": self._n_beacons,
                     "params": {"T_V_s": T_V_S, "T_H_s": T_H_S,
                                "K_V": K_V, "K_H": K_H,
                                "N_BG": N_BG, "W_BG_s": W_BG_S,
-                               "L_BG_s": L_BG_S, "QUIET_s": QUIET_S}}
+                               "L_BG_s": L_BG_S, "QUIET_s": QUIET_S,
+                               "beacon": {
+                                   "MIN_FLOWS": MIN_FLOWS_BEACON,
+                                   "BAND_LO": BEACON_BAND_LO,
+                                   "BAND_HI": BEACON_BAND_HI,
+                                   "MAX_SD": BEACON_MAX_SD,
+                                   "WINDOW": BEACON_WINDOW,
+                                   "COOLDOWN_S": BEACON_COOLDOWN_S}}}

@@ -314,3 +314,81 @@ same day, owner-approved; F2 fix pinned above:
   second-truncated (cicflowmeter), and decisions arrive via the 30 s D9
   idle sweeper (arrival lag p50 ≈ 31 s; +7–14 s drain queueing under
   burst) — by design, not a capture defect.
+
+### 7.2 beacon_pair record (V1.10, experimental)
+
+Additive post-detection channel beside the sweep correlator (spec:
+`docs/superpowers/specs/2026-09-28-v110-hardening-and-triage-design.md`
+sections 5 B1/B2, 10). Amends section 7's "exactly two types": with a
+V1.10 runtime, `correlation.jsonl` carries a third record type.
+Motivation (measured): the frozen per-flow detector scores the dnscat2
+DNS tunnel at fused ≈ 0.984 — just under its 0.99 threshold — so the
+tunnel's flows scatter into `uncertain/gray_zone`; the pair-level
+score STABILITY separates it cleanly from benign pairs.
+
+  `beacon_pair` (B1, fires at submit time only; end-of-run flush emits
+  nothing): `type`, `event_id` (`BCN-%06d`, own sequence),
+  `client_ip`, `server_ip`, `service_port`, `protocol`, `n` (samples
+  in the window, ≤ `BEACON_WINDOW`), `median_fused` / `sd_fused`
+  (rounded to 6 decimals), `first_ts` / `last_ts` (event-time epoch
+  floats: min/max ts IN the window), `decision_keys` (≤ 64, arrival
+  order), `experimental: true`, `runtime_version`.
+
+- Pair identity `(client_ip, server_ip, service_port, protocol)`: the
+  service side is the endpoint with the LOWER numeric port (tie or
+  non-numeric port → dst serves), so a request flow `A:p → B:53` and
+  its response `B:53 → A:p` map to ONE pair. protocol via the
+  canonical token. Records with `fused: null` (error decisions) or an
+  unparseable ts are ignored; placeholder ("", "None") ports form no
+  pair.
+- Rule, evaluated on every decision submit of the pair over the last
+  `BEACON_WINDOW = 64` samples: `n >= MIN_FLOWS_BEACON (20)` AND
+  `BEACON_BAND_LO (0.980) <= median(fused) < BEACON_BAND_HI (0.990)`
+  AND `pstdev(fused) < BEACON_MAX_SD (0.005)` AND cooldown
+  (`ts - last_emit_ts >= BEACON_COOLDOWN_S (900 s)`, event time from
+  the last fire). Re-fire law: a SUSTAINED beacon re-emits once per
+  `BEACON_COOLDOWN_S` of event time — measured on the dnscat2 fixture
+  (130 tunnel flows over ~81 min in 5 bursts): 5 `beacon_pair`
+  events for one pair; consumers must not count events as distinct
+  incidents.
+- The constants are score heuristics pinned in `nids/correlation.py`
+  beside `K_V`/`K_H` — NEVER read from or written to the model
+  artifacts, never consulted by the scorer, never detector thresholds.
+- Bounded memory: `BEACON_WINDOW = 64` samples/pair;
+  `MAX_BEACON_PAIRS = 20000` global pair-table cap (a new pair beyond
+  the cap evicts the least-recently-touched pair); pair-table GC drops
+  pairs idle beyond `GC_HORIZON_S` on the channel's existing GC beat.
+  Episode law: a pair whose next sample arrives more than
+  `GC_HORIZON_S` after its previous one starts a NEW episode (empty
+  window, no cooldown), so the GC is provably inert — a collected pair
+  behaves exactly as an uncollected one. The cap is the only memory
+  bound that can change output: under more than `MAX_BEACON_PAIRS`
+  concurrently active pairs, an evicted pair restarts its episode.
+  Emitted records are never removed — correlation.jsonl and the
+  `beacon_events` counter keep everything.
+- **Never** changes a verdict, route, incident tagger rule, or any
+  decisions.jsonl line: purely additive to `correlation.jsonl` and the
+  incident `"correlation"` object.
+- **Experimental** (binding, spec §10): the constants derive from ONE
+  attack sample (dnscat2 with default delay/jitter, one lab); they are
+  expected to catch regular near-threshold beacons only and are NOT a
+  general DNS-tunnel detector. Required before dropping the flag:
+  dnscat2 with other delay/jitter, iodine/dns2tcp, and ≥ 24 h further
+  benign traffic. Consumers must not alert on `beacon_pair` alone.
+- Incident join (B2, strictly additive): when at least ONE
+  `beacon_pair` event matches an incident — `{client_ip, server_ip}`
+  equals the incident's `{src_ip, dst_ip}` (direction-agnostic),
+  protocol matches the incident's, and `[first_ts, last_ts]` overlaps
+  the incident span — the additive `"correlation"` object of section 7
+  gains `"beacon_event_ids"` (matched `event_id`s in fire order). The
+  key is present ONLY on a match: it is never an empty list, and an
+  incident without a matching beacon keeps the exact pre-V1.10 3-key
+  `"correlation"` object, so incident lines of runs without beacons
+  are byte-identical. `background_suspect`, `rule` and the
+  `background_tag` audit trail are byte-identical to section 7.
+  Consumers (triage, analyst queue) treat an ABSENT
+  `beacon_event_ids` as no-beacon and
+  `background_suspect == true AND beacon_event_ids != []` as NOT
+  background. `live_report.json`'s `correlation` block gains
+  `beacon_events` (fired count) and `params.beacon` (the constants
+  above).
