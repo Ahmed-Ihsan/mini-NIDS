@@ -1,0 +1,123 @@
+{
+  "_comment": "AUTHORIZED LAB USE ONLY. Loopback-only plan for testing your OWN NIDS on your OWN machine. Every entry targets 127.0.0.1 on lo. Entries with scope 'lan' (ARP/MITM) are NEVER run by the loopback runner - they are skipped by design and need a dedicated LAN lab. Install the tools yourself; the runner never installs or elevates. Run the harness with sudo only where a tool/capture needs it.",
+
+  "iface": "lo",
+  "target": "127.0.0.1",
+
+  "wordlist": "/usr/share/wordlists/dirb/common.txt",
+
+  "capture_dir": "tests/fixtures/lab_attacks/pcaps",
+  "labels_out": "tests/fixtures/lab_attacks/labels.generated.json",
+
+  "capture_settle_s": 0.5,
+  "timeout_s": 600,
+  "tol_s": 2.0,
+
+  "attacks": [
+    {
+      "name": "nmap-syn-scan",
+      "attack_type": "port_scan",
+      "mitre": "T1046",
+      "scope": "loopback",
+      "tool": "nmap",
+      "cmd": ["nmap", "-sS", "-sV", "-p-", "-T4", "{target}"],
+      "needs": "nothing (loopback stack is always up); -sS raw SYN needs root, else use -sT"
+    },
+    {
+      "name": "masscan-sweep",
+      "attack_type": "port_sweep",
+      "mitre": "T1046",
+      "scope": "loopback",
+      "tool": "masscan",
+      "cmd": ["masscan", "{target}", "-p1-65535", "--rate=1000"],
+      "needs": "root (raw packet injection); keep --rate modest so the box stays usable"
+    },
+    {
+      "name": "hydra-ssh-brute",
+      "attack_type": "brute_force",
+      "mitre": "T1110",
+      "scope": "loopback",
+      "tool": "hydra",
+      "cmd": ["hydra", "-l", "labuser", "-P", "{wordlist}", "-t", "8", "-f", "ssh://{target}:22"],
+      "needs": "local sshd on 22 (e.g. sudo apt install openssh-server); valid or not, attempts generate traffic"
+    },
+    {
+      "name": "sqlmap-dvwa-sqli",
+      "attack_type": "sql_injection",
+      "mitre": "T1190",
+      "scope": "loopback",
+      "tool": "sqlmap",
+      "cmd": ["sqlmap", "-u", "http://{target}/dvwa/vulnerabilities/sqli/?id=1", "--batch"],
+      "needs": "a deliberately vulnerable local web app, e.g. DVWA, on port 80"
+    },
+    {
+      "name": "nikto-webscan",
+      "attack_type": "web_vuln_scan",
+      "mitre": "T1595",
+      "scope": "loopback",
+      "tool": "nikto",
+      "cmd": ["nikto", "-h", "http://{target}/"],
+      "needs": "any local web server on port 80"
+    },
+    {
+      "name": "gobuster-dirbrute",
+      "attack_type": "content_brute",
+      "mitre": "T1595.003",
+      "scope": "loopback",
+      "tool": "gobuster",
+      "cmd": ["gobuster", "dir", "-u", "http://{target}/", "-w", "{wordlist}", "-t", "16", "-q"],
+      "needs": "local web server; top-level 'wordlist' key must point at a real wordlist file (user-provided)"
+    },
+    {
+      "name": "hping3-synflood",
+      "attack_type": "syn_flood",
+      "mitre": "T1498",
+      "scope": "loopback",
+      "tool": "hping3",
+      "cmd": ["hping3", "-S", "--flood", "-p", "80", "{target}"],
+      "timeout_s": 30,
+      "needs": "root (raw sockets); --flood never exits on its own - the per-entry timeout_s bounds it; a local listener on 80 makes flows bidirectional"
+    },
+    {
+      "name": "slowloris-dos",
+      "attack_type": "slow_dos",
+      "mitre": "T1499",
+      "scope": "loopback",
+      "tool": "slowloris",
+      "cmd": ["slowloris", "-s", "500", "-p", "80", "{target}"],
+      "timeout_s": 60,
+      "needs": "local web server on 80; runs indefinitely - bounded by the per-entry timeout_s"
+    },
+    {
+      "name": "metasploit-aux-scan",
+      "attack_type": "exploit_framework",
+      "mitre": "T1210",
+      "scope": "loopback",
+      "tool": "msfconsole",
+      "cmd": ["msfconsole", "-q", "-x", "use auxiliary/scanner/portscan/tcp; set RHOSTS {target}; set PORTS 1-1024; run; exit"],
+      "needs": "metasploit-framework installed; swap the module for your chosen exploit against a deliberately vulnerable local service"
+    },
+    {
+      "name": "bettercap-arp-mitm",
+      "attack_type": "arp_spoof_mitm",
+      "mitre": "T1557.002",
+      "scope": "lan",
+      "tool": "bettercap",
+      "cmd": ["bettercap", "-iface", "eth0", "-eval", "set arp.spoof.targets {target}; arp.spoof on; sleep 30; quit"],
+      "needs": "LAN LAB ONLY - ARP spoofing/MITM needs a real LAN segment; the loopback runner ALWAYS skips this entry (documented, never executed here)"
+    }
+  ],
+
+  "baselines": [
+    {
+      "name": "clean-idle",
+      "duration_s": 30,
+      "needs": "run with NO attack in progress; idle loopback"
+    },
+    {
+      "name": "clean-local-services",
+      "duration_s": 30,
+      "needs": "your normal local services (web/sshd) running so benign loopback traffic flows; still NO attack running"
+    }
+  ]
+}
