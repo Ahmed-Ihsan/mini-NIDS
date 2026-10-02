@@ -1,0 +1,33 @@
+{
+  "tol_s": 2.0,
+  "attacks": [
+    {
+      "name": "nmap-syn-scan",
+      "pcap": "tests/fixtures/lab_attacks/pcaps/nmap-syn-scan.pcap",
+      "attack_type": "port_scan",
+      "attacker_ip": "127.0.0.1",
+      "start": 1790732951.9956467,
+      "end": 1790732957.8248036,
+      "mitre": "T1046"
+    },
+    {
+      "name": "masscan-sweep",
+      "pcap": "tests/fixtures/lab_attacks/pcaps/masscan-sweep.pcap",
+      "attack_type": "port_sweep",
+      "attacker_ip": "127.0.0.1",
+      "start": 1790732958.8583293,
+      "end": 1790733099.6328847,
+      "mitre": "T1046"
+    },
+    {
+      "name": "hping3-synflood",
+      "pcap": "tests/fixtures/lab_attacks/pcaps/hping3-synflood.pcap",
+      "attack_type": "syn_flood",
+      "attacker_ip": "127.0.0.1",
+      "start": 1790733100.6499321,
+      "end": 1790733130.6517556,
+      "mitre": "T1498"
+    }
+  ],
+  "baselines": []
+}

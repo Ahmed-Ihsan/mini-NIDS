@@ -1,3 +1,7 @@
 __pycache__/
 *.pyc
 out/
+*.pcap
+*.pcapng
+*.csv
+tests/fixtures/lab_attacks/pcaps/

@@ -1,0 +1,44 @@
+{
+  "_comment": "AUTHORIZED LAB USE ONLY. Run 2 subset: loopback SYN scan / masscan sweep / hping3 SYN flood against 127.0.0.1 on lo, on hardware you own. Each attack tool self-elevates via 'sudo -n' (prime the timestamp first with 'sudo -v'); the runner and dumpcap stay UNPRIVILEGED (give dumpcap caps once: sudo setcap cap_net_raw,cap_net_admin=eip $(which dumpcap)). Separate labels_out so Run 1 artifacts are untouched. Detector is frozen; this is diagnosis only.",
+
+  "iface": "lo",
+  "target": "127.0.0.1",
+
+  "capture_dir": "tests/fixtures/lab_attacks/pcaps",
+  "labels_out": "tests/fixtures/lab_attacks/labels.run2.json",
+
+  "capture_settle_s": 0.5,
+  "timeout_s": 600,
+  "tol_s": 2.0,
+
+  "attacks": [
+    {
+      "name": "nmap-syn-scan",
+      "attack_type": "port_scan",
+      "mitre": "T1046",
+      "scope": "loopback",
+      "tool": "nmap",
+      "cmd": ["sudo", "-A", "nmap", "-sS", "-p-", "-T4", "{target}"],
+      "needs": "root (raw SYN); pure -sS across all ports, no -sV, to isolate the SYN-scan signal from Run 1's service scan"
+    },
+    {
+      "name": "masscan-sweep",
+      "attack_type": "port_sweep",
+      "mitre": "T1046",
+      "scope": "loopback",
+      "tool": "masscan",
+      "cmd": ["sudo", "-A", "masscan", "{target}", "-p1-65535", "--rate=1000"],
+      "needs": "root (raw packet injection); modest rate keeps the box usable"
+    },
+    {
+      "name": "hping3-synflood",
+      "attack_type": "syn_flood",
+      "mitre": "T1498",
+      "scope": "loopback",
+      "tool": "hping3",
+      "cmd": ["sudo", "-A", "hping3", "-S", "--flood", "-p", "80", "{target}"],
+      "timeout_s": 30,
+      "needs": "root (raw sockets); --flood never exits on its own - timeout_s bounds it. No listener required: a closed loopback port RSTs each SYN, so flows are still bidirectional"
+    }
+  ]
+}
