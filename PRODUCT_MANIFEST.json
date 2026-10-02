@@ -86,7 +86,7 @@
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
       "product/v1.9/nids/evaluation.py": {
-        "sha256": "504c2ccb725286606088ca5de9afbcc7c12559366608d9ae7ca2e21516a91659",
+        "sha256": "89dcf6507f6aeb18ed12fecf3e1f5bc7b7b29f3c8bd1888e45b0354e63e34cc6",
         "state": "extracted",
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
@@ -224,16 +224,19 @@
       "verdict": "PASS"
     },
     "p0_hardening_2026-09-22": {
-      "status": "CLOSED — limited deployment approved",
+      "status": "CLOSED \u2014 limited deployment approved",
       "recorded_utc": "2026-09-22T01:50:00Z",
-      "scope": "operational hardening ONLY — frozen detector, weights, thresholds, calibration and artifacts untouched (models/ diff empty; P2/P3/P4 re-verified)",
+      "scope": "operational hardening ONLY \u2014 frozen detector, weights, thresholds, calibration and artifacts untouched (models/ diff empty; P2/P3/P4 re-verified)",
       "items": {
         "P0-1_run_lifecycle": "startup never deletes evidence (incl. merge_teacher rewrite vector); run-<id> dirs + latest.json pointer; crash/restart preserves prior runs byte-identical",
         "P0-2_fault_isolation": "per-flow error boundary: structured ingest_error event + audit-escalated error decision (route uncertain, verdict error) + ingest_errors counters; capture always survives (last-resort guarded)",
         "P0-3_artifact_bound_startup": "sha256 of live_trial.pkl + d28_fusion.json verified against manifest pins BEFORE pickle.load; any mismatch/missing pin/missing manifest refuses startup",
         "4_service_unit": "validated interpreter by absolute path + ExecStartPre verify gate + WorkingDirectory pinned; SIGTERM during scorer load exits cleanly; installed-unit-vs-pinned-unit drift made release-blocking (tests/test_service_unit.py)"
       },
-      "commits": ["3da753a", "5e54de5"],
+      "commits": [
+        "3da753a",
+        "5e54de5"
+      ],
       "verification": {
         "integrity": "PASS (15 checks)",
         "parity_golden": "PASS (bitwise P9; S2 golden 1.11e-16)",

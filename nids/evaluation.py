@@ -26,6 +26,7 @@ from pathlib import Path
 from .aggregation import group_key_for, parse_ts
 
 DEFAULT_TOL_S = 0.05   # same tolerance as the D27 injection benchmark
+SECOND_FLOOR_S = 1.0   # decision keys carry 1 s granularity (amendment)
 
 
 def sha256_of(path):
@@ -110,18 +111,63 @@ def event_keys_bidirectional(event):
     return out
 
 
+def event_triples(event):
+    """Stable (src_ip, dst_ip, proto) triple of every well-formed event
+    decision key, both orientations. The ephemeral source port is
+    non-deterministic across replays (re-derived per run), so the
+    triple is the replay-invariant part of the tuple."""
+    out = []
+    for k in event.get("decision_keys") or []:
+        p = str(k).rsplit("|", 1)[0].split("|")
+        if len(p) != 5:
+            continue
+        out.append((p[0], p[2], p[4]))
+        out.append((p[2], p[0], p[4]))
+    return out
+
+
+def _window_triples(window):
+    """Stable (src_ip, dst_ip, proto) triples of a window's pinned
+    keys ('src:port-dst:port-proto'); malformed keys are skipped."""
+    out = set()
+    for k in window.get("keys") or ():
+        parts = str(k).split("-")
+        if len(parts) != 3:
+            continue
+        left, right, proto = parts
+        ls, lp = left.split(":") if ":" in left else (None, None)
+        rs, rp = right.split(":") if ":" in right else (None, None)
+        if ls and rs:
+            out.add((ls, rs, proto))
+            out.add((rs, ls, proto))
+    return out
+
+
 def event_matches_window(event, window, tol=DEFAULT_TOL_S):
-    """The ONE event<->window join law (correlation spec section 9):
-    some decision key of the event is a key of the window (bidirectional,
-    Step 2 law) AND the event span [first_ts, last_ts] overlaps
-    [start - tol, end + tol]."""
+    """The ONE event<->window join law (correlation spec section 9, as
+    amended 2026-09-24): the event span overlaps the window at SECOND
+    resolution — the event span is floored to whole seconds by the
+    decision-key timestamp contract, so its true extent reaches
+    last_ts + 1 s (a millisecond comparison silently dropped every
+    sub-second-offset window; measured sweep_recall 0.0 with 2/2
+    events fired, evaluation_report.json S1) — AND some decision key
+    of the event matches a window key: exact bidirectional key first,
+    else the stable (src_ip, dst_ip, proto) triple (replayed sweeps
+    re-randomize ephemeral source ports, so exact keys cannot
+    intersect the pinned window keys)."""
     if event.get("first_ts") is None or event.get("last_ts") is None:
         return False
     if not (window["end"] + tol >= event["first_ts"]
-            and event["last_ts"] >= window["start"] - tol):
+            and event["last_ts"] + SECOND_FLOOR_S
+            >= window["start"] - tol):
         return False
     wkeys = window["keys"]
-    return any(k in wkeys for k in event_keys_bidirectional(event))
+    if any(k in wkeys for k in event_keys_bidirectional(event)):
+        return True
+    et = set(event_triples(event))
+    if not et:
+        return False
+    return bool(et & _window_triples(window))
 
 
 def find_incident_for(decision, incidents):

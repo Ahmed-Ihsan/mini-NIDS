@@ -611,8 +611,10 @@ class JoinLaw(unittest.TestCase):
         k = ["1.1.1.1|5|2.2.2.2|80|6|100.1"]
         self.assertTrue(event_matches_window(
             _ev(99.0, 99.95, k), self.W))       # last == start - tol
+        self.assertTrue(event_matches_window(
+            _ev(99.0, 99.949, k), self.W))      # within floored second
         self.assertFalse(event_matches_window(
-            _ev(99.0, 99.949, k), self.W))      # just outside
+            _ev(98.0, 98.4, k), self.W))        # > 1 s before the window
         self.assertTrue(event_matches_window(
             _ev(100.55, 101.0, k), self.W))     # first == end + tol
         self.assertFalse(event_matches_window(
@@ -620,9 +622,63 @@ class JoinLaw(unittest.TestCase):
 
     def test_key_mismatch_and_malformed_keys(self):
         self.assertFalse(event_matches_window(
-            _ev(100.0, 100.2, ["1.1.1.1|5|2.2.2.2|81|6|100.1"]), self.W))
+            _ev(100.0, 100.2, ["1.1.1.1|5|3.3.3.3|80|6|100.1"]), self.W))
         self.assertFalse(event_matches_window(
             _ev(100.0, 100.2, ["garbage", "a|b"]), self.W))
+
+
+class JoinLawAmendment(unittest.TestCase):
+    """Owner-approved amendment 2026-09-24 (spec section 9): the event
+    span is floored to whole seconds by the decision-key timestamp, so
+    the time prong compares at second resolution; and replayed sweeps
+    re-randomize ephemeral source ports, so the key prong falls back to
+    the stable (src_ip, dst_ip, proto) triple when exact keys miss.
+    Measured failure driving this: evaluation_report.json S1 had 2/2
+    sweep events fired with sweep_recall 0.0."""
+
+    # the measured S1 shape: sub-second window, pinned capture keys
+    W = _win("W1:PortScan", 100.7211607, 100.786166,
+             {"10.0.0.9:1-10.0.0.5:36684-6"})
+
+    def test_floored_event_joins_subsecond_window(self):
+        ev = _ev(100.0, 100.0,
+                 ["10.0.0.9|80|10.0.0.5|46600|6|2026-09-14 22:10:48"])
+        self.assertTrue(event_matches_window(ev, self.W))
+
+    def test_replayed_ephemeral_ports_join_via_triple(self):
+        # exact key law cannot match: neither 46600 nor 80-pairing is
+        # pinned in the window keys; the stable triple does
+        ev = _ev(100.7, 100.8,
+                 ["10.0.0.9|80|10.0.0.5|46600|6|2026-09-14 22:10:48"])
+        self.assertTrue(event_matches_window(ev, self.W))
+
+    def test_triple_mismatch_still_rejects(self):
+        ev = _ev(100.7, 100.8,
+                 ["10.0.0.9|80|10.0.0.7|46600|6|2026-09-14 22:10:48"])
+        self.assertFalse(event_matches_window(ev, self.W))
+        ev6 = _ev(100.7, 100.8,
+                  ["10.0.0.9|80|10.0.0.5|46600|17|2026-09-14 22:10:48"])
+        self.assertFalse(event_matches_window(ev6, self.W))
+
+    def test_second_before_window_still_rejects(self):
+        ev = _ev(98.0, 98.9,
+                 ["10.0.0.9|80|10.0.0.5|46600|6|2026-09-14 22:10:48"])
+        self.assertFalse(event_matches_window(ev, self.W))
+
+
+class AmendedCorrelationMetrics(unittest.TestCase):
+    def test_floored_replayed_sweep_scores_recall_and_precision_1(self):
+        windows = [_win("W1:PortScan", 100.7211607, 100.786166,
+                        {"10.0.0.9:1-10.0.0.5:36684-6"}),
+                   _win("W2:WebScan", 200.0, 200.5,
+                        {"3.3.3.3:5-4.4.4.4:80-6"})]
+        events = [_ev(100.0, 100.0,
+                      ["10.0.0.9|80|10.0.0.5|46600|6|2026-09-14 22:10:48"])]
+        m = calculate_correlation_metrics(events, [], windows, [])
+        self.assertEqual(m["sweep_class_windows"], 1)
+        self.assertEqual(m["sweep_events"], 1)
+        self.assertEqual(m["sweep_recall"], 1.0)
+        self.assertEqual(m["sweep_event_precision"], 1.0)
 
 
 class CorrelationMetrics(unittest.TestCase):

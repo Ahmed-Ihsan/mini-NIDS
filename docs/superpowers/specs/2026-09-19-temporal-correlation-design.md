@@ -259,6 +259,36 @@ never a crash — backward compatible with old runs).
 10. Harness: event↔window join (both orientations, tol edges), null
     rules, regression block (drift fails loudly).
 
+**Join-law amendment (owner-approved, 2026-09-24).** The §9 law failed
+on both prongs against the pinned D27 fixtures: the event span is
+floored to whole seconds by the decision-key timestamp contract, so a
+millisecond window comparison dropped every sub-second-offset window
+(measured: S1 fired 2/2 sweep events — one per PortScan window — with
+`sweep_recall 0.0` / `sweep_event_precision 0.0`,
+`out/eval/evaluation_report.json`); and replayed sweeps re-randomize
+ephemeral source ports, so exact keys cannot intersect the capture-
+pinned window keys. Amended law:
+
+1. **Time prong at second resolution:** overlap iff
+   `window.end + tol >= event.first_ts` AND
+   `event.last_ts + SECOND_FLOOR_S >= window.start - tol`
+   (`SECOND_FLOOR_S = 1.0` — the flooring granularity of the decision-
+   key timestamp, a contract consequence, not a tuned parameter).
+   Events in the second immediately before a window now join; more
+   than one second away still reject.
+2. **Key prong fallback:** exact bidirectional keys first (unchanged);
+   if no intersection, the stable `(src_ip, dst_ip, proto)` triple of
+   each well-formed key, both orientations (the ephemeral source port
+   is non-deterministic across replays by definition; precision stays
+   guarded by the ≥ `K_V` distinct-port trigger).
+
+Detection, verdicts, parameters (§8), and the live channel are
+untouched — this amends the EVALUATION join only. Live demonstration
+evidence (§10-5): real gateway session 2026-09-24, run
+`out/live_runs/service/run-20260923T220746Z-520994`, event COR-000001
+`sweep_vertical` — 7,590 distinct ports in 2 s from the live nmap
+`sT` phase against 192.168.31.1.
+
 ## 12. Contract / manifest impact
 
 1. `PRODUCT_CONTRACTS.md`: new "§7 Correlation Channel Schema (v1)" —
