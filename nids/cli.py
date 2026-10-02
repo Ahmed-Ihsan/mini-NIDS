@@ -93,15 +93,28 @@ Provenance
 #               Additive audit tooling: the frozen detector, its
 #               artifacts and every product output path are untouched
 #               (spec: docs/superpowers/specs/2026-09-30-lab-attack-
-#               evaluation-design.md).
+#               evaluation-design.md);
+#           (16) B6 incident syslog sink (2026-10-03): live/replay
+#               gain --syslog PATH — the local syslog socket (e.g.
+#               /dev/log) that receives ONE message (JSON body) per
+#               closed incident (nids.sink.IncidentSyslogSink,
+#               facility LOG_USER, level WARNING); the PATH is
+#               validated/constructed BEFORE the scorer load and any
+#               run-dir allocation (an unusable socket prints the
+#               reason to stderr and exits 2, starting nothing);
+#               omitted = the sink is DISABLED and every output stays
+#               byte-identical (enabled runs add an `alert_sink` block
+#               to live_report.json) (spec 2026-09-28 §5 B6).
 
 Usage:
   python3 -m nids.cli replay PCAP [PCAP...] [--eve PATH] [--out DIR]
                         [--known-resolvers IP[,IP...]] [--triage FILE]
+                        [--syslog PATH]
   python3 -m nids.cli live -i IFACE [--pcap-stream FIFO] [--eve PATH]
                         [--out DIR] [--record-features]
                         [--checkpoint-s S]
                         [--known-resolvers IP[,IP...]] [--triage FILE]
+                        [--syslog PATH]
   python3 -m nids.cli status  [--out DIR]
   python3 -m nids.cli doctor  [--out DIR] [--eve PATH]
   python3 -m nids.cli verify
@@ -188,34 +201,56 @@ def _triage_rules_or_exit(args):
         return 2
 
 
+def _syslog_sink_or_exit(args):
+    """B6: construct the incident syslog sink BEFORE anything expensive
+    happens (scorer load, run-dir allocation) — same refusal law as B3/
+    B4. An unusable --syslog PATH (missing/dead socket) prints the
+    reason to stderr and returns 2; omitted = the sink is DISABLED
+    (None flows through and every output stays byte-identical)."""
+    if getattr(args, "syslog", None) is None:
+        return None
+    from .sink import IncidentSyslogSink
+    try:
+        return IncidentSyslogSink(args.syslog)
+    except (ValueError, OSError) as e:
+        print("nids: invalid --syslog: %s" % e, file=sys.stderr)
+        return 2
+
+
 def cmd_replay(args):
-    # B3/B4 (deltas 12/13): validation FIRST — an invalid list or
-    # triage file must refuse to start (exit 2) without loading the
-    # scorer or littering a run dir
+    # B3/B4/B6 (deltas 12/13/16): validation FIRST — an invalid list,
+    # triage file or syslog socket must refuse to start (exit 2)
+    # without loading the scorer or littering a run dir
     resolvers = _known_resolvers_or_exit(args)
     if resolvers == 2:
         return 2
     triage = _triage_rules_or_exit(args)
     if triage == 2:
+        return 2
+    syslog = _syslog_sink_or_exit(args)
+    if syslog == 2:
         return 2
     from .alerts import LiveTeacher
     from .runtime import allocate_run_dir, run_replay
     teacher = LiveTeacher(args.eve) if args.eve else None
     out_dir = args.out or str(allocate_run_dir(DEFAULT_OUT, "replay"))
     run_replay(args.pcaps, out_dir, _scorer(), teacher=teacher,
-               known_resolvers=resolvers, triage=triage)
+               known_resolvers=resolvers, triage=triage, syslog=syslog)
     return 0   # report is on disk; a truthy return here would exit(1)
 
 
 def cmd_live(args):
-    # B3/B4 (deltas 12/13): validation BEFORE the scorer load / run
-    # dir, like cmd_replay — and before the signal handlers, which are
-    # only needed once the (30s) load begins
+    # B3/B4/B6 (deltas 12/13/16): validation BEFORE the scorer load /
+    # run dir, like cmd_replay — and before the signal handlers, which
+    # are only needed once the (30s) load begins
     resolvers = _known_resolvers_or_exit(args)
     if resolvers == 2:
         return 2
     triage = _triage_rules_or_exit(args)
     if triage == 2:
+        return 2
+    syslog = _syslog_sink_or_exit(args)
+    if syslog == 2:
         return 2
     import signal
     import threading
@@ -248,7 +283,8 @@ def cmd_live(args):
                            capture_err_log=err_log,
                            stop_event=stop,
                            checkpoint_s=args.checkpoint_s,
-                           known_resolvers=resolvers, triage=triage)
+                           known_resolvers=resolvers, triage=triage,
+                           syslog=syslog)
     _finish_pointer(args.out, run_dir, report)
     return 0
 
@@ -573,6 +609,13 @@ def main(argv=None):
                          "(validated before start; invalid file "
                          "refuses to start); omitted = the triage "
                          "layer is disabled")
+    rp.add_argument("--syslog", default=None,
+                    help="B6: local syslog socket that receives ONE "
+                         "message (JSON body) per closed incident, "
+                         "e.g. /dev/log (validated before start; an "
+                         "unusable socket refuses to start); "
+                         "omitted = the incident syslog sink is "
+                         "disabled")
 
     lv = sub.add_parser("live", help="live mode on an interface")
     lv.add_argument("-i", "--iface", required=True)
@@ -601,6 +644,13 @@ def main(argv=None):
                          "(validated before start; invalid file "
                          "refuses to start); omitted = the triage "
                          "layer is disabled")
+    lv.add_argument("--syslog", default=None,
+                    help="B6: local syslog socket that receives ONE "
+                         "message (JSON body) per closed incident, "
+                         "e.g. /dev/log (validated before start; an "
+                         "unusable socket refuses to start); "
+                         "omitted = the incident syslog sink is "
+                         "disabled")
 
     st = sub.add_parser("status", help="last run summary")
     st.add_argument("--out", default=str(DEFAULT_OUT))

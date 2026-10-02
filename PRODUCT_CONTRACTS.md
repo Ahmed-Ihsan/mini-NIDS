@@ -562,3 +562,54 @@ reducer (measured safe yield ≈ 2% allow / 0.3% ioc of `uncertain`).
   with their % of uncertain (allow) and of uncertain+normal (ioc).
   Read-only: it never writes anything. Run triage-sim BEFORE enabling
   any entry.
+
+### 8.1 Incident syslog sink (V1.10)
+
+Optional egress of closed incidents to the LOCAL syslog daemon
+(`nids/sink.py`; spec:
+`docs/superpowers/specs/2026-09-28-v110-hardening-and-triage-design.md`
+section 5 B6). **OFF by default**: with no `--syslog PATH` on
+`live`/`replay` no socket is touched, no message is sent, no sender
+thread exists, and every output — including the exact
+`live_report.json` key set — is byte-identical.
+
+- **One message per closed incident** (any `close_reason`): the
+  aggregator forwards the closed record through its additive
+  `on_close` hook AFTER the incidents.jsonl line is on disk; the
+  message body is EXACTLY that record, serialized with
+  `json.dumps(record, sort_keys=True)`, sent via
+  `logging.handlers.SysLogHandler(address=PATH)` at facility
+  `LOG_USER`, level `WARNING` (PRI `<12>` — an incident is an alert
+  the operator must notice; ERROR/CRITICAL are reserved for the
+  sink's own failures).
+- **Never blocks or fails detection** (binding): `submit` runs under
+  the aggregator's lock and only enqueues — non-blocking, O(1), no
+  encoding, no I/O, never raises; JSON serialization and the syslog
+  send happen on the sink's single daemon sender thread; the
+  aggregator additionally swallows any sink exception. The
+  incidents.jsonl record is byte-identical with and without the sink.
+- **Bounded queue, drop-oldest:** cap 1,000 (`queue_cap`); when full
+  the OLDEST queued incident is dropped and counted (`dropped`). A
+  dead or slow syslog socket can therefore lose forwarding evidence
+  (counted, never silent in the report) but can never grow memory or
+  stall detection. Handler exceptions are counted (`send_errors`),
+  never propagated, and the sender keeps running.
+- **Startup refusal:** `--syslog PATH` is validated/constructed
+  BEFORE the scorer load and any run-dir allocation (same law as
+  `--triage`) — an unusable socket (missing path, dead daemon) prints
+  `nids: invalid --syslog: <reason>` to stderr and exits 2, starting
+  nothing. (Note: since Python 3.13 SysLogHandler swallows connect
+  errors at construction, so the factory probes the socket itself.)
+- **Bounded shutdown:** at run end (after the aggregator's
+  `end_of_run` flush, so every close is forwarded) the sink drains
+  its queue and stops within a bounded timeout — a hung syslog
+  target delays shutdown by at most that timeout, never forever.
+- **Reporting:** the final `live_report.json` gains an
+  `"alert_sink"` block ONLY when the sink is enabled (disabled runs
+  carry no `alert_sink` key):
+  `{"enabled": true, "target": PATH, "queue_cap": 1000, "sent": n,
+  "dropped": n, "send_errors": n, "pending_at_stop": n}`
+  (`pending_at_stop` = queue length at the moment stop was
+  requested).
+- **Webhook/remote egress is out of scope** for this version: the
+  local syslog socket is the only supported target.

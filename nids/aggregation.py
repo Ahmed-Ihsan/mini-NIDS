@@ -20,6 +20,13 @@ Provenance
 #           V1.9 P0-1 hardening: startup no longer deletes
 #           incidents.jsonl — evidence is never destroyed; run
 #           isolation is the caller's duty (run-id directories).
+#           V1.10 B6 (2026-10-03): optional on_close callback (default
+#           None) — called with the closed record AFTER the line is on
+#           disk in incidents.jsonl (incident syslog sink,
+#           nids.sink). Its exceptions are swallowed: the aggregator
+#           must never fail because of the sink. With on_close unset
+#           the record — and every byte of incidents.jsonl — is
+#           identical to the pre-B6 law.
 """
 import json
 import math
@@ -89,12 +96,13 @@ class AlertAggregator:
 
     def __init__(self, incidents_path, gap_s=INACTIVITY_GAP_S,
                  max_lifetime_s=MAX_LIFETIME_S, runtime_version="V1.9",
-                 enrich=None):
+                 enrich=None, on_close=None):
         self.path = Path(incidents_path)
         self.gap_s = float(gap_s)
         self.max_lifetime_s = float(max_lifetime_s)
         self.runtime_version = str(runtime_version)
         self.enrich = enrich                  # Step 3: additive incident
+        self.on_close = on_close              # B6: additive incident sink
         self.path.parent.mkdir(parents=True, exist_ok=True)
         # P0-1 hardening: NO unlink — evidence is never deleted at
         # startup; run isolation is the caller's duty (run-id dirs)
@@ -228,6 +236,15 @@ class AlertAggregator:
         self._n_incidents += 1
         sig = inc["signature"]
         self._by_signature[sig] = self._by_signature.get(sig, 0) + 1
+        # B6 (2026-10-03): the line above is already on disk; the sink
+        # gets the SAME record. The aggregator must never fail because
+        # of the sink: any exception is swallowed here. With on_close
+        # unset nothing changes (byte-identical record and file).
+        if self.on_close is not None:
+            try:
+                self.on_close(out)
+            except Exception:
+                pass
 
     # -- shutdown / metrics -------------------------------------------
     def stop_flush(self):

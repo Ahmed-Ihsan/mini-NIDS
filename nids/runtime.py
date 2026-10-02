@@ -112,7 +112,22 @@ Provenance
 #                byte-identical; the live_report.json gains a `triage`
 #                block ONLY when the layer is enabled (with triage=None
 #                every output is byte-identical to delta 15)
-#                (spec 2026-09-28 §5 B4).
+#                (spec 2026-09-28 §5 B4);
+#           (17) B6 incident syslog sink (2026-10-03): an optional
+#                injected IncidentSyslogSink (nids.sink) receives every
+#                closed incident via the aggregator's additive on_close
+#                hook (nids.aggregation) — submit only enqueues (never
+#                blocks, never raises, drop-oldest past the 1,000 cap)
+#                and the sink's own daemon thread forwards the record
+#                as ONE syslog message (JSON body). None = disabled:
+#                incidents.jsonl and every report key stay
+#                byte-identical; enabled runs add an `alert_sink`
+#                block to live_report.json ONLY when the sink is
+#                enabled (same law as the `triage` block). The sink is
+#                stopped with a bounded timeout AFTER the aggregator's
+#                end_of_run flush, so every close of the run —
+#                including end_of_run — is forwarded (spec
+#                2026-09-28 §5 B6).
 """
 import array
 import json
@@ -141,6 +156,9 @@ PSI_MIN_SAMPLE = 200  # live PSI guard
 RUNTIME_VERSION = "V1.9"
 
 RECENT_KEYS_MAX = 65536  # A1 duplicate guard cap (oldest evicted)
+
+SYSLOG_STOP_TIMEOUT_S = 5.0  # B6: bounded sink shutdown — the run tail
+                             # must never hang on a dead syslog socket
 
 
 def jappend(path, obj: dict) -> None:
@@ -411,7 +429,7 @@ class Pipeline:
 
     def __init__(self, mode, scorer, out_dir, teacher=None,
                  record_features=False, known_resolvers=None,
-                 triage=None):
+                 triage=None, syslog=None):
         self.mode = mode
         self.scorer = scorer
         self.teacher = teacher if teacher is not None else _DegradedTeacher()
@@ -425,6 +443,11 @@ class Pipeline:
         # report carries no `triage` key (byte-identical outputs).
         self.triage = triage
         self.triage_path = self.out_dir / "triage.jsonl"
+        # B6 (delta 17): injected IncidentSyslogSink (nids.sink) or
+        # None. None = sink disabled: no socket is touched, and the
+        # aggregator's on_close hook stays unset (byte-identical
+        # incidents.jsonl and no `alert_sink` report key).
+        self.syslog = syslog
         # handle_flow runs on the capture AND the sweeper thread: the
         # rule counters and triage.jsonl appends are serialized here
         self._triage_lock = threading.Lock()
@@ -469,7 +492,12 @@ class Pipeline:
         self.aggregator = AlertAggregator(
             self.out_dir / "incidents.jsonl",
             runtime_version=RUNTIME_VERSION,
-            enrich=self.correlation.enrich_incident)
+            enrich=self.correlation.enrich_incident,
+            # B6 (delta 17): forward every closed incident to the
+            # sink — submit() is non-blocking/never-raises, so the
+            # aggregator's lock is never held hostage
+            on_close=(self.syslog.submit
+                      if self.syslog is not None else None))
 
     def sink(self, event: dict):
         jappend(self.events_path, event)
@@ -861,6 +889,12 @@ class Pipeline:
         # horizontal event referenced by 0 incidents, 3C joined 62/62).
         correlation = self.correlation.stop_flush()
         agg = self.aggregator.stop_flush()
+        # B6 (delta 17): every close of the run (including the
+        # end_of_run flushes above) is already on the sink's queue;
+        # drain and stop it BOUNDED — a dead/hung syslog socket may
+        # lose forwarding (counted) but must never hang the tail
+        if self.syslog is not None:
+            self.syslog.stop(timeout_s=SYSLOG_STOP_TIMEOUT_S)
         teacher_done = time.time()
         # Delta 11: no teacher in the tree consumes the flows argument
         # (LiveTeacher, _DegradedTeacher, test stubs ignore it) — pass an
@@ -914,6 +948,10 @@ class Pipeline:
         # is enabled — disabled runs keep today's exact report keys.
         if self.triage is not None:
             report["triage"] = self.triage.summary()
+        # B6 (delta 17): same law as `triage` — the `alert_sink` block
+        # exists ONLY when the sink is enabled.
+        if self.syslog is not None:
+            report["alert_sink"] = self.syslog.summary()
         return report
 
 
@@ -943,15 +981,18 @@ class CheckpointThread(threading.Thread):
 
 
 def run_replay(pcaps, out_dir, scorer, teacher=None, known_resolvers=None,
-               triage=None):
+               triage=None, syslog=None):
     """Replay assembly (v13 run_replay; scorer/teacher injected). B3
     (delta 15): known_resolvers feeds the correlation channel's DNS
     detector (None = disabled). B4 (delta 16): triage (a TriageRules
     or None) runs post-detection; None keeps every output
-    byte-identical and creates no triage.jsonl."""
+    byte-identical and creates no triage.jsonl. B6 (delta 17): syslog
+    (an IncidentSyslogSink or None) forwards every closed incident;
+    None keeps every output byte-identical."""
     from .capture import run_replay_pcaps
     p = Pipeline("replay", scorer, out_dir, teacher=teacher,
-                 known_resolvers=known_resolvers, triage=triage)
+                 known_resolvers=known_resolvers, triage=triage,
+                 syslog=syslog)
     if p.teacher.degraded:
         p.sink({"type": "teacher_warning", "warning": p.teacher.warning})
     p.worker = AuditWorker(p.sink, p.out_dir)
@@ -978,7 +1019,7 @@ def run_live_mode(iface, pcap_stream, out_dir, scorer, eve_path,
                   teacher=None, record_features=False,
                   capture_file=None, capture_err_log=None,
                   stop_event=None, checkpoint_s=60, known_resolvers=None,
-                  triage=None):
+                  triage=None, syslog=None):
     """Live assembly (v13 run_live_mode; scorer/paths injected). F3:
     capture_file selects the no-drop file-tail producer instead of the
     dumpcap stdout pipe. stop_event (SIGTERM-race fix): when the caller
@@ -992,11 +1033,14 @@ def run_live_mode(iface, pcap_stream, out_dir, scorer, eve_path,
     seconds; 0 = off); it is stopped and joined BEFORE run_common_tail,
     so the final report never races a partial write. B4 (delta 16):
     triage (a TriageRules or None) runs post-detection; None keeps
-    every output byte-identical and creates no triage.jsonl."""
+    every output byte-identical and creates no triage.jsonl. B6
+    (delta 17): syslog (an IncidentSyslogSink or None) forwards every
+    closed incident; None keeps every output byte-identical."""
     from .capture import run_live
     p = Pipeline("live", scorer, out_dir, teacher=teacher,
                  record_features=record_features,
-                 known_resolvers=known_resolvers, triage=triage)
+                 known_resolvers=known_resolvers, triage=triage,
+                 syslog=syslog)
     if p.teacher.degraded:
         p.sink({"type": "teacher_warning", "warning": p.teacher.warning})
         print(f"WARNING: {p.teacher.warning}")

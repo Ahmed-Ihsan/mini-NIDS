@@ -61,7 +61,7 @@
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
       "product/v1.9/nids/runtime.py": {
-        "sha256": "4e6938c7219c61e93799770fd8d925e5fa2cc7531ff61067c81ff755715709a9",
+        "sha256": "74beba0f4824fb963306d02cabb63ea780667a00c96051ee6273c2730e279500",
         "state": "extracted",
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
@@ -76,12 +76,12 @@
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
       "product/v1.9/nids/cli.py": {
-        "sha256": "b86b01126d7ff586f4f5b271f106fbc74404a583d2b9e3b0b20157b35df60d9c",
+        "sha256": "860124010b942c669f784fb9bd311e6e2afe83fd45e93dcd88b85af60ba717e7",
         "state": "extracted",
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
       "product/v1.9/nids/aggregation.py": {
-        "sha256": "9b1d36100de9db00830e8891351b1ee0f025d28dab8ac4423468e361fe84433a",
+        "sha256": "a87d28f99504af026df48cc83a6db01ee89a8458eca43957525f1de1bc21abaf",
         "state": "extracted",
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
@@ -93,7 +93,7 @@
       "product/v1.9/nids/labeval.py": {
         "sha256": "4e4e69368c8387a4bfc416a9d86a84f81fe28b1db3efdcd45264a0fc05bf23b7",
         "state": "extracted",
-        "provenance": "header in file (PRODUCT_CONTRACTS.md §4)"
+        "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
       "product/v1.9/nids/correlation.py": {
         "sha256": "4e43140382915d91b6f98469c1fe0a3140701870331920ccc87e023340c705b3",
@@ -112,6 +112,11 @@
       },
       "product/v1.9/nids/queue.py": {
         "sha256": "acb9fda57bb8492c3c620a57cebe2ba63ece0572970ebcd657bc687fdb4a6ad6",
+        "state": "extracted",
+        "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
+      },
+      "product/v1.9/nids/sink.py": {
+        "sha256": "d795f71a05f6c13c2da8dac3681480568899495de4c2216bdd3ee40ee9e7f44c",
         "state": "extracted",
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       }
