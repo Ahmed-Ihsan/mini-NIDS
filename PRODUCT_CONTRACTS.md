@@ -14,7 +14,7 @@ logger MUST emit (no invention of values here — the logger is a later step):
 | Field | Type | Meaning |
 |---|---|---|
 | `ts` | string | ISO-8601 UTC timestamp of the decision |
-| `type` | string | event/record type (`decision`, `teacher_warning`, `d7_trigger`, `update_attempt_denied`, …) |
+| `type` | string | event/record type (`decision`, `teacher_warning`, `ingest_error`, …) |
 | `key` | string | canonical bidirectional 5-tuple + start ts (D1) |
 | `detector_context` | object | per-detector ECDF percentiles actually used (core-4 + multimodz), detector names only |
 | `fused` | number | D28 core-4 weighted percentile score |

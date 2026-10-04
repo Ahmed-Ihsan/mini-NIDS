@@ -127,7 +127,17 @@ Provenance
 #                stopped with a bounded timeout AFTER the aggregator's
 #                end_of_run flush, so every close of the run —
 #                including end_of_run — is forwarded (spec
-#                2026-09-28 §5 B6).
+#                2026-09-28 §5 B6);
+#           (18) D2/Task 2.1 (2026-10-04): the per-case
+#                feedback_queue.jsonl mirror and the per-run
+#                d7_trigger/update_denied loop events are REMOVED — the
+#                teacher confidence never reaches T_TRUST and no update
+#                path exists, so both were pure reporting overhead; the
+#                AuditWorker keeps its bounded counters and, at drain
+#                end, computes ONE PSI drift number (same guard as
+#                before) reported in live_report.json.drift for owner
+#                review only; README invariant 3 (no update/promotion/
+#                training path) is unchanged.
 """
 import array
 import json
@@ -316,15 +326,18 @@ def budget_summary(decisions):
 
 
 class AuditWorker(threading.Thread):
-    """Audit-only feedback mirror (V1.9). Cases are mirrored to
-    feedback_queue.jsonl; at drain end the D7/PSI trigger is EVALUATED AND
-    LOGGED — never executed. On fire: {"type": "update_denied"}.
+    """Audit-only feedback queue (V1.9). Cases are COUNTED only (two
+    bounded counters); at drain end ONE PSI drift number is computed and
+    stored for live_report.json — never executed, no trigger, no update
+    path (delta 18).
 
     Provenance: v13 feedback.py FeedbackWorker; delta (1) update executor
     removed (update_bridge/run_update not carried — no promotion path);
     (2) mirror path parameterized; (3) PSI carried from v06; (4) delta 12:
     bounded counters replace the per-case list (delta 12 in the module
-    header).
+    header); (5) delta 18: the feedback_queue.jsonl mirror and the
+    d7_trigger/update_denied loop events are removed — one reported PSI
+    number only.
     """
 
     def __init__(self, sink, out_dir):
@@ -333,10 +346,15 @@ class AuditWorker(threading.Thread):
         self.sink = sink
         self.out_dir = Path(out_dir)
         # delta 12: bounded counters, never a case list — consumers only
-        # need len(cases) and the trusted count (d7_trigger + report)
+        # need len(cases) and the trusted count (report queue block)
         self.n_cases = 0
         self.n_trusted = 0
-        self.update_result = {"denied": "V1.9 audit-only — no update path"}
+        # delta 18: the single PSI drift number for the report —
+        # computed ONCE at drain end; None/0/False until then (and if
+        # the thread never ran)
+        self.psi_fused = None
+        self.psi_n_live = 0
+        self.psi_exceeds = False
         self.ref_fused = None
         self.live_fused = None
         self._stop = threading.Event()
@@ -352,7 +370,6 @@ class AuditWorker(threading.Thread):
         self._stop.set()
 
     def run(self):
-        mirror = self.out_dir / "feedback_queue.jsonl"
         while not (self._stop.is_set() and self.q.empty()):
             try:
                 case = self.q.get(timeout=0.5)
@@ -361,28 +378,24 @@ class AuditWorker(threading.Thread):
             self.n_cases += 1
             if case.get("trusted"):
                 self.n_trusted += 1
-            jappend(mirror, case)
         self._final_trigger()
 
     def _final_trigger(self):
-        ev = {"type": "d7_trigger", "queue_trusted": self.n_trusted,
-              "n_cases": self.n_cases}
-        fire = self.n_trusted >= TRIGGER_POOL
+        """Delta 18: emits NO loop events (no d7_trigger, no
+        update_denied). At drain end the PSI drift number is computed
+        ONCE with the same guard as the old trigger path and stored as
+        attributes for live_report.json.drift (owner review only)."""
+        self.psi_fused = None
+        self.psi_n_live = 0
+        self.psi_exceeds = False
         if self.live_fused is not None:
             sample = [float(x) for x in self.live_fused]
+            self.psi_n_live = len(sample)
             if self.ref_fused is not None and len(sample) >= PSI_MIN_SAMPLE:
-                psi_val = psi(self.ref_fused,
-                              np.asarray(sample, dtype=np.float64))
-                ev["psi"] = {"psi_fused": round(float(psi_val), 4),
-                             "n_live": len(sample),
-                             "threshold": PSI_THRESHOLD}
-                fire = fire or psi_val > PSI_THRESHOLD
-        ev["fires"] = bool(fire)
-        self.sink(ev)
-        if fire:
-            self.sink({"type": "update_denied",
-                       "reason": "V1.9 has no update/promotion path; "
-                                 "trigger recorded for owner review only"})
+                v = psi(self.ref_fused,
+                        np.asarray(sample, dtype=np.float64))
+                self.psi_fused = round(float(v), 4)
+                self.psi_exceeds = bool(v > PSI_THRESHOLD)
 
 
 class _DegradedTeacher:
@@ -925,7 +938,11 @@ class Pipeline:
                                        self._teacher_lag_max,
                                        self.n_decisions),
             "queue": {"n_cases": self.worker.n_cases,
-                      "update": self.worker.update_result},
+                      "n_trusted": self.worker.n_trusted},
+            "drift": {"psi_fused": self.worker.psi_fused,
+                      "n_live": self.worker.psi_n_live,
+                      "threshold": PSI_THRESHOLD,
+                      "exceeds": self.worker.psi_exceeds},
             "aggregation": agg,
             "correlation": correlation,
             "teacher": {
@@ -938,8 +955,9 @@ class Pipeline:
             "notes": [
                 "V1.9: teacher is metadata/degraded-state support only, "
                 "never a detector input",
-                "V1.9: audit-only queue — D7/PSI trigger logged, never "
-                "executed; no update/promotion/training path exists",
+                "V1.9: audit-only queue — a single PSI drift number is "
+                "reported for owner review; there is no trigger, update, "
+                "promotion or training path",
                 "D28: fusion thresholds/weights loaded from the promoted "
                 "d28_fusion.json artifact",
             ],

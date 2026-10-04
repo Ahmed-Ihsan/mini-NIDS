@@ -82,8 +82,8 @@ What it does:
   The active run (`latest.json` target), unfinished runs and young runs
   are skipped with a reason.
 - Gzips each run's JSONL evidence (`decisions.jsonl`,
-  `engine_decisions.jsonl`, `feedback_queue.jsonl`, `incidents.jsonl`,
-  `correlation.jsonl`, `loop_events.jsonl`, `triage.jsonl`) to
+  `engine_decisions.jsonl`, `incidents.jsonl`, `correlation.jsonl`,
+  `loop_events.jsonl`, `triage.jsonl`) to
   `<name>.gz`, **re-reads the archive and sha256-compares the
   decompressed bytes**, and only then removes the plain file. A
   mismatch keeps the plain file and is reported as an error — nothing

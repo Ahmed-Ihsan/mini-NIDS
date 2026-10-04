@@ -97,8 +97,9 @@ Service: see `service/README.md` (systemd **user** unit, no root).
    research artifacts (PRODUCT_MANIFEST).
 2. **Algorithmic parity** — the product scorer reproduces the research
    scorer (fit_sorted bitwise; S2 golden percentiles/verdicts).
-3. **No update/promotion/training path exists.** The D7/PSI trigger is
-   logged for owner review only.
+3. **No update/promotion/training path exists.** A single PSI drift
+   number is reported for owner review only; there is no trigger,
+   update, promotion or training path.
 4. **The teacher is metadata/degraded-state support, never a detector.**
 
 ## Known limitations

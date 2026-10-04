@@ -44,8 +44,7 @@ systemctl --user stop nids.service      # SIGTERM -> clean flush + report
 `--out` (`product/v1.9/out/live_runs/service`) is a **runs root**: every
 live run gets a fresh `run-<UTC>-<id>/` directory holding
 `decisions.jsonl`, `incidents.jsonl`, `correlation.jsonl`,
-`loop_events.jsonl`, `feedback_queue.jsonl` and the clean-stop
-`live_report.json`. A `latest.json` pointer at the runs root names the
+`loop_events.jsonl` and the clean-stop `live_report.json`. A `latest.json` pointer at the runs root names the
 active run; `status`/`doctor` resolve through it. **Crash or restart
 never deletes prior evidence** — the unlinked-startup behavior is gone.
 

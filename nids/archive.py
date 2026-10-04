@@ -12,9 +12,9 @@ Provenance
 #           ended cleanly) and NOT the latest.json target (the active
 #           run is never touched) and older than --older-than-days
 #           (age = now - mtime of live_report.json). Per evidence file
-#           (decisions.jsonl, engine_decisions.jsonl,
-#           feedback_queue.jsonl, incidents.jsonl, correlation.jsonl,
-#           loop_events.jsonl, triage.jsonl — nothing else): stream to
+#           (decisions.jsonl, engine_decisions.jsonl, incidents.jsonl,
+#           correlation.jsonl, loop_events.jsonl, triage.jsonl —
+#           nothing else): stream to
 #           <name>.gz.tmp (gzip header mtime=0 for reproducibility)
 #           while sha256-ing the plain bytes, fsync, then re-read the
 #           .tmp streaming and sha256 the DECOMPRESSED bytes; the plain
@@ -33,6 +33,9 @@ Provenance
 #           plain .jsonl (status, engine, evaluate) need archived runs
 #           gunzip-ed first. Spec:
 #           docs/superpowers/specs/2026-09-28-v110-hardening-and-triage-design.md §4 A4.
+# delta:    2026-10-04 (D2/Task 2.1): feedback_queue.jsonl removed from
+#           ARCHIVE_FILES — the runtime no longer produces it
+#           (nids/runtime.py delta 18).
 """
 import gzip
 import hashlib
@@ -48,7 +51,6 @@ CHUNK = 1 << 20    # 1 MiB streaming chunks — constant memory
 ARCHIVE_FILES = (
     "decisions.jsonl",
     "engine_decisions.jsonl",
-    "feedback_queue.jsonl",
     "incidents.jsonl",
     "correlation.jsonl",
     "loop_events.jsonl",

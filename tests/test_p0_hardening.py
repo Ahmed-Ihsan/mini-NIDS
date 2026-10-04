@@ -928,13 +928,15 @@ class A1RecentKeyGuard(unittest.TestCase):
 
 
 class AuditWorkerBoundedCounters(unittest.TestCase):
-    """Memory hardening (2026-09-28): the worker mirrors cases to
-    feedback_queue.jsonl but keeps ONLY two bounded counters — in
-    degraded-teacher mode every flow is escalated, so the old per-case
-    list materialized millions of dicts on a long run (OOM before
-    live_report.json could be written)."""
+    """Memory hardening (2026-09-28): the worker keeps ONLY two bounded
+    counters — in degraded-teacher mode every flow is escalated, so the
+    old per-case list materialized millions of dicts on a long run
+    (OOM before live_report.json could be written). Delta 18
+    (2026-10-04): the feedback_queue.jsonl mirror and the
+    d7_trigger/update_denied loop events are gone; at drain end ONE PSI
+    drift number is computed for live_report.json."""
 
-    def test_counters_replace_case_list_and_reach_d7_trigger(self):
+    def test_counters_only_no_mirror_no_trigger_events(self):
         from nids.runtime import AuditWorker
         events = []
         with tempfile.TemporaryDirectory() as td:
@@ -948,17 +950,73 @@ class AuditWorkerBoundedCounters(unittest.TestCase):
             w.stop()
             w.join(timeout=5.0)
             self.assertFalse(w.is_alive())
-            d7 = [e for e in events if e["type"] == "d7_trigger"]
-            self.assertEqual(len(d7), 1)
-            self.assertEqual(d7[0]["n_cases"], 60)
-            self.assertEqual(d7[0]["queue_trusted"], 7)
-            self.assertFalse(d7[0]["fires"])      # 7 < TRIGGER_POOL(50)
             self.assertEqual(w.n_cases, 60)
             self.assertEqual(w.n_trusted, 7)
-            # the mirror is untouched: every case still hit the jsonl
-            self.assertEqual(
-                len((Path(td) / "feedback_queue.jsonl").read_text()
-                    .splitlines()), 60)
+            # delta 18: no mirror file is written and NO loop events
+            # are emitted — no d7_trigger, no update_denied
+            self.assertFalse(
+                (Path(td) / "feedback_queue.jsonl").exists())
+            self.assertEqual(events, [])
+
+    def test_drift_psi_computed_once_at_drain_end(self):
+        """Same guard as the old trigger path: with a ref distribution
+        and >= PSI_MIN_SAMPLE live samples, drain end yields a float
+        psi_fused + bool exceeds; with too few live samples psi_fused
+        stays None. Attributes exist even if the thread never ran."""
+        import numpy as np
+        from nids.runtime import AuditWorker, PSI_MIN_SAMPLE
+        events = []
+        rng = np.random.default_rng(7)
+        ref = rng.normal(0.0, 1.0, 500)
+        with tempfile.TemporaryDirectory() as td:
+            w = AuditWorker(events.append, Path(td))
+            self.assertIsNone(w.psi_fused)
+            self.assertEqual(w.psi_n_live, 0)
+            self.assertFalse(w.psi_exceeds)
+            w.attach_drift(ref, rng.normal(0.0, 1.0, PSI_MIN_SAMPLE + 50))
+            for i in range(3):
+                w.submit({"trusted": False, "key": f"k{i}"})
+            w.start()
+            w.stop()
+            w.join(timeout=5.0)
+            self.assertIsInstance(w.psi_fused, float)
+            self.assertIsInstance(w.psi_exceeds, bool)
+            self.assertFalse(w.psi_exceeds)      # same distribution
+            self.assertEqual(w.psi_n_live, PSI_MIN_SAMPLE + 50)
+            w2 = AuditWorker(events.append, Path(td))
+            w2.attach_drift(ref, [0.1, 0.2])     # too few live samples
+            w2.start()
+            w2.stop()
+            w2.join(timeout=5.0)
+            self.assertIsNone(w2.psi_fused)
+            self.assertEqual(w2.psi_n_live, 2)
+            self.assertFalse(w2.psi_exceeds)
+
+    def test_final_report_carries_drift_block_and_no_queue_update(self):
+        """Delta 18: run_common_tail's report carries the single `drift`
+        PSI block and queue = {n_cases, n_trusted} — no `queue.update`."""
+        import numpy as np
+        from nids.runtime import AuditWorker, Pipeline, PSI_THRESHOLD
+        rng = np.random.default_rng(11)
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            p = Pipeline("replay", _CrashyScorer(), td,
+                         teacher=_OkTeacher())
+            p.worker = AuditWorker(p.sink, td)
+            p.worker.attach_drift(rng.normal(0.0, 1.0, 500),
+                                  rng.normal(0.0, 1.0, 300))
+            p.worker.start()
+            for i in range(4):
+                p.handle_flow(_flow(1000.0 + i, 0.10), "gc")
+            rep = p.run_common_tail({"packets": 0})
+        self.assertEqual(rep["queue"], {"n_cases": 0, "n_trusted": 0})
+        self.assertNotIn("update", rep["queue"])
+        self.assertEqual(set(rep["drift"]),
+                         {"psi_fused", "n_live", "threshold", "exceeds"})
+        self.assertIsInstance(rep["drift"]["psi_fused"], float)
+        self.assertEqual(rep["drift"]["n_live"], 300)
+        self.assertEqual(rep["drift"]["threshold"], PSI_THRESHOLD)
+        self.assertIsInstance(rep["drift"]["exceeds"], bool)
 
 
 # ------------------------------------------------------------------- A2
