@@ -724,11 +724,15 @@ class MemoryHardenedPipeline(unittest.TestCase):
             hit = json.loads(after[3 + 2])
             self.assertEqual(hit["teacher_label"], "attack")
             self.assertEqual(hit["teacher_confidence"], 0.9)
-            self.assertIsNotNone(hit["teacher_latency_ms"])
-            self.assertGreaterEqual(hit["teacher_latency_ms"], 0.0)
+            # delta 19: honest rename — the field is the AGE from the
+            # decision to the end-of-run label merge, not a latency
+            self.assertIsNotNone(hit["teacher_label_age_ms"])
+            self.assertGreaterEqual(hit["teacher_label_age_ms"], 0.0)
+            self.assertNotIn("teacher_latency_ms", hit)
             self.assertEqual(rep["teacher"]["labeled_flows"], 1)
-            self.assertEqual(rep["budgets"]["teacher_max_lag_ms"],
-                             hit["teacher_latency_ms"])
+            self.assertEqual(rep["budgets"]["teacher_max_label_age_ms"],
+                             hit["teacher_label_age_ms"])
+            self.assertNotIn("budget_teacher_ms", rep["budgets"])
 
     def test_merge_skips_externally_truncated_log(self):
         """Evidence-tampering corner: if decisions.jsonl shrinks below
@@ -928,13 +932,16 @@ class A1RecentKeyGuard(unittest.TestCase):
 
 
 class AuditWorkerBoundedCounters(unittest.TestCase):
-    """Memory hardening (2026-09-28): the worker keeps ONLY two bounded
-    counters — in degraded-teacher mode every flow is escalated, so the
+    """Memory hardening (2026-09-28): the worker keeps ONLY a bounded
+    counter — in degraded-teacher mode every flow is escalated, so the
     old per-case list materialized millions of dicts on a long run
     (OOM before live_report.json could be written). Delta 18
     (2026-10-04): the feedback_queue.jsonl mirror and the
     d7_trigger/update_denied loop events are gone; at drain end ONE PSI
-    drift number is computed for live_report.json."""
+    drift number is computed for live_report.json. Delta 19
+    (2026-10-04): the second counter (n_trusted) is gone too — the
+    `trusted` flag never fired with the live Suricata-only teacher and
+    gated nothing."""
 
     def test_counters_only_no_mirror_no_trigger_events(self):
         from nids.runtime import AuditWorker
@@ -944,14 +951,17 @@ class AuditWorkerBoundedCounters(unittest.TestCase):
             self.assertFalse(hasattr(w, "cases"),
                              "per-case list is back — OOM risk")
             for i in range(60):
-                w.submit({"trusted": i < 7, "correction": "c",
-                          "key": f"k{i}"})
+                w.submit({"correction": "c", "key": f"k{i}"})
             w.start()
             w.stop()
             w.join(timeout=5.0)
             self.assertFalse(w.is_alive())
             self.assertEqual(w.n_cases, 60)
-            self.assertEqual(w.n_trusted, 7)
+            # delta 19: the dead n_trusted counter is gone — the
+            # `trusted` flag never fired with the live Suricata-only
+            # teacher (confidence <= 0.65 < old T_TRUST 0.80)
+            self.assertFalse(hasattr(w, "n_trusted"),
+                             "n_trusted is back — dead metric revived")
             # delta 18: no mirror file is written and NO loop events
             # are emitted — no d7_trigger, no update_denied
             self.assertFalse(
@@ -975,7 +985,7 @@ class AuditWorkerBoundedCounters(unittest.TestCase):
             self.assertFalse(w.psi_exceeds)
             w.attach_drift(ref, rng.normal(0.0, 1.0, PSI_MIN_SAMPLE + 50))
             for i in range(3):
-                w.submit({"trusted": False, "key": f"k{i}"})
+                w.submit({"key": f"k{i}"})
             w.start()
             w.stop()
             w.join(timeout=5.0)
@@ -994,7 +1004,8 @@ class AuditWorkerBoundedCounters(unittest.TestCase):
 
     def test_final_report_carries_drift_block_and_no_queue_update(self):
         """Delta 18: run_common_tail's report carries the single `drift`
-        PSI block and queue = {n_cases, n_trusted} — no `queue.update`."""
+        PSI block and queue = {n_cases} (delta 19: no n_trusted) — no
+        `queue.update`."""
         import numpy as np
         from nids.runtime import AuditWorker, Pipeline, PSI_THRESHOLD
         rng = np.random.default_rng(11)
@@ -1009,7 +1020,7 @@ class AuditWorkerBoundedCounters(unittest.TestCase):
             for i in range(4):
                 p.handle_flow(_flow(1000.0 + i, 0.10), "gc")
             rep = p.run_common_tail({"packets": 0})
-        self.assertEqual(rep["queue"], {"n_cases": 0, "n_trusted": 0})
+        self.assertEqual(rep["queue"], {"n_cases": 0})
         self.assertNotIn("update", rep["queue"])
         self.assertEqual(set(rep["drift"]),
                          {"psi_fused", "n_live", "threshold", "exceeds"})
@@ -1070,17 +1081,17 @@ class A2PartialReportCheckpoint(unittest.TestCase):
             self.assertEqual(r["route_counts"], {"confident_normal": 4})
             self.assertEqual(r["emitter_counts"], {"gc": 4})
             self.assertEqual(r["duplicates_suppressed"], 0)
-            self.assertEqual(r["queue"], {"n_cases": 0, "n_trusted": 0})
+            self.assertEqual(r["queue"], {"n_cases": 0})
             self.assertEqual(r["run_dir"], str(td))
             self.assertNotIn("decisions", r)
             self.assertTrue(self._no_lists(r), "per-decision data leaked")
             self.assertFalse(
                 (td / "live_report.partial.json.tmp").exists())
-            # a checkpoint may fire before the worker is wired: 0/0
+            # a checkpoint may fire before the worker is wired: 0
             bare = Pipeline("live", _CrashyScorer(), td,
                             teacher=_OkTeacher())
             self.assertEqual(bare.partial_snapshot(_time.time())["queue"],
-                             {"n_cases": 0, "n_trusted": 0})
+                             {"n_cases": 0})
 
     def test_write_partial_failure_never_raises_keeps_previous(self):
         """Atomicity: any failure inside the checkpoint (tmp write or

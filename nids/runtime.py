@@ -4,7 +4,7 @@ Provenance
 # origin:   v13-live-inline/scripts/live_pipeline.py (Pipeline, route_counts,
 #           emitter_counts, budget_summary, run_replay/run_live_mode/status)
 #           v13-live-inline/scripts/feedback.py (FeedbackWorker -> AuditWorker)
-#           v13-live-inline/scripts/common.py (flow_key, jappend, T_TRUST,
+#           v13-live-inline/scripts/common.py (flow_key, jappend,
 #           PSI_THRESHOLD, PSI_MIN_SAMPLE, TRIGGER_POOL)
 #           v02-teacher/scripts/teacher_label.py (canon via nids.alerts)
 #           v06-feedback-loop/scripts/feedback_loop.py (psi)
@@ -138,6 +138,23 @@ Provenance
 #                before) reported in live_report.json.drift for owner
 #                review only; README invariant 3 (no update/promotion/
 #                training path) is unchanged.
+#           (19) D2/Task 2.2 (2026-10-04): the dead `trusted` notion is
+#                REMOVED — the live teacher is Suricata-only (one
+#                engine), so confidence tops out at 0.65, never reaches
+#                the old T_TRUST=0.80, and the flag gated nothing (no
+#                update path exists). T_TRUST, the per-case `trusted`
+#                flag and the AuditWorker n_trusted counter are gone —
+#                the report queue block is {n_cases} only; the
+#                confidence values themselves are unchanged. The
+#                mislabeled teacher latency is renamed honestly:
+#                teacher_latency_ms -> teacher_label_age_ms (per
+#                decision) and teacher_max_lag_ms ->
+#                teacher_max_label_age_ms (report) — it measures the
+#                age from a decision to the END-OF-RUN label merge
+#                (scales with run length; batched at run end, not a
+#                real-time latency), so the meaningless 60 s
+#                budget_teacher_ms is dropped; budget_scoring_ms stays
+#                (scoring latency is a real SLA).
 """
 import array
 import json
@@ -158,7 +175,6 @@ from .correlation import CorrelationChannel
 from .alerts import canon
 from .features import build_vector
 
-T_TRUST = 0.80        # D2 trusted flag (audit classification only)
 TRIGGER_POOL = 50     # D7 (audit signal only — never executed)
 PSI_THRESHOLD = 0.2   # D7 (audit signal only)
 PSI_MIN_SAMPLE = 200  # live PSI guard
@@ -300,18 +316,20 @@ def emitter_counts(decisions):
 def _budget_summary(latencies, teacher_lag_max, n):
     """Budget block from bounded aggregates (delta 11): p50/p99 via
     np.percentile over EVERY scoring latency (exact, 8 B/flow), plain
-    max, and the largest teacher lag over labeled lines (None if none).
-    Values are identical to the decision-list derivation."""
+    max, and the largest teacher label age over labeled lines (None if
+    none). Values are identical to the decision-list derivation."""
     lat = np.array(latencies, dtype=np.float64)
     return {
         "n": n,
         "scoring_p50_ms": round(float(np.percentile(lat, 50)), 2) if len(lat) else None,
         "scoring_p99_ms": round(float(np.percentile(lat, 99)), 2) if len(lat) else None,
         "scoring_max_ms": round(float(lat.max()), 2) if len(lat) else None,
-        "teacher_max_lag_ms": round(teacher_lag_max, 1)
+        # delta 19: the max AGE from a decision to the end-of-run label
+        # merge — scales with run length (labels are batched at run
+        # end), so it is not a real-time latency and carries no budget
+        "teacher_max_label_age_ms": round(teacher_lag_max, 1)
         if teacher_lag_max is not None else None,
         "budget_scoring_ms": 5000,
-        "budget_teacher_ms": 60000,
     }
 
 
@@ -320,8 +338,8 @@ def budget_summary(decisions):
     block derived from a decision list. The Pipeline itself no longer
     holds one (delta 11) — the report is built from the aggregates."""
     lat = [d["scoring_latency_ms"] for d in decisions]
-    tl = [d["teacher_latency_ms"] for d in decisions
-          if d["teacher_latency_ms"] is not None]
+    tl = [d["teacher_label_age_ms"] for d in decisions
+          if d["teacher_label_age_ms"] is not None]
     return _budget_summary(lat, max(tl) if tl else None, len(decisions))
 
 
@@ -346,9 +364,8 @@ class AuditWorker(threading.Thread):
         self.sink = sink
         self.out_dir = Path(out_dir)
         # delta 12: bounded counters, never a case list — consumers only
-        # need len(cases) and the trusted count (report queue block)
+        # need len(cases) (report queue block; delta 19 dropped n_trusted)
         self.n_cases = 0
-        self.n_trusted = 0
         # delta 18: the single PSI drift number for the report —
         # computed ONCE at drain end; None/0/False until then (and if
         # the thread never ran)
@@ -376,8 +393,6 @@ class AuditWorker(threading.Thread):
             except queue_mod.Empty:
                 continue
             self.n_cases += 1
-            if case.get("trusted"):
-                self.n_trusted += 1
         self._final_trigger()
 
     def _final_trigger(self):
@@ -477,8 +492,9 @@ class Pipeline:
         # and must survive every rewrite verbatim. The run keeps only
         # bounded aggregates (O(1) per flow): the count, route/emitter
         # histograms, scoring latencies (8-byte doubles — exact
-        # p50/p99/max) and the largest labeled teacher lag. No decision
-        # list: a 48-72h live run can no longer OOM on x_raw records.
+        # p50/p99/max) and the largest labeled teacher label age. No
+        # decision list: a 48-72h live run can no longer OOM on x_raw
+        # records.
         self._decisions_start = (self.decisions_path.stat().st_size
                                  if self.decisions_path.is_file() else 0)
         self.n_decisions = 0
@@ -676,7 +692,7 @@ class Pipeline:
             },
             "teacher_label": None,
             "teacher_confidence": None,
-            "teacher_latency_ms": None,
+            "teacher_label_age_ms": None,
             "flow": self._flow_summary(data),
             "attrs": {k: str(data.get(k)) for k in
                       ("src_ip", "src_port", "dst_ip", "dst_port",
@@ -795,9 +811,9 @@ class Pipeline:
                 if hit and wall is not None:
                     r["teacher_label"] = hit["teacher_label"]
                     r["teacher_confidence"] = hit["confidence"]
-                    r["teacher_latency_ms"] = round(
+                    r["teacher_label_age_ms"] = round(
                         (teacher_done_ts - wall) * 1000.0, 1)
-                    lag = r["teacher_latency_ms"]
+                    lag = r["teacher_label_age_ms"]
                     if lag_max is None or lag > lag_max:
                         lag_max = lag
                     n += 1
@@ -831,7 +847,6 @@ class Pipeline:
                 if not isinstance(r, dict) or r.get("route") != "uncertain":
                     continue
                 hit = self.corr.get(str(r["key"]).rsplit("|", 1)[0])
-                trusted = bool(hit and hit["confidence"] >= T_TRUST)
                 self.worker.submit({
                     "corpus": f"live:{self.mode}",
                     "split": "live",
@@ -839,7 +854,6 @@ class Pipeline:
                     "correction": hit["teacher_label"] if hit
                     else "unadjudicated",
                     "confidence": hit["confidence"] if hit else None,
-                    "trusted": trusted,
                     "key": r["key"],
                     "fused": r["fused"],
                 })
@@ -872,10 +886,10 @@ class Pipeline:
             "route_counts": route,
             "emitter_counts": emitter,
             "budgets": _budget_summary(lat, teacher_lag_max, n),
-            # bounded worker counters (delta 12); 0/0 before the worker
-            # is wired (a checkpoint can fire that early)
-            "queue": {"n_cases": getattr(worker, "n_cases", 0),
-                      "n_trusted": getattr(worker, "n_trusted", 0)},
+            # bounded worker counter (delta 12; delta 19 dropped
+            # n_trusted); 0 before the worker is wired (a checkpoint
+            # can fire that early)
+            "queue": {"n_cases": getattr(worker, "n_cases", 0)},
             "run_dir": str(self.out_dir),
         }
 
@@ -937,8 +951,7 @@ class Pipeline:
             "budgets": _budget_summary(self._scoring_latencies,
                                        self._teacher_lag_max,
                                        self.n_decisions),
-            "queue": {"n_cases": self.worker.n_cases,
-                      "n_trusted": self.worker.n_trusted},
+            "queue": {"n_cases": self.worker.n_cases},
             "drift": {"psi_fused": self.worker.psi_fused,
                       "n_live": self.worker.psi_n_live,
                       "threshold": PSI_THRESHOLD,
