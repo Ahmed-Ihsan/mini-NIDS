@@ -135,15 +135,20 @@ def _window_triples(window):
         if len(parts) != 3:
             continue
         left, right, proto = parts
-        ls, lp = left.split(":") if ":" in left else (None, None)
-        rs, rp = right.split(":") if ":" in right else (None, None)
+        # IP is everything before the LAST colon (port) — rsplit keeps
+        # IPv6 addresses whole and never raises on an unexpected colon
+        # count, so a malformed key is skipped (below) rather than
+        # crashing the whole evaluation.
+        ls = left.rsplit(":", 1)[0] if ":" in left else None
+        rs = right.rsplit(":", 1)[0] if ":" in right else None
         if ls and rs:
             out.add((ls, rs, proto))
             out.add((rs, ls, proto))
     return out
 
 
-def event_matches_window(event, window, tol=DEFAULT_TOL_S):
+def event_matches_window(event, window, tol=DEFAULT_TOL_S,
+                         etriples=None, wtriples=None):
     """The ONE event<->window join law (correlation spec section 9, as
     amended 2026-09-24): the event span overlaps the window at SECOND
     resolution — the event span is floored to whole seconds by the
@@ -164,10 +169,14 @@ def event_matches_window(event, window, tol=DEFAULT_TOL_S):
     wkeys = window["keys"]
     if any(k in wkeys for k in event_keys_bidirectional(event)):
         return True
-    et = set(event_triples(event))
+    # etriples/wtriples let a nested events x windows loop precompute
+    # each side's triple set once instead of O(E*W) times (default None
+    # = compute here, so every other caller is unchanged).
+    et = etriples if etriples is not None else set(event_triples(event))
     if not et:
         return False
-    return bool(et & _window_triples(window))
+    wt = wtriples if wtriples is not None else _window_triples(window)
+    return bool(et & wt)
 
 
 def find_incident_for(decision, incidents):
@@ -288,11 +297,19 @@ def calculate_correlation_metrics(events, incidents, windows,
     sweep = [e for e in events if e.get("type") == "sweep_event"]
     sweep_windows = [w for w in windows
                      if w["id"].split(":", 1)[-1] == "PortScan"]
+    # precompute each side's triple set once — the two nested loops below
+    # would otherwise rebuild them O(E*W) times
+    etr = {id(e): set(event_triples(e)) for e in sweep}
+    wtr = {id(w): _window_triples(w) for w in sweep_windows}
     class_hits = [e for e in sweep
-                  if any(event_matches_window(e, w, tol)
+                  if any(event_matches_window(e, w, tol,
+                                              etriples=etr[id(e)],
+                                              wtriples=wtr[id(w)])
                          for w in sweep_windows)]
     recall_hits = sum(1 for w in sweep_windows
-                      if any(event_matches_window(e, w, tol)
+                      if any(event_matches_window(e, w, tol,
+                                                  etriples=etr[id(e)],
+                                                  wtriples=wtr[id(w)])
                              for e in sweep))
     tagged = [i for i in incidents
               if (i.get("correlation") or {}).get("background_suspect")]

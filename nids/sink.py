@@ -122,7 +122,9 @@ class IncidentSyslogSink:
         # (stderr print, no exception), which would count undelivered
         # messages as `sent` and keep `send_errors` at 0 forever
         self._handler.handleError = _re_raise
-        self._queue = deque(maxlen=self.queue_cap)
+        # a plain deque: submit() does the counted drop-oldest at the cap
+        # (a maxlen here would double-bound it and drop silently/uncounted)
+        self._queue = deque()
         self._cond = threading.Condition()
         self._sent = 0
         self._dropped = 0

@@ -272,6 +272,8 @@ def cmd_live(args):
     scorer = _scorer()                    # load (~30s) happens FIRST...
     if stop.is_set():
         print("live: stop requested during scorer load — clean exit")
+        if syslog is not None:
+            syslog.stop()      # sink thread/socket opened at validation
         return 0
     # ...THEN the run dir + pointer are allocated: a refused/failed
     # load litters neither a run-<id> dir nor latest.json (P0-1)

@@ -665,6 +665,20 @@ class JoinLawAmendment(unittest.TestCase):
                  ["10.0.0.9|80|10.0.0.5|46600|6|2026-09-14 22:10:48"])
         self.assertFalse(event_matches_window(ev, self.W))
 
+    def test_ipv6_and_malformed_window_keys_skipped_not_crash(self):
+        # a window key whose endpoints carry extra colons (IPv6, or a
+        # malformed triple) must be skipped, never raise ValueError out
+        # of the triple parser and abort the whole evaluation
+        ev = _ev(100.7, 100.8,
+                 ["10.0.0.9|80|10.0.0.5|46600|6|2026-09-14 22:10:48"])
+        w_v6 = _win("W1:PortScan", 100.7211607, 100.786166,
+                    {"fe80::9:1-fe80::5:36684-6", "a:b:c-d:e-6"})
+        self.assertFalse(event_matches_window(ev, w_v6))  # no crash
+        # an IPv6 triple that DOES match still joins (IP kept whole)
+        ev6 = _ev(100.7, 100.8,
+                  ["fe80::9|80|fe80::5|46600|6|2026-09-14 22:10:48"])
+        self.assertTrue(event_matches_window(ev6, w_v6))
+
 
 class AmendedCorrelationMetrics(unittest.TestCase):
     def test_floored_replayed_sweep_scores_recall_and_precision_1(self):

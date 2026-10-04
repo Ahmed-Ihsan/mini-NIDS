@@ -393,13 +393,14 @@ class AuditWorker(threading.Thread):
             except queue_mod.Empty:
                 continue
             self.n_cases += 1
-        self._final_trigger()
+        self._compute_drift()
 
-    def _final_trigger(self):
+    def _compute_drift(self):
         """Delta 18: emits NO loop events (no d7_trigger, no
-        update_denied). At drain end the PSI drift number is computed
-        ONCE with the same guard as the old trigger path and stored as
-        attributes for live_report.json.drift (owner review only)."""
+        update_denied) and triggers nothing. At drain end the PSI drift
+        number is computed ONCE with the same guard as the old trigger
+        path and stored as attributes for live_report.json.drift (owner
+        review only)."""
         self.psi_fused = None
         self.psi_n_live = 0
         self.psi_exceeds = False
