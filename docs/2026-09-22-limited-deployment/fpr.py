@@ -20,6 +20,7 @@ Units are reported SEPARATELY and never mixed:
 Usage:
   python3 fpr.py                       # current live run, summary
   python3 fpr.py --window "02:00" "03:00"   # wall-clock hh:mm filter
+  python3 fpr.py --window "23:00" "01:00"   # windows may wrap midnight
   python3 fpr.py --adjudicate          # interactive y/n per incident
 """
 import argparse
@@ -53,13 +54,37 @@ def load_run(run_dir):
     return rows, incs
 
 
+def _rec_dt(rec):
+    """Local naive datetime of a record, or None if nothing parses.
+
+    Decisions carry `ts` (ISO-8601 string or epoch number/numeric
+    string); incidents carry `first_seen` (epoch float).
+    """
+    for key in ("ts", "first_seen"):
+        v = rec.get(key)
+        if v is None:
+            continue
+        if isinstance(v, str):
+            try:
+                return datetime.fromisoformat(v)
+            except ValueError:
+                pass
+        try:
+            return datetime.fromtimestamp(float(v))
+        except (TypeError, ValueError, OSError, OverflowError):
+            continue
+    return None
+
+
 def in_window(rec, lo, hi):
     if lo is None and hi is None:
         return True
-    try:
-        hm = datetime.fromtimestamp(float(rec["ts"])).strftime("%H:%M")
-    except (ValueError, OSError, KeyError):
-        return True
+    dt = _rec_dt(rec)
+    if dt is None:
+        return False
+    hm = dt.strftime("%H:%M")
+    if lo is not None and hi is not None and lo > hi:
+        return hm >= lo or hm <= hi  # window wraps midnight
     if lo is not None and hm < lo:
         return False
     if hi is not None and hm > hi:
@@ -83,9 +108,18 @@ def main():
             (BASE / "latest.json").read_text())["run_dir"])
     rows, incs = load_run(run_dir)
     lo, hi = (a.window if a.window else (None, None))
-    rows = [r for r in rows if r.get("verdict") != "error"
-            and in_window(r, lo, hi)]
-    incs = [i for i in incs if in_window(i, lo, hi)]
+    unparsed = 0
+
+    def kept(rec):
+        nonlocal unparsed
+        if lo is not None or hi is not None:
+            if _rec_dt(rec) is None:
+                unparsed += 1
+                return False
+        return in_window(rec, lo, hi)
+
+    rows = [r for r in rows if r.get("verdict") != "error" and kept(r)]
+    incs = [i for i in incs if kept(i)]
 
     n = len(rows)
     flags = [r for r in rows if r["verdict"] == "attack"]
@@ -93,6 +127,7 @@ def main():
     print(f"=== FPR measurement — {run_dir.name} ===")
     if a.window:
         print(f"window (wall-clock): {lo}..{hi}")
+        print(f"unparsable timestamps excluded: {unparsed}")
     print(f"\nflows (non-error): {n}")
     print(f"  flagged attack : {len(flags)}  "
           f"(raw per-flow rate {len(flags)/n*100:.2f}%)" if n else "")
