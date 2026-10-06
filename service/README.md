@@ -17,6 +17,45 @@ in the real `systemctl --user` execution context (Step 10 live test).
 - A stop during the ~30 s scorer load exits **cleanly (code 0)** — no
   restart loop, no empty run directory.
 
+## Capture interface: `-i auto` (V1.10, CONTRACTS §8.3)
+
+Interfaces change (Wi-Fi ↔ USB Ethernet): the service previously pinned
+`-i wlp0s20f3` and kept capturing an idle link after the traffic moved
+to a USB Ethernet adapter (`enp0s20f0u4u4`). The unit now runs
+`nids.cli live -i auto`:
+
+- the interface carrying the **IPv4 default route** is resolved fresh
+  at every start (after the scorer load; exit 2, no run-dir litter,
+  when nothing resolves — `Restart=on-failure` retries);
+- a daemon watcher re-checks every 30 s (`--iface-follow-s`, 0 =
+  off): a **different** interface on 2 consecutive checks (debounce —
+  one flap never switches) ends the run through the normal clean path
+  (final `live_report.json` + `latest.json`) and the process exits
+  **code 75**; `Restart=on-failure` then restarts the service **on the
+  new interface**;
+- every run records an `iface_selected` loop event; `-i auto` runs add
+  a `capture` block to `live_report.json` (`switched_to` names the new
+  interface after a move);
+- `python3 -m nids.cli iface` prints the resolved interface
+  (pre-flight check; exit 1 when none).
+
+The Suricata **teacher must follow the same interface**. The root-side
+dispatcher hook (installed once by the owner; the product itself runs
+as the user, no root):
+
+```bash
+sudo install -m 0755 -o root -g root service/suricata-iface-dispatcher.sh /etc/NetworkManager/dispatcher.d/90-suricata-iface
+sudo /etc/NetworkManager/dispatcher.d/90-suricata-iface "" up   (apply once now)
+```
+
+On NetworkManager `up` / `down` / `dhcp4-change` /
+`connectivity-change` events it applies the SAME selection law to
+`$OPTIONS` in `/etc/sysconfig/suricata`: when the `-i` token differs
+from the default-route interface it replaces ONLY that token (flags
+like `--user suricata` are kept), writes the file atomically (one-time
+`.orig` backup) and restarts `suricata`. Idempotent: unchanged or
+unresolvable → no-op. Verify with `journalctl -t suricata-iface`.
+
 ## Install
 
 ```bash

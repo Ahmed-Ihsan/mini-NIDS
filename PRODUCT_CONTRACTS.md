@@ -696,3 +696,67 @@ default**: with no gate flag on `live`/`replay` no gate exists,
   for owner review. Read-only: nothing is ever written under `--runs`.
   At least one of `--mm-floor`/`--mcast` is required (exit 2
   otherwise). Run gate-sim BEFORE enforcing anything (spec §6).
+
+### 8.3 Capture interface selection (V1.10)
+
+The live capture follows the interface that carries the IPv4 default
+route (`nids/netiface.py`) instead of a pinned name — interfaces
+change (Wi-Fi ↔ USB Ethernet), and a pinned `-i` keeps capturing an
+idle link (the service ran on `wlp0s20f3` while the traffic moved to
+`enp0s20f0u4u4`).
+
+- **Selection rule** (`nids.netiface`; the SAME law in the CLI, the
+  runtime follow watcher and the root Suricata dispatcher):
+  parse `/proc/net/route` for IPv4 default routes (`Destination`
+  `00000000`, `RTF_UP` flag set); the LOWEST metric wins, ties are
+  broken by interface name; virtual/container interfaces `lo`,
+  `docker*`, `br-*`, `virbr*`, `veth*`, `vnet*` never qualify;
+  nothing qualifying → `None` (never an error).
+- **`-i auto`** (`nids.cli live`): the interface is resolved AFTER
+  the scorer load (fresh choice) and BEFORE any run-dir allocation.
+  Nothing resolvable prints `nids: -i auto: no default-route
+  interface` to stderr and exits 2, starting nothing — systemd's
+  `Restart=on-failure` retries until a link carries the route. An
+  explicit `-i NAME` behaves exactly as before.
+- **`--iface-follow-s N`** (float; default 30 with `-i auto`,
+  refused exit 2 without it, 0 disables): a daemon watcher
+  re-resolves every N seconds; a DIFFERENT non-`None` interface on
+  **2 consecutive checks** (debounce — one flap never switches; a
+  `None`, e.g. both links down, never switches and resets the
+  debounce) writes ONE loop event
+  `{"type": "iface_changed", "from", "to", "runtime_version"}` and
+  sets the run's stop event, so the run shuts down through the normal
+  clean path (final `live_report.json` + `latest.json` pointer) and
+  `cmd_live` returns **exit code 75** — the systemd restart lands on
+  the new interface.
+- **Evidence:** every live run writes ONE loop event
+  `{"type": "iface_selected", "iface", "mode": "auto"|"explicit",
+  "runtime_version"}` at run start; `-i auto` runs add a `"capture"`
+  block to `live_report.json`
+  `{"iface", "mode": "auto", "follow_s", "switched_to": <iface|null>}`.
+  An explicit `-i` run keeps `live_report.json` byte-identical to the
+  pre-V1.10 contract (the same optional-block law as
+  `triage`/`alert_sink`/`incident_gate`).
+- **Doctor** (`nids.cli doctor --out ROOT --eve PATH`): when both are
+  given and the active run carries an `iface_selected` event, a
+  `teacher_iface` item reports whether the teacher watches the same
+  interface: the LAST ~2,000 eve.json records (seek from the end,
+  bounded memory) are counted per `in_iface`; **PASS** when the
+  dominant interface equals the run's capture interface AND the
+  newest eve event is < 120 s old; **WARN** otherwise (the observed
+  interfaces and the age are reported). Existing doctor items,
+  `degraded_reasons` and `runtime_readiness` are unchanged; a
+  pre-V1.10 run adds no item.
+- **Suricata follower (root, owner-installed):**
+  `service/suricata-iface-dispatcher.sh` is a NetworkManager
+  dispatcher hook (`/etc/NetworkManager/dispatcher.d/90-suricata-iface`)
+  that applies the SAME selection law to the teacher: on `up`,
+  `down`, `dhcp4-change`, `connectivity-change` it recomputes the
+  default interface (`ip -4 route show default`, same exclusions) and,
+  when `$OPTIONS` (`/etc/sysconfig/suricata`) carries a different
+  `-i` token, replaces ONLY that token (flags like `--user suricata`
+  are kept), writes atomically (tmp + mv, one-time `.orig` backup)
+  and restarts `suricata`. Idempotent: unchanged or unresolvable →
+  no-op; logs via `logger -t suricata-iface`.
+- **Pre-flight:** `python3 -m nids.cli iface` prints the resolved
+  interface (exit 1 with a message when none resolves).

@@ -172,6 +172,25 @@ Provenance
 #                outputs; the same law as `triage`/`alert_sink`)
 #                (spec docs/superpowers/specs/2026-10-06-incident-
 #                gate-proposals.md; contract §8.2);
+#           (21) V1.10 capture-interface selection (2026-10-06):
+#                run_live_mode gains an optional iface_meta dict
+#                ({"iface", "mode": "auto"|"explicit", "follow_s"}) —
+#                cmd_live passes it for BOTH -i modes (None keeps
+#                every existing caller byte-identical). It writes ONE
+#                iface_selected loop event at run start; -i auto with
+#                follow_s > 0 additionally starts the debounced
+#                IfaceFollowWatcher (nids.netiface): a confirmed
+#                default-route move writes ONE iface_changed loop
+#                event and sets the RUN's stop event, so the run ends
+#                through the normal clean path (final report +
+#                latest.json) and cmd_live returns exit 75 for the
+#                systemd restart on the new interface. -i auto runs
+#                add a `capture` block
+#                {"iface", "mode": "auto", "follow_s", "switched_to"}
+#                to live_report.json ONLY when the mode is auto
+#                (explicit -i keeps the report byte-identical — the
+#                same law as `triage`/`alert_sink`/`incident_gate`).
+#                Contract: PRODUCT_CONTRACTS.md section 8.3;
 """
 import array
 import json
@@ -1117,7 +1136,7 @@ def run_live_mode(iface, pcap_stream, out_dir, scorer, eve_path,
                   teacher=None, record_features=False,
                   capture_file=None, capture_err_log=None,
                   stop_event=None, checkpoint_s=60, known_resolvers=None,
-                  triage=None, syslog=None, gate=None):
+                  triage=None, syslog=None, gate=None, iface_meta=None):
     """Live assembly (v13 run_live_mode; scorer/paths injected). F3:
     capture_file selects the no-drop file-tail producer instead of the
     dumpcap stdout pipe. stop_event (SIGTERM-race fix): when the caller
@@ -1136,7 +1155,13 @@ def run_live_mode(iface, pcap_stream, out_dir, scorer, eve_path,
     closed incident; None keeps every output byte-identical. D37/D38
     (delta 20): gate (an IncidentGate or None) picks which attack
     decisions become incidents; None keeps every output byte-identical
-    and creates no gate.jsonl."""
+    and creates no gate.jsonl. V1.10 (delta 21): iface_meta
+    ({"iface", "mode": "auto"|"explicit", "follow_s"} or None) — cmd_live
+    passes it for both -i modes; it emits the iface_selected loop event
+    at run start and, under auto with follow_s > 0, runs the debounced
+    default-route follow watcher whose confirmed switch stops the run
+    cleanly and lands in the report's `capture` block (switched_to);
+    None keeps every existing caller byte-identical."""
     from .capture import run_live
     p = Pipeline("live", scorer, out_dir, teacher=teacher,
                  record_features=record_features,
@@ -1155,6 +1180,25 @@ def run_live_mode(iface, pcap_stream, out_dir, scorer, eve_path,
         ckpt = CheckpointThread(p, started, checkpoint_s)
         ckpt.start()
     stop = stop_event if stop_event is not None else threading.Event()
+    # V1.10 (delta 21): capture-interface evidence + the -i auto
+    # follow watcher. The iface_selected loop event is written at run
+    # start for BOTH -i modes; only an auto run with follow_s > 0
+    # starts the watcher — its confirmed switch sets the RUN's stop
+    # event so shutdown takes the normal clean path (report written,
+    # pointer finished) and cmd_live turns switched_to into exit 75.
+    watcher = None
+    if iface_meta is not None:
+        p.sink({"type": "iface_selected",
+                "iface": iface_meta.get("iface"),
+                "mode": iface_meta.get("mode"),
+                "runtime_version": RUNTIME_VERSION})
+        follow_s = float(iface_meta.get("follow_s") or 0)
+        if iface_meta.get("mode") == "auto" and follow_s > 0:
+            from .netiface import IfaceFollowWatcher
+            watcher = IfaceFollowWatcher(
+                iface_meta.get("iface"), follow_s, stop, p.sink,
+                RUNTIME_VERSION)
+            watcher.start()
 
     def bye(signum, frame):
         stop.set()
@@ -1168,12 +1212,26 @@ def run_live_mode(iface, pcap_stream, out_dir, scorer, eve_path,
     stats = run_live(iface, pcap_stream, p.handle_flow, stop,
                      capture_file=capture_file,
                      err_log=capture_err_log)
+    if watcher is not None:       # V1.10: a switch already stopped the
+        watcher.stop()            # RUN; stop the watcher itself bounded
+        watcher.join(timeout=5.0)
     if ckpt is not None:          # A2: stop BEFORE the tail — the final
         ckpt.stop()               # report must never race a partial write
         ckpt.join(timeout=5.0)
     p.teacher.stop()
     report = p.run_common_tail(stats)
     report["run_dir"] = str(p.out_dir)
+    # V1.10 (delta 21): the `capture` block exists ONLY for -i auto
+    # runs — an explicit -i keeps the report byte-identical (the same
+    # law as `triage`/`alert_sink`/`incident_gate`).
+    if iface_meta is not None and iface_meta.get("mode") == "auto":
+        report["capture"] = {
+            "iface": iface_meta.get("iface"),
+            "mode": "auto",
+            "follow_s": float(iface_meta.get("follow_s") or 0),
+            "switched_to": (watcher.switched_to
+                            if watcher is not None else None),
+        }
     # P0-1: each run owns its directory — the report is written fresh,
     # never merged with a previous run's report
     p.report_path.write_text(json.dumps(report, indent=2))

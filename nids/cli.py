@@ -123,22 +123,45 @@ Provenance
 #               would-drops per rule, incidents ungated -> gated with
 #               the reduction % and the top would-drop services;
 #               writes nothing (spec docs/superpowers/specs/
-#               2026-10-06-incident-gate-proposals.md).
+#               2026-10-06-incident-gate-proposals.md);
+#           (18) V1.10 capture-interface selection (2026-10-06): live
+#               gains `-i auto` — the capture interface is the one
+#               carrying the IPv4 default route (nids.netiface:
+#               lowest metric, ties by name, virtual/container
+#               interfaces excluded), resolved AFTER the scorer load
+#               (fresh choice) and BEFORE any run-dir allocation
+#               (nothing resolves -> "nids: -i auto: no default-route
+#               interface" on stderr and exit 2, starting nothing;
+#               systemd Restart=on-failure retries). New
+#               --iface-follow-s N (float, default 30 under auto,
+#               refused exit 2 without -i auto, 0 disables): a daemon
+#               watcher re-resolves every N s and, on a DIFFERENT
+#               non-None interface on 2 consecutive checks (debounce),
+#               writes ONE iface_changed loop event, stops the run
+#               through the normal clean path and makes cmd_live
+#               return exit 75 — the systemd restart lands on the new
+#               interface. Every live run writes ONE iface_selected
+#               loop event at start; -i auto runs add a `capture`
+#               block to live_report.json (explicit -i keeps the
+#               report byte-identical). New subcommand `iface`:
+#               prints the resolved interface (exit 1 + message when
+#               none). Contract: PRODUCT_CONTRACTS.md section 8.3.
 
 Usage:
   python3 -m nids.cli replay PCAP [PCAP...] [--eve PATH] [--out DIR]
                         [--known-resolvers IP[,IP...]] [--triage FILE]
                         [--syslog PATH] [--gate-mm-floor X]
                         [--gate-mcast] [--gate-mode {shadow,enforce}]
-  python3 -m nids.cli live -i IFACE [--pcap-stream FIFO] [--eve PATH]
-                        [--out DIR] [--record-features]
-                        [--checkpoint-s S]
+  python3 -m nids.cli live -i IFACE|auto [--pcap-stream FIFO]
+                        [--eve PATH] [--out DIR] [--record-features]
+                        [--checkpoint-s S] [--iface-follow-s S]
                         [--known-resolvers IP[,IP...]] [--triage FILE]
                         [--syslog PATH] [--gate-mm-floor X]
                         [--gate-mcast] [--gate-mode {shadow,enforce}]
   python3 -m nids.cli status  [--out DIR]
   python3 -m nids.cli doctor  [--out DIR] [--eve PATH]
   python3 -m nids.cli verify
+  python3 -m nids.cli iface
   python3 -m nids.cli evaluate --fixtures ROOT [--scenarios S1 S2 S3]
                                [--out DIR] [--tol 0.05]
   python3 -m nids.cli refresh-manifest
@@ -324,6 +347,23 @@ def cmd_live(args):
     gate = _gate_or_exit(args)
     if gate == 2:
         return 2
+    # V1.10 (delta 18): --iface-follow-s is an -i auto-only flag —
+    # refused (exit 2, BEFORE the scorer load) otherwise; default 30 s
+    # under auto, disabled (0) under an explicit -i. A negative or
+    # non-finite value is an operator error, refused like one.
+    iface_auto = args.iface == "auto"
+    from .netiface import DEFAULT_FOLLOW_S
+    follow_s = getattr(args, "iface_follow_s", None)
+    if follow_s is not None and not iface_auto:
+        print("nids: invalid --iface-follow-s: only valid with "
+              "-i auto", file=sys.stderr)
+        return 2
+    if follow_s is not None and not follow_s >= 0:   # also catches NaN
+        print("nids: invalid --iface-follow-s: must be >= 0 (0 "
+              "disables)", file=sys.stderr)
+        return 2
+    if follow_s is None:
+        follow_s = DEFAULT_FOLLOW_S if iface_auto else 0.0
     import signal
     import threading
     from .alerts import LiveTeacher
@@ -347,10 +387,25 @@ def cmd_live(args):
         if syslog is not None:
             syslog.stop()      # sink thread/socket opened at validation
         return 0
+    # V1.10 (delta 18): -i auto resolves the interface HERE — after
+    # the load (fresh choice) and BEFORE any run-dir allocation:
+    # nothing resolving exits 2 with no litter (P0-1) and systemd's
+    # Restart=on-failure retries until a link carries the route.
+    if iface_auto:
+        from .netiface import resolve_default_iface
+        iface = resolve_default_iface()
+        if iface is None:
+            print("nids: -i auto: no default-route interface",
+                  file=sys.stderr)
+            if syslog is not None:
+                syslog.stop()
+            return 2
+    else:
+        iface = args.iface
     # ...THEN the run dir + pointer are allocated: a refused/failed
     # load litters neither a run-<id> dir nor latest.json (P0-1)
     run_dir = allocate_run_dir(args.out, "live")
-    report = run_live_mode(args.iface, args.pcap_stream, str(run_dir),
+    report = run_live_mode(iface, args.pcap_stream, str(run_dir),
                            scorer, eve_path=args.eve, teacher=teacher,
                            record_features=args.record_features,
                            capture_file=args.capture_file,
@@ -358,14 +413,38 @@ def cmd_live(args):
                            stop_event=stop,
                            checkpoint_s=args.checkpoint_s,
                            known_resolvers=resolvers, triage=triage,
-                           syslog=syslog, gate=gate)
+                           syslog=syslog, gate=gate,
+                           iface_meta={"iface": iface,
+                                       "mode": "auto" if iface_auto
+                                       else "explicit",
+                                       "follow_s": follow_s})
     _finish_pointer(args.out, run_dir, report)
+    # V1.10 (delta 18): a debounced default-route move ended the run
+    # through the clean path — exit 75 (EX_TEMPFAIL) so systemd's
+    # Restart=on-failure brings the service back ON the new interface.
+    # ONLY an -i auto run can switch: an explicit -i never returns 75,
+    # whatever a report might claim.
+    if iface_auto and (report.get("capture") or {}).get("switched_to"):
+        return 75
     return 0
 
 
 def cmd_status(args):
     from .runtime import status
     status(args.out)
+    return 0
+
+
+def cmd_iface(args):
+    """V1.10 (delta 18): print the interface carrying the IPv4 default
+    route — the standalone -i auto resolution for operators and
+    pre-flight checks. Exit 1 with a message when nothing resolves."""
+    from .netiface import resolve_default_iface
+    iface = resolve_default_iface()
+    if iface is None:
+        print("nids: no default-route interface", file=sys.stderr)
+        return 1
+    print(iface)
     return 0
 
 
@@ -846,7 +925,19 @@ def main(argv=None):
                          "rule flag it refuses to start")
 
     lv = sub.add_parser("live", help="live mode on an interface")
-    lv.add_argument("-i", "--iface", required=True)
+    lv.add_argument(
+        "-i", "--iface", required=True,
+        help="capture interface NAME, or 'auto' (V1.10) to follow the "
+             "interface carrying the IPv4 default route (resolved "
+             "fresh at start; re-checked every --iface-follow-s "
+             "seconds; exit 2 when nothing resolves)")
+    lv.add_argument(
+        "--iface-follow-s", type=float, default=None,
+        help="V1.10: with -i auto ONLY (refused otherwise), re-check "
+             "the default-route interface every N seconds (default "
+             "30; 0 disables). Two consecutive different resolutions "
+             "stop the run cleanly and exit 75 so systemd restarts "
+             "on the new interface")
     lv.add_argument("--pcap-stream", default=None,
                     help="FIFO producer instead of dumpcap (D21)")
     lv.add_argument("--capture-file", default=None,
@@ -904,6 +995,11 @@ def main(argv=None):
     dr.add_argument("--eve", default=None)
 
     vf = sub.add_parser("verify", help="product integrity verification (P1-P8)")
+
+    ifc = sub.add_parser(
+        "iface",
+        help="V1.10: print the interface carrying the IPv4 default "
+             "route (exit 1 when none resolves)")
 
     ev = sub.add_parser(
         "evaluate", help="score aggregation vs D27 truth (S1-S3)")
@@ -1002,7 +1098,7 @@ def main(argv=None):
 
     args = ap.parse_args(argv)
     return {"replay": cmd_replay, "live": cmd_live, "status": cmd_status,
-            "doctor": cmd_doctor, "verify": cmd_verify,
+            "doctor": cmd_doctor, "verify": cmd_verify, "iface": cmd_iface,
             "evaluate": cmd_evaluate,
             "refresh-manifest": cmd_refresh_manifest,
             "archive": cmd_archive,

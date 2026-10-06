@@ -15,10 +15,17 @@ Type=simple
 # run's gate.jsonl. Switch to --gate-mode enforce only after the >= 7
 # day shadow review and the real-interface attack re-tests
 # (docs/superpowers/specs/2026-10-06-incident-gate-proposals.md §6).
+# V1.10: -i auto captures the interface carrying the IPv4 default
+# route (Wi-Fi <-> USB Ethernet — interfaces change); a debounced
+# default-route move stops the run cleanly (exit 75) and the
+# Restart=on-failure policy re-captures on the new interface. The
+# Suricata teacher is kept on the same interface by the root
+# NetworkManager dispatcher hook 90-suricata-iface (service/README.md;
+# contract PRODUCT_CONTRACTS.md §8.3).
 WorkingDirectory=/home/ahmed/Documents/myProject/product/v1.9
 Environment="PYTHONPATH=/home/ahmed/Documents/myProject/product/v1.9"
 ExecStartPre=/home/ahmed/anaconda3/bin/python3 -m nids.cli verify
-ExecStart=/home/ahmed/anaconda3/bin/python3 -m nids.cli live -i wlp0s20f3 --eve /var/log/suricata/eve.json --record-features --gate-mm-floor 0.90 --gate-mcast --gate-mode shadow --out "/home/ahmed/Documents/myProject/product/v1.9/out/live_runs/service"
+ExecStart=/home/ahmed/anaconda3/bin/python3 -m nids.cli live -i auto --eve /var/log/suricata/eve.json --record-features --gate-mm-floor 0.90 --gate-mcast --gate-mode shadow --out "/home/ahmed/Documents/myProject/product/v1.9/out/live_runs/service"
 Restart=on-failure
 RestartSec=5
 

@@ -61,7 +61,7 @@
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
       "product/v1.9/nids/runtime.py": {
-        "sha256": "961547dba7ddb7bbbd7fd6a9b9182f5c0658b5a6957d7ae3ca568a83aabd3388",
+        "sha256": "9b5642c90b34618729b7538fbf83ebe8ce5d76e19c5444ad9bc74e5e964f15b9",
         "state": "extracted",
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
@@ -71,12 +71,12 @@
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
       "product/v1.9/nids/health.py": {
-        "sha256": "497c628718cd0646eab07c39209a13c7a1fec20ba0122a611e746c25180c1eac",
+        "sha256": "f894d0df2aeda088282c5880e1b20e3282f63b44f195bdffc8805a6161ff52c0",
         "state": "extracted",
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
       "product/v1.9/nids/cli.py": {
-        "sha256": "988a2a836c8a46dbd335590c1405d7f4613074a5bee452553150d92a56ff7502",
+        "sha256": "4052b3d7b8ab4a9ee62c0a24325726cc53854111578bdb8dff08264933bd2848",
         "state": "extracted",
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
@@ -122,6 +122,11 @@
       },
       "product/v1.9/nids/gate.py": {
         "sha256": "1846e3a084e0d2c97bfad37623b21b13909a56c67f33275e7b840c1ab30eaa41",
+        "state": "extracted",
+        "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
+      },
+      "product/v1.9/nids/netiface.py": {
+        "sha256": "470d01eca14b89f0842af3e173a8d81054701420ea912517a2ee7ac9d443e73e",
         "state": "extracted",
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       }

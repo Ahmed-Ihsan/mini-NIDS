@@ -83,6 +83,17 @@ class ServiceUnitWiring(unittest.TestCase):
         self.assertIn("live", argv)
         self.assertIn("--eve", argv)
 
+    def test_unit_follows_the_default_route_interface(self):
+        """V1.10 (CONTRACTS §8.3): ExecStart must use `-i auto` — a
+        pinned interface name is exactly the bug that kept the service
+        capturing an idle Wi-Fi link after the traffic moved to a USB
+        Ethernet adapter."""
+        argv = _exec_start_argv(_unit())
+        self.assertIn("-i", argv)
+        self.assertEqual(argv[argv.index("-i") + 1], "auto")
+        self.assertNotIn("wlp0s20f3", argv,
+                         "the unit must not pin a concrete interface")
+
     def test_unit_restart_policy_preserved(self):
         cp = _unit()
         self.assertEqual(cp["Service"].get("Restart"), "on-failure")
