@@ -455,11 +455,15 @@ class Isolation(unittest.TestCase):
         self.assertEqual(on[1]["sweep_events"], off[1]["sweep_events"])
         self.assertEqual(on[1]["background_tags"],
                          off[1]["background_tags"])
-        # incident enrich identical except the beacon join itself
-        self.assertEqual(on[2]["correlation"]["background_suspect"],
-                         off[2]["correlation"]["background_suspect"])
-        self.assertEqual(on[2]["correlation"]["rule"],
-                         off[2]["correlation"]["rule"])
+        # incident enrich: pre-amendment both runs tagged the giant
+        # span long_persistent; the 2026-10-06 corroboration amendment
+        # shields the incident when the channel's OWN beacon evidence
+        # exists — so the two runs now differ EXACTLY by the
+        # exemption, while the beacon-less run keeps the old law.
+        self.assertEqual(off[2]["correlation"]["background_suspect"],
+                         True)
+        self.assertEqual(off[2]["correlation"]["rule"],
+                         "long_persistent")
         self.assertEqual(on[2]["correlation"]["sweep_event_ids"],
                          off[2]["correlation"]["sweep_event_ids"])
         # beacon-less run: key ABSENT; the correlation object is the
@@ -470,8 +474,15 @@ class Isolation(unittest.TestCase):
                          {"background_suspect": True,
                           "rule": "long_persistent",
                           "sweep_event_ids": []})
-        self.assertEqual(on[2]["correlation"]["beacon_event_ids"],
-                         ["BCN-%06d" % i for i in range(1, 6)])
+        # amended run: exempt — no demotion, additive corroboration
+        # only (every beacon event of the pair is inside the horizon)
+        self.assertEqual(on[2]["correlation"],
+                         {"background_suspect": False, "rule": None,
+                          "sweep_event_ids": [],
+                          "beacon_event_ids":
+                              ["BCN-%06d" % i for i in range(1, 6)],
+                          "corroborated_by":
+                              ["BCN-%06d" % i for i in range(1, 6)]})
         # disabled run: no beacon records at all
         self.assertEqual([r for r in off[0]
                           if r["type"] == "beacon_pair"], [])

@@ -259,7 +259,8 @@ verdict is created, altered, or suppressed; `decisions.jsonl` and
   wired: `"correlation": {"background_suspect": bool, "rule":
   <rule|null>, "sweep_event_ids": [...]}` — present on EVERY incident
   closed while the channel is wired (`background_suspect` true iff a
-  rule matched). Without the channel (`enrich=None`) the record is
+  rule matched and was not exempted, see the corroboration amendment
+  below). Without the channel (`enrich=None`) the record is
   byte-identical to §5. Nothing is ever deleted from `incidents.jsonl`.
 
 - Distilled consumer rule (SOC view): `correlation.jsonl` ∪ {incidents
@@ -274,6 +275,37 @@ verdict is created, altered, or suppressed; `decisions.jsonl` and
   loopback max 200 IS the PortScan attack): substrate max distinct dst
   ports per (src, dst) in any 60 s = **6** ≪ `K_V = 50`. Reaching
   `K_V` is a STOP — owner amendment required, never a silent retune.
+
+- **Corroboration exemption (D30 amendment, owner-approved
+  2026-10-06; spec: corroboration amendment section of the correlation
+  design):** a closed incident corroborated by the channel's OWN
+  attack evidence is NEVER tagged. Corroborated iff any of: a
+  non-empty `sweep_event_ids` join (unchanged law); or a
+  `beacon_pair` / `dns_unexpected_server` event of the same
+  direction-agnostic pair (`{client_ip, server_ip} == {src_ip,
+  dst_ip}`) and protocol with `e.first_ts <= incident.last_seen` AND
+  `e.last_ts >= incident.first_seen − CORROBORATION_HORIZON_S`. New
+  pinned constant `CORROBORATION_HORIZON_S = BEACON_COOLDOWN_S`
+  (900 s) — derived from the emit law (a persisting pair re-fires at
+  most once per its 900 s cooldown), never tuned. The exempt close
+  still advances the group bookkeeping exactly as before; the tag is
+  suppressed (no `background_tag` record, `background_suspect false`,
+  `rule` null) and the incident's `correlation` object gains
+  `"corroborated_by"` (sorted COR-/BCN-/DNS- event ids, capped at 16)
+  ONLY when the exemption suppressed a rule — with no corroborating
+  events, incident lines and correlation.jsonl are byte-identical to
+  the pre-amendment law. `live_report.json`'s `correlation` block
+  gains `corroborated_exempt` (count of suppressed tags) ONLY when
+  > 0. The distilled consumer rule is UNCHANGED: the SOC view is still
+  `correlation.jsonl` ∪ {incidents with `background_suspect != true`}
+  — exempt incidents are simply never demoted. Measured motivation:
+  the tagger demoted 5/8 incidents of the real dnscat2 DNS tunnel in
+  run-20260927T212229Z-30de1c while the beacon correlator fires on
+  that pair (median fused ≈ 0.983). Offline gate harness: the
+  READ-ONLY `corr-sim` command replays recorded runs through the real
+  channel + tagger and splits KNOWN-ATTACK incidents (--attack-ip /
+  --attack-span) into shown vs demoted; the amendment gate is ZERO
+  demoted known-attack incidents plus `tagged_incidents >= 1`.
 
 ### 7.1 Live-operation notes (measured 2026-09-20 live validation)
 

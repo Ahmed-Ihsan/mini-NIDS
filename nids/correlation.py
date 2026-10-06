@@ -69,6 +69,24 @@ Provenance
 #           or decisions.jsonl line is touched: the records go to
 #           correlation.jsonl and their own counter only.
 #           Spec: docs/superpowers/specs/2026-09-28-v110-hardening-and-triage-design.md
+#           2026-10-06 corroboration amendment (owner-approved, D30):
+#           enrich_incident NEVER tags an incident corroborated by the
+#           channel's OWN attack evidence: a matching sweep event
+#           (existing join law), or a beacon_pair / dns_unexpected_server
+#           event of the same direction-agnostic pair and protocol whose
+#           span reaches the incident (first_ts <= incident last_seen,
+#           last_ts >= incident first_seen - CORROBORATION_HORIZON_S).
+#           Measured motivation: on run-20260927T212229Z-30de1c the
+#           tagger demoted 5/8 incidents of a REAL dnscat2 DNS tunnel
+#           the beacon correlator fires on. Group bookkeeping
+#           (first_seen / last_seens) is updated exactly as before —
+#           only the tag decision changes; an exempt incident carries
+#           the additive "corroborated_by" key ONLY when a rule was
+#           suppressed, and the summary gains "corroborated_exempt"
+#           ONLY when > 0 (byte-identical otherwise; the emitted dns
+#           events are now retained for the join, pruned on the same
+#           GC beat as the other join lists).
+#           Spec: docs/superpowers/specs/2026-09-19-temporal-correlation-design.md
 """
 import heapq
 import ipaddress
@@ -107,6 +125,13 @@ BEACON_COOLDOWN_S = 900.0  # B1: per-pair event-time re-fire cooldown
 MAX_BEACON_PAIRS = 20000   # B1: global pair-table cap (evict oldest touch)
 DNS_UNEXPECTED_COOLDOWN_S = 900.0  # B3: per-pair event-time re-fire
                                    # cooldown (count window between emits)
+# D30 corroboration exemption (2026-10-06, owner-approved): DERIVED,
+# never tuned — a persisting beacon/dns pair re-fires at most once per
+# its 900 s cooldown (BEACON_COOLDOWN_S == DNS_UNEXPECTED_COOLDOWN_S),
+# so a pair still corroborating an incident ALWAYS has an emitted event
+# within that horizon behind the incident's first_seen; a wider window
+# could add nothing, a narrower one could drop a real re-fire gap.
+CORROBORATION_HORIZON_S = BEACON_COOLDOWN_S
 
 
 def parse_known_resolvers(values):
@@ -774,8 +799,14 @@ class CorrelationChannel:
         self._n_beacons = 0
         self._n_tags = 0
         self._n_dns_unexpected = 0
+        self._n_corroborated_exempt = 0
         self._events = []          # emitted sweep events (enrich joins)
         self._beacon_events = []   # emitted beacon events (B2 joins)
+        # 2026-10-06 corroboration amendment: emitted dns events join
+        # the exemption decision (bounded exactly like the two lists
+        # above — pruned on the GC beat; correlation.jsonl and the
+        # counter keep everything)
+        self._dns_events = []
         self._bg = {}              # group_key -> {"last_seens","first_seen"}
         self._stopped = False
 
@@ -807,6 +838,8 @@ class CorrelationChannel:
                                 if e["last_ts"] >= cut]
                 self._beacon_events = [e for e in self._beacon_events
                                        if e["last_ts"] >= cut]
+                self._dns_events = [e for e in self._dns_events
+                                    if e["last_ts"] >= cut]
                 self._beacon.gc()
                 self._dns.gc(self._emit_dns_locked)
 
@@ -822,6 +855,7 @@ class CorrelationChannel:
 
     def _emit_dns_locked(self, event):
         self._append_locked(event)
+        self._dns_events.append(event)   # corroboration join list
         self._n_dns_unexpected += 1
 
     def _append_locked(self, obj):
@@ -838,11 +872,25 @@ class CorrelationChannel:
         1. burst_repeat — >= N_BG incidents of the group closed with
            last_seen inside [t - W_BG, t] (t = this close's last_seen);
         2. long_persistent — t - first_incident_first_seen >= L_BG.
+        2026-10-06 corroboration amendment (owner-approved): an
+        incident corroborated by the channel's OWN attack evidence is
+        NEVER tagged — the group bookkeeping below advances exactly as
+        before, only the tag decision changes. Corroboration: a
+        matching sweep event (existing join law), or a beacon_pair /
+        dns_unexpected_server event of the same direction-agnostic
+        pair ({client, server} == {src, dst}) and protocol whose span
+        satisfies e.first_ts <= t AND e.last_ts >= first_seen -
+        CORROBORATION_HORIZON_S (a persisting pair re-fires at most
+        once per its 900 s cooldown, so the horizon always holds its
+        latest event). An exempt close adds the additive
+        "corroborated_by" key (sorted event ids, capped at 16) ONLY
+        when a rule was suppressed; with no corroborating events every
+        returned dict is byte-identical to the pre-amendment law.
         The "correlation" object is returned for EVERY incident closed
         while the channel is wired (uniform shape; background_suspect
-        true iff a rule matched) — with ONE V1.10 addition: the
-        "beacon_event_ids" key appears ONLY when a beacon event
-        matches (strictly additive; contract section 7.2)."""
+        true iff a rule matched un-exempted) — with the V1.10
+        "beacon_event_ids" key present ONLY on a strict-join beacon
+        match (unchanged; contract section 7.2)."""
         with self._lock:
             sweep_ids = [e["event_id"] for e in self._events
                          if e["src_ip"] == incident["src_ip"]
@@ -876,8 +924,39 @@ class CorrelationChannel:
                 rule = "burst_repeat"
             elif t - st["first_seen"] >= L_BG_S:
                 rule = "long_persistent"
+            exempt_ids = None
+            if rule is not None:
+                # Corroboration exemption (2026-10-06): the channel's
+                # own attack evidence shields the incident. Sweep law =
+                # the strict join above; beacon/dns law = the horizon
+                # window (wider than the join: a short 1–2-flow
+                # incident between two fires must still be shielded).
+                horizon = incident["first_seen"] - CORROBORATION_HORIZON_S
+                # .get(): a lean enrich dict (tests) carries no
+                # dst_ip/protocol — no event can match None, so the
+                # law degrades to "no corroboration", never a crash
+                pair = {incident.get("src_ip"), incident.get("dst_ip")}
+                proto = incident.get("protocol")
+                bcn = [e["event_id"] for e in self._beacon_events
+                       if {e["client_ip"], e["server_ip"]} == pair
+                       and e["protocol"] == proto
+                       and e["first_ts"] <= t
+                       and e["last_ts"] >= horizon]
+                dns = [e["event_id"] for e in self._dns_events
+                       if {e["client_ip"], e["server_ip"]} == pair
+                       and e["protocol"] == proto
+                       and e["first_ts"] <= t
+                       and e["last_ts"] >= horizon]
+                if sweep_ids or bcn or dns:
+                    exempt_ids = sorted(sweep_ids + bcn + dns)[:16]
             suspect = rule is not None
-            if suspect:
+            if suspect and exempt_ids is not None:
+                # Exempt: no tag record, no demotion — the audit trail
+                # lives on the incident itself ("corroborated_by").
+                rule = None
+                suspect = False
+                self._n_corroborated_exempt += 1
+            elif suspect:
                 self._tag_seq += 1
                 self._n_tags += 1
                 self._append_locked({
@@ -893,6 +972,8 @@ class CorrelationChannel:
                     "sweep_event_ids": sweep_ids}
             if beacon_ids:
                 corr["beacon_event_ids"] = beacon_ids  # match ONLY
+            if exempt_ids is not None:
+                corr["corroborated_by"] = exempt_ids   # exempted tags ONLY
             return {"correlation": corr}
 
     def stop_flush(self):
@@ -909,6 +990,12 @@ class CorrelationChannel:
                     "background_tags": self._n_tags,
                     "beacon_events": self._n_beacons,
                     "dns_unexpected_events": self._n_dns_unexpected,
+                    # 2026-10-06 amendment: present ONLY when > 0 — a
+                    # run without exemptions keeps the pre-amendment
+                    # summary byte-identical
+                    **({"corroborated_exempt":
+                        self._n_corroborated_exempt}
+                       if self._n_corroborated_exempt else {}),
                     "params": {"T_V_s": T_V_S, "T_H_s": T_H_S,
                                "K_V": K_V, "K_H": K_H,
                                "N_BG": N_BG, "W_BG_s": W_BG_S,

@@ -315,3 +315,72 @@ evidence (§10-5): real gateway session 2026-09-24, run
   `incidents.jsonl`.
 - All acceptance numbers are measurements of THIS pinned configuration;
   they authorize nothing and tune nothing.
+
+**Corroboration amendment (owner-approved, 2026-10-06).**
+
+(a) **The exemption.** `enrich_incident` (D30) NEVER tags an incident
+corroborated by the channel's OWN attack evidence. Corroborated iff any
+of:
+
+- **sweep:** the incident's existing `sweep_event_ids` join is
+  non-empty (same law as §5 — src_ip match + span overlap);
+- **beacon:** an emitted `beacon_pair` event with the same
+  direction-agnostic pair (`{client_ip, server_ip} == {src_ip, dst_ip}`)
+  and protocol, with `e.first_ts <= incident.last_seen` AND
+  `e.last_ts >= incident.first_seen − CORROBORATION_HORIZON_S`;
+- **dns:** an emitted `dns_unexpected_server` event under the same
+  pair/protocol law and the same time law.
+
+New pinned constant `CORROBORATION_HORIZON_S = BEACON_COOLDOWN_S`
+(900 s) — DERIVED, not tuned: a persisting beacon/dns pair re-fires at
+most once per its 900 s cooldown, so a pair still corroborating an
+incident always has an emitted event within that horizon behind the
+incident's first_seen; a wider window could add nothing, a narrower one
+could drop a real re-fire gap. The beacon/dns horizon law is
+deliberately WIDER than the §5/§7.2 span-overlap join: the measured
+dnscat2 incidents are short 1–2-flow bursts that land BETWEEN beacon
+firings, which the strict join misses. The channel retains emitted dns
+events in memory (bounded exactly like the sweep/beacon join lists:
+pruned on the same GC beat; correlation.jsonl and the counter keep
+everything). An exempt close still advances the group bookkeeping
+(`first_seen` / `last_seens`) exactly as before — only the tag decision
+changes: no `background_tag` record, `background_suspect false`,
+`rule` null, and the additive `"corroborated_by"` key (sorted
+COR-/BCN-/DNS- event ids, capped at 16) appears ONLY when the exemption
+suppressed a tag that a rule would otherwise have applied. With no
+corroborating events every incident line and correlation.jsonl are
+byte-identical to the pre-amendment law; the live_report `correlation`
+block gains `corroborated_exempt: N` ONLY when N > 0. §8's constants
+are unchanged.
+
+(b) **Measured motivation.** On the recorded live run
+`out/live_runs/service/run-20260927T212229Z-30de1c` the tagger demoted
+5 of 8 incidents of a REAL dnscat2 DNS tunnel (pair
+192.168.118.111 <-> 192.168.118.116, udp/17) — the same ~60 % demotion
+rate as benign noise, which would have hidden the tunnel from the
+analyst view. Replaying that run's decisions through today's channel,
+the beacon correlator DOES fire on the pair (`beacon_pair` events,
+median fused ≈ 0.983, sd ≈ 0.003) — the evidence existed; the tagger
+ignored it, and the strict span-overlap join missed most of the short
+incidents between firings.
+
+(c) **Criterion 4 replaced.** §10 criterion 4
+(`tagged_matched = 0` on D27 S1–S3) is structurally unmeasurable: D27
+is loopback, every attack and ~6,578 noise incidents share group
+`127.0.0.1|127.0.0.1|...|6` and even the same service port 8080 — the
+same loopback-degeneracy class as the §13 W10 note. `tagged_matched` on
+S1–S3 is still computed and reported but is NOT a gate. The new gates:
+
+1. **zero demoted known-attack incidents** under the read-only
+   `corr-sim` command (`python3 -m nids.cli corr-sim --runs ROOT
+   [--known-resolvers IP[,IP...]] [--attack-ip IP ...] [--attack-span
+   IP START END ...] [--json]`) on the recorded live runs with known
+   attacks (dnscat2 192.168.118.116; router test 192.168.31.1
+   2026-09-24 02:00–02:07 local) and on the lab-capture replays under
+   `out/gate-test/` (attacker 172.30.0.50);
+2. `tagged_incidents >= 1` on the same replays (mechanism demonstrably
+   active).
+
+Detection, verdicts, §8 parameters, and the SweepCorrelator /
+BeaconCorrelator / DnsServerCorrelator firing rules are untouched —
+this amends the D30 tag decision only.

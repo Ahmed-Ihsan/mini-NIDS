@@ -145,7 +145,34 @@ Provenance
 #               block to live_report.json (explicit -i keeps the
 #               report byte-identical). New subcommand `iface`:
 #               prints the resolved interface (exit 1 + message when
-#               none). Contract: PRODUCT_CONTRACTS.md section 8.3.
+#               none). Contract: PRODUCT_CONTRACTS.md section 8.3;
+#           (19) corr-sim (2026-10-06): new OFFLINE READ-ONLY
+#               subcommand `corr-sim --runs ROOT [--known-resolvers
+#               IP[,IP...]] [--attack-ip IP ...] [--attack-span IP
+#               START END ...] [--json]` — replays every run's deduped
+#               decisions through a FRESH CorrelationChannel +
+#               AlertAggregator(enrich=channel.enrich_incident) in a
+#               throwaway temp dir, wired exactly as the runtime
+#               (attack verdicts to the aggregator, EVERY decision to
+#               the channel, channel drained before the aggregator —
+#               F2), reporting per run and in totals: incidents,
+#               demotions by D30 rule (burst_repeat /
+#               long_persistent), corroborated_exempt, correlation
+#               record counts by type, and KNOWN-ATTACK incidents
+#               (incident src/dst in --attack-ip, or in an
+#               --attack-span IP whose [first_seen, last_seen]
+#               overlaps START..END; START/END take "YYYY-MM-DD HH:MM"
+#               in the machine's local time zone or epoch seconds)
+#               split shown vs demoted — the corroboration amendment's
+#               gate harness (zero demoted known-attack incidents).
+#               Run universe: the shared sim law (_sim_run_dirs) plus
+#               any other immediate child directory holding
+#               decisions.jsonl — the lab-capture replays live in
+#               attack-NAMED dirs (out/gate-test/<attack>/), not run-*
+#               ones. Invalid arguments exit 2 before any reading;
+#               nothing is ever written under --runs (spec
+#               docs/superpowers/specs/2026-09-19-temporal-correlation-
+#               design.md, corroboration amendment section).
 
 Usage:
   python3 -m nids.cli replay PCAP [PCAP...] [--eve PATH] [--out DIR]
@@ -169,12 +196,16 @@ Usage:
   python3 -m nids.cli triage-sim --triage FILE --runs ROOT [--json]
   python3 -m nids.cli gate-sim --runs ROOT [--mm-floor X] [--mcast]
                         [--json]
+  python3 -m nids.cli corr-sim --runs ROOT [--known-resolvers IP[,IP...]]
+                        [--attack-ip IP ...] [--attack-span IP START END
+                        ...] [--json]
   python3 -m nids.cli queue [--run DIR | --out ROOT] [--top N]
                         [--min-fused X] [--json]
   python3 -m nids.cli lab-eval --labels FILE [--out DIR] [--tol S]
                         [--json]
 """
 import argparse
+import ipaddress
 import json
 import sys
 import tempfile
@@ -788,6 +819,254 @@ def cmd_gate_sim(args):
     return 0
 
 
+def _span_ts(raw):
+    """corr-sim span stamp: epoch seconds, or 'YYYY-MM-DD HH:MM' in
+    the machine's LOCAL time zone. ValueError names the bad value."""
+    try:
+        return float(raw)
+    except ValueError:
+        pass
+    try:
+        return datetime.strptime(str(raw),
+                                 "%Y-%m-%d %H:%M").timestamp()
+    except ValueError:
+        raise ValueError("START/END must be epoch seconds or "
+                         "'YYYY-MM-DD HH:MM', got %r" % raw) from None
+
+
+def _attack_marks_or_exit(args):
+    """corr-sim (delta 19): validate --attack-ip / --attack-span
+    BEFORE any reading starts (same refusal law as the other sims).
+    Returns (ips, spans) — canonical IP strings and (ip, start, end)
+    epoch triples — or 2 after printing the reason to stderr."""
+    ips = set()
+    for raw in getattr(args, "attack_ip", None) or []:
+        try:
+            ips.add(str(ipaddress.ip_address(raw)))
+        except ValueError:
+            print("nids: invalid --attack-ip: %r" % raw, file=sys.stderr)
+            return 2
+    spans = []
+    flat = getattr(args, "attack_span", None) or []
+    if len(flat) % 3:
+        print("nids: invalid --attack-span: give IP START END "
+              "triples", file=sys.stderr)
+        return 2
+    for i in range(0, len(flat), 3):
+        try:
+            ip = str(ipaddress.ip_address(flat[i]))
+            start = _span_ts(flat[i + 1])
+            end = _span_ts(flat[i + 2])
+        except ValueError as e:
+            print("nids: invalid --attack-span: %s" % e, file=sys.stderr)
+            return 2
+        spans.append((ip, start, end))
+    return ips, spans
+
+
+def _is_known_attack(inc, attack_ips, spans):
+    """corr-sim known-attack law: the incident's src or dst is a
+    marked --attack-ip, or matches an --attack-span IP whose
+    [START, END] window overlaps [first_seen, last_seen]."""
+    ips = {inc.get("src_ip"), inc.get("dst_ip")}
+    if ips & attack_ips:
+        return True
+    try:
+        fs = float(inc.get("first_seen"))
+        ls = float(inc.get("last_seen"))
+    except (TypeError, ValueError):
+        return False
+    for ip, start, end in spans:
+        if ip in ips and fs <= end and ls >= start:
+            return True
+    return False
+
+
+def _corr_sim_run_dirs(runs_root):
+    """corr-sim's run universe: the shared sim law (_sim_run_dirs:
+    immediate run-* children of ROOT plus ROOT itself when it holds
+    decisions.jsonl) PLUS any other immediate child directory that
+    holds a decisions.jsonl — the lab-capture replays live under
+    attack-named dirs (out/gate-test/nmap-syn-sv-scan/...), not run-*
+    ones. Sorted, deduped, deterministic; the .gz-only skip law is
+    unchanged."""
+    root = Path(runs_root)
+    out = _sim_run_dirs(root)
+    seen = {p.resolve() for p in out}
+    extra = [p for p in sorted(root.glob("*"))
+             if p.is_dir() and p.resolve() not in seen
+             and (p / "decisions.jsonl").is_file()]
+    return out + extra
+
+
+def _corr_sim(resolvers, attack_ips, spans, runs_root):
+    """D30 corroboration amendment (delta 19): offline, read-only
+    replay of the recorded runs under ROOT through the REAL correlation
+    channel + tagger — the run universe, dedup and skip law of the
+    other sims (_corr_sim_run_dirs, first emission wins). Every run
+    streams its decisions.jsonl through a FRESH CorrelationChannel +
+    AlertAggregator(enrich=channel.enrich_incident) inside a throwaway
+    temp dir (never under ROOT), wired exactly as the runtime: attack
+    verdicts to the aggregator, EVERY decision to the channel, and the
+    channel drained BEFORE the aggregator closes its incidents (F2).
+    The per-run/total incident split streams the temp incidents.jsonl
+    (constant memory). Writes nothing."""
+    from .aggregation import AlertAggregator
+    from .correlation import CorrelationChannel
+    zero_rec = {"sweep_event": 0, "background_tag": 0, "beacon_pair": 0,
+                "dns_unexpected_server": 0}
+    totals = {"decisions": 0, "incidents": 0,
+              "demoted": {"burst_repeat": 0, "long_persistent": 0},
+              "corroborated_exempt": 0,
+              "correlation_records": dict(zero_rec),
+              "known_attack": {"incidents": 0, "shown": 0,
+                               "demoted": 0}}
+    runs = []
+    skipped = []
+    for run_dir in _corr_sim_run_dirs(runs_root):
+        dec = run_dir / "decisions.jsonl"
+        if not dec.is_file():
+            if (run_dir / "decisions.jsonl.gz").is_file():
+                skipped.append(run_dir.name or str(run_dir))
+            continue
+        name = run_dir.name or str(run_dir)
+        seen = set()
+        n_dec = 0
+        with tempfile.TemporaryDirectory() as sim_td:
+            channel = CorrelationChannel(
+                Path(sim_td) / "correlation.jsonl",
+                known_resolvers=resolvers)
+            agg = AlertAggregator(Path(sim_td) / "incidents.jsonl",
+                                  enrich=channel.enrich_incident)
+            with open(dec, "r") as fh:
+                for line in fh:
+                    try:
+                        rec = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(rec, dict):
+                        continue
+                    k = rec.get("key")
+                    if k in seen:            # first emission wins (A1)
+                        continue
+                    seen.add(k)
+                    n_dec += 1
+                    if rec.get("verdict") == "attack":
+                        agg.submit(rec)      # runtime order: aggregator
+                    channel.submit(rec)      # ...then EVERY decision
+            channel.stop_flush()   # F2: drain BEFORE the aggregator
+            summary = agg.stop_flush()   # (end_of_run closes enrich here)
+            # Idempotent (pinned by tests): the FINAL counters — tags
+            # and exemptions written during the end_of_run closes
+            # above are counted only after the aggregator stopped
+            cs = channel.stop_flush()
+            demoted = {"burst_repeat": 0, "long_persistent": 0}
+            ka = {"incidents": 0, "shown": 0, "demoted": 0}
+            # The aggregator creates incidents.jsonl lazily: a run
+            # with zero attack verdicts has no file (and no incidents)
+            inc_path = Path(sim_td) / "incidents.jsonl"
+            if inc_path.is_file():
+                with open(inc_path, "r") as ih:
+                    for line in ih:
+                        try:
+                            inc = json.loads(line)
+                        except ValueError:
+                            continue
+                        if not isinstance(inc, dict):
+                            continue
+                        corr = inc.get("correlation") or {}
+                        if corr.get("background_suspect"):
+                            rule = corr.get("rule")
+                            if rule in demoted:
+                                demoted[rule] += 1
+                        if _is_known_attack(inc, attack_ips, spans):
+                            ka["incidents"] += 1
+                            if corr.get("background_suspect"):
+                                ka["demoted"] += 1
+                            else:
+                                ka["shown"] += 1
+        records = {"sweep_event": cs.get("sweep_events", 0),
+                   "background_tag": cs.get("background_tags", 0),
+                   "beacon_pair": cs.get("beacon_events", 0),
+                   "dns_unexpected_server":
+                       cs.get("dns_unexpected_events", 0)}
+        exempt = cs.get("corroborated_exempt", 0)
+        runs.append({"run": name, "decisions": n_dec,
+                     "incidents": summary["incidents"],
+                     "demoted": demoted, "corroborated_exempt": exempt,
+                     "correlation_records": records,
+                     "known_attack": dict(ka)})
+        totals["decisions"] += n_dec
+        totals["incidents"] += summary["incidents"]
+        for rule in demoted:
+            totals["demoted"][rule] += demoted[rule]
+        totals["corroborated_exempt"] += exempt
+        for k in zero_rec:
+            totals["correlation_records"][k] += records[k]
+        for k in ka:
+            totals["known_attack"][k] += ka[k]
+    return {"runs": runs, "skipped": skipped, "totals": totals}
+
+
+def _print_corr_sim(res):
+    for r in res["runs"]:
+        print("run %s: %d decisions, %d incidents, demoted"
+              " burst_repeat=%d long_persistent=%d,"
+              " corroborated_exempt=%d"
+              % (r["run"], r["decisions"], r["incidents"],
+                 r["demoted"]["burst_repeat"],
+                 r["demoted"]["long_persistent"],
+                 r["corroborated_exempt"]))
+        c = r["correlation_records"]
+        print("  correlation records: sweep_event=%d"
+              " background_tag=%d beacon_pair=%d"
+              " dns_unexpected_server=%d"
+              % (c["sweep_event"], c["background_tag"],
+                 c["beacon_pair"], c["dns_unexpected_server"]))
+        print("  known-attack incidents %d (shown %d / demoted %d)"
+              % (r["known_attack"]["incidents"],
+                 r["known_attack"]["shown"],
+                 r["known_attack"]["demoted"]))
+    t = res["totals"]
+    print("totals:")
+    print("  decisions %d  incidents %d"
+          % (t["decisions"], t["incidents"]))
+    print("  demoted burst_repeat %d  long_persistent %d"
+          % (t["demoted"]["burst_repeat"],
+             t["demoted"]["long_persistent"]))
+    print("  corroborated_exempt %d" % t["corroborated_exempt"])
+    c = t["correlation_records"]
+    print("  correlation records: sweep_event %d  background_tag %d"
+          "  beacon_pair %d  dns_unexpected_server %d"
+          % (c["sweep_event"], c["background_tag"], c["beacon_pair"],
+             c["dns_unexpected_server"]))
+    print("  known-attack incidents %d (shown %d / demoted %d)"
+          % (t["known_attack"]["incidents"], t["known_attack"]["shown"],
+             t["known_attack"]["demoted"]))
+    if res["skipped"]:
+        print("skipped (decisions.jsonl.gz only): %s"
+              % ", ".join(res["skipped"]))
+
+
+def cmd_corr_sim(args):
+    # D30 amendment (delta 19): refusal law first — an invalid
+    # resolver list or attack mark exits 2 before any reading starts.
+    # READ-ONLY: the channel + aggregator replay lands in a throwaway
+    # temp dir, never under --runs.
+    resolvers = _known_resolvers_or_exit(args)
+    if resolvers == 2:
+        return 2
+    marks = _attack_marks_or_exit(args)
+    if marks == 2:
+        return 2
+    res = _corr_sim(resolvers, marks[0], marks[1], args.runs)
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        _print_corr_sim(res)
+    return 0
+
+
 def _queue_annotations(r):
     """The row's annotation badges, e.g.
     `BEACON×5 DNS×7 IOC×142 SWEEP×2 BENIGN`."""
@@ -1059,6 +1338,38 @@ def main(argv=None):
                     help="print the report as a JSON object instead "
                          "of text")
 
+    cs = sub.add_parser(
+        "corr-sim",
+        help="D30 amendment (2026-10-06): offline read-only replay of "
+             "recorded runs through the correlation channel + tagger "
+             "(never writes anything)")
+    cs.add_argument("--runs", required=True,
+                    help="runs root: every immediate run-<id> child, "
+                         "any other immediate directory holding "
+                         "decisions.jsonl (lab-capture layout), and "
+                         "the root itself when it holds "
+                         "decisions.jsonl is simulated")
+    cs.add_argument("--known-resolvers", default=None,
+                    help="B3: comma-separated IPs of the legitimate "
+                         "DNS resolvers (validated first; invalid "
+                         "list exits 2); omitted = the unexpected-"
+                         "DNS-server detector is disabled")
+    cs.add_argument("--attack-ip", nargs="+", default=[], metavar="IP",
+                    help="known-attack marker: incidents whose src or "
+                         "dst is one of these IPs are counted "
+                         "separately (shown vs demoted)")
+    cs.add_argument("--attack-span", nargs="+", default=[],
+                    metavar="IP START END",
+                    help="known-attack marker by window: IP START END "
+                         "triples (START/END = 'YYYY-MM-DD HH:MM' in "
+                         "the machine's local time zone, or epoch "
+                         "seconds); an incident whose "
+                         "[first_seen, last_seen] overlaps the window "
+                         "counts as known-attack")
+    cs.add_argument("--json", action="store_true",
+                    help="print the report as a JSON object instead "
+                         "of text")
+
     q = sub.add_parser(
         "queue",
         help="B5: ranked, annotated list of a run's route-uncertain "
@@ -1104,6 +1415,7 @@ def main(argv=None):
             "archive": cmd_archive,
             "triage-sim": cmd_triage_sim,
             "gate-sim": cmd_gate_sim,
+            "corr-sim": cmd_corr_sim,
             "queue": cmd_queue,
             "lab-eval": cmd_lab_eval}[args.cmd](args)
 
