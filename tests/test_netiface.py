@@ -283,7 +283,9 @@ class CliAutoIface(unittest.TestCase):
 
     def test_negative_or_nan_follow_s_refused(self):
         import nids.cli as cli
-        for bad in (-5.0, float("nan")):
+        # inf: 2026-10-07 review fix — Event.wait(inf) raised
+        # OverflowError and silently killed the follow watcher
+        for bad in (-5.0, float("nan"), float("inf")):
             with self.subTest(bad):
                 with tempfile.TemporaryDirectory() as td:
                     err = io.StringIO()
@@ -367,6 +369,52 @@ class CliAutoIface(unittest.TestCase):
                  mock.patch.object(runtime_mod, "run_live_mode",
                                    return_value=report):
                 rc = cli.cmd_live(self._live_args(td, iface="wlp0s20f3"))
+            self.assertEqual(rc, 0)
+
+    def test_dead_producer_under_auto_returns_75(self):
+        """2026-10-07 review fix: an -i auto run whose capture producer
+        died (no operator stop — e.g. the USB adapter was unplugged
+        before the follow debounce confirmed a move) exits 75 so
+        systemd re-resolves; a clean 0 left the service stopped."""
+        import nids.cli as cli
+        import nids.netiface as netiface
+        import nids.runtime as runtime_mod
+        report = {"ingest": {"packets": 10, "interrupted": True,
+                             "producer_exited": True},
+                  "capture": {"iface": "enp0s20f0u4u4", "mode": "auto",
+                              "follow_s": 30.0, "switched_to": None}}
+        for iface, want in (("auto", 75), ("enp0s20f0u4u4", 0)):
+            with self.subTest(iface=iface), \
+                    tempfile.TemporaryDirectory() as td:
+                with mock.patch.object(cli, "_scorer",
+                                       return_value=object()), \
+                     mock.patch("signal.signal"), \
+                     mock.patch.object(netiface, "resolve_default_iface",
+                                       return_value="enp0s20f0u4u4"), \
+                     mock.patch.object(runtime_mod, "run_live_mode",
+                                       return_value=report):
+                    rc = cli.cmd_live(self._live_args(td, iface=iface))
+                self.assertEqual(rc, want)
+
+    def test_operator_stop_under_auto_returns_0(self):
+        """Control: producer_exited is False on an operator stop (the
+        capture layer excludes stop-initiated exits) -> clean 0."""
+        import nids.cli as cli
+        import nids.netiface as netiface
+        import nids.runtime as runtime_mod
+        report = {"ingest": {"packets": 10, "interrupted": True,
+                             "producer_exited": False},
+                  "capture": {"iface": "enp0s20f0u4u4", "mode": "auto",
+                              "follow_s": 30.0, "switched_to": None}}
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(cli, "_scorer",
+                                   return_value=object()), \
+                 mock.patch("signal.signal"), \
+                 mock.patch.object(netiface, "resolve_default_iface",
+                                   return_value="enp0s20f0u4u4"), \
+                 mock.patch.object(runtime_mod, "run_live_mode",
+                                   return_value=report):
+                rc = cli.cmd_live(self._live_args(td, iface="auto"))
             self.assertEqual(rc, 0)
 
     def test_iface_command_prints_resolution(self):
@@ -777,6 +825,45 @@ class DispatcherScript(unittest.TestCase):
         self.assertEqual(
             sorted(x.name for x in td.iterdir()),
             ["bin", "suricata"], "no tmp file left behind")
+
+    def test_sysconfig_is_parsed_never_sourced(self):
+        """2026-10-07 review fix: the root hook reads OPTIONS as text.
+        Sourcing executed the file under set -eu — an unset variable
+        aborted the hook silently, and any command in it ran as root."""
+        td, bin_dir, syscfg = self._sandbox()
+        marker = td / "executed"
+        syscfg.write_text(
+            'touch "%s"\n'
+            'OPTIONS="-i wlp0s20f3 --user $UNSET_VAR suricata"\n'
+            % marker)
+        r = self._run(td, bin_dir, syscfg, self.ROUTES_USB)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(marker.exists(), "sysconfig content executed")
+        self.assertEqual(
+            syscfg.read_text(),
+            'touch "%s"\n'
+            'OPTIONS="-i enp0s20f0u4u4 --user $UNSET_VAR suricata"\n'
+            % marker)
+        self.assertIn("restart suricata",
+                      (td / "systemctl.log").read_text())
+
+    def test_exclusion_globs_never_expand_against_cwd(self):
+        """set -f: a file named like an exclusion pattern match in the
+        hook's working directory must not change the exclusion list."""
+        td, bin_dir, syscfg = self._sandbox()
+        (td / "docker0").write_text("")      # would glob docker* -> docker0
+        env = os.environ.copy()
+        env.update({"PATH": f"{bin_dir}:{env.get('PATH', '')}",
+                    "SURICATA_SYSCONFIG": str(syscfg),
+                    "STUB_IP_ROUTES": "default dev dockerX metric 0\n"
+                                      + self.ROUTES_USB,
+                    "STUB_SYSTEMCTL_LOG": str(td / "systemctl.log"),
+                    "SURICATA_IFACE_DRY_RUN": "0"})
+        r = subprocess.run(["/bin/sh", str(DISPATCHER), "x", "up"],
+                           env=env, cwd=td, capture_output=True,
+                           text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("-i enp0s20f0u4u4", syscfg.read_text())
 
     def test_no_default_iface_is_a_noop(self):
         td, bin_dir, syscfg = self._sandbox()

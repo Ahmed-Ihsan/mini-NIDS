@@ -207,6 +207,7 @@ Usage:
 import argparse
 import ipaddress
 import json
+import math
 import sys
 import tempfile
 from datetime import datetime, timezone
@@ -389,9 +390,13 @@ def cmd_live(args):
         print("nids: invalid --iface-follow-s: only valid with "
               "-i auto", file=sys.stderr)
         return 2
-    if follow_s is not None and not follow_s >= 0:   # also catches NaN
-        print("nids: invalid --iface-follow-s: must be >= 0 (0 "
-              "disables)", file=sys.stderr)
+    # NaN fails >= 0; inf must be refused explicitly (2026-10-07
+    # review fix): Event.wait(inf) raises OverflowError, killing the
+    # follow watcher while the run looks armed
+    if follow_s is not None and not (follow_s >= 0
+                                     and math.isfinite(follow_s)):
+        print("nids: invalid --iface-follow-s: must be a finite value "
+              ">= 0 (0 disables)", file=sys.stderr)
         return 2
     if follow_s is None:
         follow_s = DEFAULT_FOLLOW_S if iface_auto else 0.0
@@ -456,6 +461,14 @@ def cmd_live(args):
     # ONLY an -i auto run can switch: an explicit -i never returns 75,
     # whatever a report might claim.
     if iface_auto and (report.get("capture") or {}).get("switched_to"):
+        return 75
+    # 2026-10-07 review fix: under -i auto a capture producer that DIED
+    # (no operator stop — e.g. the USB adapter was unplugged, dumpcap
+    # exits before the 2-check follow debounce can confirm a move) is
+    # the same "interface went away" event: exit 75 so systemd's
+    # Restart=on-failure re-resolves. A clean 0 here left the service
+    # stopped for good. Explicit -i keeps its exit law unchanged.
+    if iface_auto and (report.get("ingest") or {}).get("producer_exited"):
         return 75
     return 0
 

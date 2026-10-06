@@ -760,7 +760,8 @@ idle link (the service ran on `wlp0s20f3` while the traffic moved to
   `Restart=on-failure` retries until a link carries the route. An
   explicit `-i NAME` behaves exactly as before.
 - **`--iface-follow-s N`** (float; default 30 with `-i auto`,
-  refused exit 2 without it, 0 disables): a daemon watcher
+  refused exit 2 without it or when negative/NaN/infinite, 0
+  disables): a daemon watcher
   re-resolves every N seconds; a DIFFERENT non-`None` interface on
   **2 consecutive checks** (debounce — one flap never switches; a
   `None`, e.g. both links down, never switches and resets the
@@ -770,6 +771,11 @@ idle link (the service ran on `wlp0s20f3` while the traffic moved to
   clean path (final `live_report.json` + `latest.json` pointer) and
   `cmd_live` returns **exit code 75** — the systemd restart lands on
   the new interface.
+  Under `-i auto` a capture producer that DIED without an operator
+  stop (`live_report.json` `ingest.producer_exited == true` — e.g. the
+  USB adapter unplugged before the debounce confirmed a move) also
+  returns **exit 75**, so systemd re-resolves instead of leaving the
+  service stopped (review fix 2026-10-07; explicit `-i` unchanged).
 - **Evidence:** every live run writes ONE loop event
   `{"type": "iface_selected", "iface", "mode": "auto"|"explicit",
   "runtime_version"}` at run start; `-i auto` runs add a `"capture"`

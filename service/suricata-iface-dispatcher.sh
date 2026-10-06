@@ -1,5 +1,5 @@
 #!/bin/sh
-set -eu
+set -euf   # -f: word-split lists (EXCLUDES, OPTIONS) must never glob
 # suricata-iface-dispatcher.sh — keep the Suricata teacher on the same
 # interface the NIDS captures (V1.10; contract PRODUCT_CONTRACTS.md §8.3).
 #
@@ -82,6 +82,17 @@ default_iface() {
         | awk 'NR == 1 && NF >= 2 { print $2 }'
 }
 
+# options_value LINE: print the value of an OPTIONS= assignment with
+# ONE matching pair of surrounding quotes removed (no expansion).
+options_value() {
+    _v=${1#*=}
+    case $_v in
+        \"*\") _v=${_v#\"}; _v=${_v%\"} ;;
+        \'*\') _v=${_v#\'}; _v=${_v%\'} ;;
+    esac
+    printf '%s\n' "$_v"
+}
+
 # replace_iface_line LINE NEW_IFACE: print the OPTIONS= assignment with
 # ONLY the token after -i replaced (quoting style preserved; all other
 # tokens and their order untouched).
@@ -138,9 +149,16 @@ if [ ! -f "$SYSCONFIG" ]; then
     exit 0
 fi
 
-# shellcheck source=/dev/null
-. "$SYSCONFIG"
-OPTIONS=${OPTIONS:-}
+# Read the LAST OPTIONS= assignment as TEXT — never `.`-source the
+# file: sourcing executed root-owned content as code under set -eu, so
+# an unset variable or a command substitution aborted the hook silently
+# (2026-10-07 review fix). Same quote-stripping as replace_iface_line.
+OPTIONS=
+while IFS= read -r line || [ -n "$line" ]; do
+    case $line in
+        OPTIONS=*) OPTIONS=$(options_value "$line") ;;
+    esac
+done < "$SYSCONFIG"
 
 current=
 prev=

@@ -76,7 +76,7 @@
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
       "product/v1.9/nids/cli.py": {
-        "sha256": "8f37b57332844aeae3609c043e4c0f516a03450a062fe7d95db3bc1b1d7afa81",
+        "sha256": "90a19df42b6b8e5648c84a39a5a1fa931840d62722c26190447bcfbd82006fbe",
         "state": "extracted",
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
