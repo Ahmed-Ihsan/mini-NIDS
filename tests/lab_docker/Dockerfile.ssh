@@ -1,0 +1,14 @@
+# SSH brute-force target for the ISOLATED nids docker lab: stock
+# debian with openssh-server and ONE throwaway account. Attached at
+# run time ONLY to the --internal labnet — no external route.
+FROM debian:bookworm-slim
+
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        openssh-server && \
+    rm -rf /var/lib/apt/lists/* && \
+    useradd -m -s /bin/bash labuser && \
+    echo 'labuser:labpass123' | chpasswd
+
+EXPOSE 22
+CMD ["sh", "-c", "mkdir -p /run/sshd && exec /usr/sbin/sshd -D -e"]

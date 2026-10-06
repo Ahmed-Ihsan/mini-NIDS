@@ -1,0 +1,42 @@
+# Kali attacker box for the ISOLATED nids docker lab.
+# Tools are baked at BUILD time (build uses docker's default bridge,
+# which has internet) — at RUN time this container is attached ONLY to
+# the --internal labnet, so it has no external route at all.
+FROM kalilinux/kali-rolling:latest
+
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        nmap sqlmap hydra nikto curl ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+
+# Small deterministic throwaway wordlist for the hydra SSH brute force
+# (labuser's real password labpass123 is buried near the end).
+RUN mkdir -p /opt/lab && printf '%s\n' \
+      123456 \
+      password \
+      12345678 \
+      qwerty \
+      abc123 \
+      111111 \
+      123123 \
+      admin \
+      letmein \
+      welcome \
+      monkey \
+      dragon \
+      login \
+      passw0rd \
+      root \
+      toor \
+      lab \
+      labpass \
+      labpass1 \
+      labpass12 \
+      labpass123 \
+      labpass1234 \
+      changeme \
+      secret \
+      > /opt/lab/wordlist.txt
+
+# no service to run — stay alive so `docker exec` can drive the tools
+CMD ["sleep", "infinity"]

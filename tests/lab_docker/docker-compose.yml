@@ -1,0 +1,35 @@
+name: nids-lab
+
+# labnet is created OUTSIDE compose (Makefile `net-up`) so it is
+# guaranteed `--internal` (no route to host LAN or internet) and has a
+# pinned 172.30.0.0/24 subnet. compose only ATTACHS to it.
+networks:
+  labnet:
+    external: true
+    name: labnet
+
+services:
+  victim-web:
+    image: vulnerables/web-dvwa:latest
+    container_name: victim-web
+    networks:
+      labnet:
+        ipv4_address: 172.30.0.10
+
+  victim-ssh:
+    build:
+      context: .
+      dockerfile: Dockerfile.ssh
+    container_name: victim-ssh
+    networks:
+      labnet:
+        ipv4_address: 172.30.0.11
+
+  attacker:
+    build:
+      context: .
+      dockerfile: Dockerfile.attacker
+    container_name: attacker
+    networks:
+      labnet:
+        ipv4_address: 172.30.0.50

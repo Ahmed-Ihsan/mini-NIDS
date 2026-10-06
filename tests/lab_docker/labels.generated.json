@@ -1,0 +1,42 @@
+{
+  "tol_s": 2.0,
+  "attacks": [
+    {
+      "name": "nmap-syn-sv-scan",
+      "pcap": "tests/lab_docker/pcaps/nmap-syn-sv-scan.pcap",
+      "attack_type": "port_scan",
+      "attacker_ip": "172.30.0.50",
+      "start": 1791289056.1361487,
+      "end": 1791289063.3147907,
+      "mitre": "T1046"
+    },
+    {
+      "name": "sqlmap-sqli",
+      "pcap": "tests/lab_docker/pcaps/sqlmap-sqli.pcap",
+      "attack_type": "sqli",
+      "attacker_ip": "172.30.0.50",
+      "start": 1791289063.9322364,
+      "end": 1791289077.031771,
+      "mitre": "T1190"
+    },
+    {
+      "name": "nikto-web-scan",
+      "pcap": "tests/lab_docker/pcaps/nikto-web-scan.pcap",
+      "attack_type": "web_scan",
+      "attacker_ip": "172.30.0.50",
+      "start": 1791289077.6460576,
+      "end": 1791289084.1149304,
+      "mitre": "T1595"
+    },
+    {
+      "name": "hydra-ssh-bruteforce",
+      "pcap": "tests/lab_docker/pcaps/hydra-ssh-bruteforce.pcap",
+      "attack_type": "brute_force",
+      "attacker_ip": "172.30.0.50",
+      "start": 1791289084.7268653,
+      "end": 1791289100.9187844,
+      "mitre": "T1110.001"
+    }
+  ],
+  "baselines": []
+}
