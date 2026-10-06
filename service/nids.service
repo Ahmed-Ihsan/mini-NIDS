@@ -10,10 +10,15 @@ Type=simple
 # #4 hardening: absolute WorkingDirectory + the VALIDATED interpreter
 # (P13 pins + parity/gates battery) — never a bare `python3` PATH
 # lookup. ExecStartPre refuses the start on any integrity drift.
+# D37/D38 incident gate in SHADOW mode (owner-approved 2026-10-06):
+# incidents are unchanged; would-drop decisions are logged to each
+# run's gate.jsonl. Switch to --gate-mode enforce only after the >= 7
+# day shadow review and the real-interface attack re-tests
+# (docs/superpowers/specs/2026-10-06-incident-gate-proposals.md §6).
 WorkingDirectory=/home/ahmed/Documents/myProject/product/v1.9
 Environment="PYTHONPATH=/home/ahmed/Documents/myProject/product/v1.9"
 ExecStartPre=/home/ahmed/anaconda3/bin/python3 -m nids.cli verify
-ExecStart=/home/ahmed/anaconda3/bin/python3 -m nids.cli live -i wlp0s20f3 --eve /var/log/suricata/eve.json --record-features --out "/home/ahmed/Documents/myProject/product/v1.9/out/live_runs/service"
+ExecStart=/home/ahmed/anaconda3/bin/python3 -m nids.cli live -i wlp0s20f3 --eve /var/log/suricata/eve.json --record-features --gate-mm-floor 0.90 --gate-mcast --gate-mode shadow --out "/home/ahmed/Documents/myProject/product/v1.9/out/live_runs/service"
 Restart=on-failure
 RestartSec=5
 
