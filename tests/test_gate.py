@@ -199,6 +199,17 @@ class GateBypassAndOrder(unittest.TestCase):
                    dport="5353", proto="udp")
         self.assertIsNone(g.evaluate(rec))
 
+    def test_known_bad_flag_bypasses(self):
+        """2026-10-07 review fix: a decision the caller flags known_bad
+        (triage matched an ioc entry on an ATTACK decision, which gets
+        no ioc copy) is never gated, even when both rules match."""
+        from nids.gate import IncidentGate
+        g = IncidentGate(mm_floor=0.9, mcast=True)
+        rec = _rec(fused=0.5, dst="224.0.0.251", dport="5353",
+                   proto="udp")
+        self.assertIsNotNone(g.evaluate(rec))
+        self.assertIsNone(g.evaluate(rec, known_bad=True))
+
     def test_both_rules_mcast_wins(self):
         """Fixed deterministic order: the address-class rule (mcast)
         is reported when both rules match."""
@@ -446,6 +457,61 @@ class GatePipelineWiring(unittest.TestCase):
                 rep["incident_gate"]["evaluated_attacks"], 0)
 
 
+    def test_ioc_matched_attack_bypasses_enforce_gate(self):
+        """2026-10-07 review fix: an ATTACK decision whose remote is a
+        triage ioc gets no ioc copy, so an enforce gate (mm_floor
+        match: multimodz-only at 0.6) must NOT withhold it — the
+        known-bad flow still forms its incident, nothing is gated."""
+        from nids.triage import load_triage
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            rules_path = td / "triage.rules.json"
+            rules_path.write_text(json.dumps(
+                {"version": 1, "entries": [
+                    {"id": "c2-ioc", "kind": "ioc",
+                     "match": {"remote": "10.9.9.9/32"},
+                     "reason": "known-bad C2",
+                     "owner": "o", "added": "2026-09-01",
+                     "expires": "2999-12-31"}]}))
+            rules = load_triage(rules_path, today=TODAY)
+            p = self._pipeline(td, gate=self._gate("enforce"),
+                               triage=rules, degraded=False)
+            p.handle_flow(_flow(1000.0, f1=0.6), "gc")
+            rep = p.run_common_tail({"packets": 0})
+            incs = _jsonl(td / "incidents.jsonl")
+            self.assertEqual(len(incs), 1)       # NOT withheld
+            self.assertNotEqual(incs[0]["signature"], "ioc_match")
+            self.assertFalse((td / "gate.jsonl").exists())
+            s = rep["incident_gate"]
+            self.assertEqual(s["evaluated_attacks"], 1)
+            self.assertEqual(s["dropped"], {"mm_floor": 0, "mcast": 0})
+            tri = _jsonl(td / "triage.jsonl")
+            self.assertEqual([t["kind"] for t in tri], ["ioc"])
+
+    def test_non_ioc_attack_still_gated_with_triage_wired(self):
+        """Control: with triage wired but no ioc match, the enforce
+        gate still withholds the multimodz-only decision."""
+        from nids.triage import load_triage
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            rules_path = td / "triage.rules.json"
+            rules_path.write_text(json.dumps(
+                {"version": 1, "entries": [
+                    {"id": "other-ioc", "kind": "ioc",
+                     "match": {"remote": "10.77.77.77/32"},
+                     "reason": "unrelated",
+                     "owner": "o", "added": "2026-09-01",
+                     "expires": "2999-12-31"}]}))
+            rules = load_triage(rules_path, today=TODAY)
+            p = self._pipeline(td, gate=self._gate("enforce"),
+                               triage=rules, degraded=False)
+            p.handle_flow(_flow(1000.0, f1=0.6), "gc")
+            rep = p.run_common_tail({"packets": 0})
+            self.assertEqual(_jsonl(td / "incidents.jsonl"), [])
+            self.assertEqual(rep["incident_gate"]["dropped"],
+                             {"mm_floor": 1, "mcast": 0})
+
+
 # ----------------------------------------------------------------- CLI
 
 
@@ -625,6 +691,50 @@ class GateSim(unittest.TestCase):
             self.assertEqual(res["top_services"]["mcast"][0],
                              {"dst_ip": "224.0.0.251",
                               "dst_port": "5353", "count": 1})
+
+    def test_sim_triage_ioc_bypasses_the_gate(self):
+        """2026-10-07 review fix: gate-sim --triage mirrors the
+        runtime — an attack decision matching an ioc entry is
+        known-bad and never counted as a would-drop."""
+        import nids.cli as cli
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            runs = td / "runs"
+            self._write_run(runs, "run-a", [
+                self._sim_rec("k1", 1000.0, fused=0.6,
+                              core_alert=False,
+                              reason="specialist_multimodz"),
+                self._sim_rec("k2", 1001.0, dst="10.8.8.8", fused=0.6,
+                              core_alert=False,
+                              reason="specialist_multimodz")])
+            rules_path = td / "triage.rules.json"
+            rules_path.write_text(json.dumps(
+                {"version": 1, "entries": [
+                    {"id": "c2-ioc", "kind": "ioc",
+                     "match": {"remote": "10.9.9.9/32"},
+                     "reason": "known-bad C2",
+                     "owner": "o", "added": "2026-09-01",
+                     "expires": "2999-12-31"}]}))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = cli.main(["gate-sim", "--runs", str(runs),
+                               "--mm-floor", "0.90", "--triage",
+                               str(rules_path), "--json"])
+            self.assertEqual(rc, 0)
+            t = json.loads(out.getvalue())["totals"]
+            self.assertEqual(t["would_drop"], {"mm_floor": 1,
+                                               "mcast": 0})
+            self.assertEqual(t["incidents_gated"], 1)
+
+    def test_sim_invalid_triage_refuses(self):
+        import nids.cli as cli
+        with tempfile.TemporaryDirectory() as td:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = cli.main(["gate-sim", "--runs", td, "--mcast",
+                               "--triage", str(Path(td) / "nope.json")])
+            self.assertEqual(rc, 2)
+            self.assertIn("nids: invalid --triage", err.getvalue())
 
     def test_sim_plain_output_mentions_rules_and_totals(self):
         import nids.cli as cli

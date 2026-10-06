@@ -195,7 +195,7 @@ Usage:
   python3 -m nids.cli archive --out ROOT --older-than-days N [--dry-run]
   python3 -m nids.cli triage-sim --triage FILE --runs ROOT [--json]
   python3 -m nids.cli gate-sim --runs ROOT [--mm-floor X] [--mcast]
-                        [--json]
+                        [--triage FILE] [--json]
   python3 -m nids.cli corr-sim --runs ROOT [--known-resolvers IP[,IP...]]
                         [--attack-ip IP ...] [--attack-span IP START END
                         ...] [--json]
@@ -688,7 +688,7 @@ def _reduction_pct(ungated, gated):
         else None
 
 
-def _gate_sim(gate, runs_root):
+def _gate_sim(gate, runs_root, rules=None):
     """D37/D38: offline, read-only simulation of the incident gate over
     the recorded runs under ROOT — the run universe, dedup and skip law
     of triage-sim (_sim_run_dirs, first emission wins). Every run's
@@ -699,7 +699,10 @@ def _gate_sim(gate, runs_root):
     The gate itself is applied exactly as the runtime would. Only
     bounded aggregates are kept: per-run counters, per-rule service
     counters for the top-10 and the aggregators' own open-incident
-    state. Writes nothing."""
+    state. rules (a TriageRules or None): when given, an attack
+    decision triage matches as ioc is known-bad and bypasses the gate,
+    exactly as the runtime does (2026-10-07 review fix). Writes
+    nothing."""
     from .aggregation import AlertAggregator
     top = {r: {} for r in ("mm_floor", "mcast")}   # rule -> service n
     totals = {"attack_decisions": 0,
@@ -738,7 +741,14 @@ def _gate_sim(gate, runs_root):
                         continue
                     n_atk += 1
                     ungated.submit(rec)      # ungated: EVERY attack
-                    res = gate.evaluate(rec)
+                    known_bad = False
+                    if rules is not None:    # runtime: triage first
+                        today = _wall_date(rec.get("decision_wall_ts")) \
+                            or rules.load_today
+                        tres = rules.evaluate(rec, today)
+                        known_bad = (tres is not None
+                                     and tres["kind"] == "ioc")
+                    res = gate.evaluate(rec, known_bad=known_bad)
                     if res is None:
                         gated.submit(rec)
                         continue
@@ -811,7 +821,10 @@ def cmd_gate_sim(args):
     gate = _gate_or_exit(args, required=True)
     if gate == 2:
         return 2
-    res = _gate_sim(gate, args.runs)
+    rules = _triage_rules_or_exit(args)
+    if rules == 2:
+        return 2
+    res = _gate_sim(gate, args.runs, rules)
     if args.json:
         print(json.dumps(res, indent=2))
     else:
@@ -859,6 +872,10 @@ def _attack_marks_or_exit(args):
             end = _span_ts(flat[i + 2])
         except ValueError as e:
             print("nids: invalid --attack-span: %s" % e, file=sys.stderr)
+            return 2
+        if start > end:   # a swapped span could never match anything
+            print("nids: invalid --attack-span: START %r is after END "
+                  "%r" % (flat[i + 1], flat[i + 2]), file=sys.stderr)
             return 2
         spans.append((ip, start, end))
     return ips, spans
@@ -1334,6 +1351,11 @@ def main(argv=None):
                          "(0 < X <= 0.97)")
     gs.add_argument("--mcast", action="store_true",
                     help="D38: gate multicast/broadcast destinations")
+    gs.add_argument("--triage", default=None, metavar="FILE",
+                    help="B4 triage rules file: an attack decision "
+                         "matching an ioc entry is known-bad and "
+                         "bypasses the gate, as in the runtime "
+                         "(invalid file exits 2)")
     gs.add_argument("--json", action="store_true",
                     help="print the report as a JSON object instead "
                          "of text")
@@ -1354,11 +1376,13 @@ def main(argv=None):
                          "DNS resolvers (validated first; invalid "
                          "list exits 2); omitted = the unexpected-"
                          "DNS-server detector is disabled")
-    cs.add_argument("--attack-ip", nargs="+", default=[], metavar="IP",
+    cs.add_argument("--attack-ip", nargs="+", action="extend",
+                    default=[], metavar="IP",
                     help="known-attack marker: incidents whose src or "
                          "dst is one of these IPs are counted "
                          "separately (shown vs demoted)")
-    cs.add_argument("--attack-span", nargs="+", default=[],
+    cs.add_argument("--attack-span", nargs="+", action="extend",
+                    default=[],
                     metavar="IP START END",
                     help="known-attack marker by window: IP START END "
                          "triples (START/END = 'YYYY-MM-DD HH:MM' in "

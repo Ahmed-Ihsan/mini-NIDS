@@ -15,8 +15,10 @@ Provenance
 #           implemented in sh): /proc/net/route IPv4 default routes
 #           (Destination 00000000, RTF_UP flag set), lowest metric
 #           wins, ties broken by interface name, virtual/container
-#           interfaces (lo, docker*, br-*, virbr*, veth*, vnet*) never
-#           qualify, nothing qualifying -> None (never an error).
+#           interfaces (lo, docker*, br-*, virbr*, veth*, vnet*) and
+#           VPN tunnels (tun*, tap*, wg*, tailscale*, zt* — 2026-10-07
+#           review fix) never qualify, nothing qualifying -> None
+#           (never an error).
 #           IfaceFollowWatcher is the debounced follow thread: a
 #           DIFFERENT non-None resolution on 2 consecutive checks
 #           writes ONE iface_changed loop event and sets the run's
@@ -33,9 +35,13 @@ ROUTE_PATH = "/proc/net/route"
 RTF_UP = 0x1
 
 # Virtual/container interfaces never carry the default route we want
-# to follow (same list as the dispatcher script).
+# to follow (same list as the dispatcher script). VPN tunnels are
+# excluded too (2026-10-07 review fix): a VPN that installs a lower-
+# metric default route would otherwise move the capture (and Suricata)
+# onto decrypted tunnel traffic, blind to the physical LAN link.
 EXCLUDED_IFACE_PATTERNS = ("lo", "docker*", "br-*", "virbr*",
-                           "veth*", "vnet*")
+                           "veth*", "vnet*",
+                           "tun*", "tap*", "wg*", "tailscale*", "zt*")
 
 # --iface-follow-s default under -i auto (seconds).
 DEFAULT_FOLLOW_S = 30.0

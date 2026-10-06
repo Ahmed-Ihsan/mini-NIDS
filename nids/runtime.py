@@ -644,6 +644,18 @@ class Pipeline:
             self._count_decision(rec)
         self.fused_sample.append(s["fused"])
         jappend(self.decisions_path, rec)
+        # Post-detection triage (B4, delta 16) — phase 1: evaluate the
+        # SAME already-emitted record and write triage's own additive
+        # evidence (triage.jsonl / loop events). It runs BEFORE the
+        # gate so a known-bad (ioc) match is known when the gate
+        # decides: an ioc-matched ATTACK decision always bypasses the
+        # gate (2026-10-07 review fix — enforce mode could otherwise
+        # withhold a known-bad flow that triage never copies, leaving
+        # it with no incident at all).
+        triage_res = None
+        if self.triage is not None:
+            triage_res = self._triage_after_detection(rec)
+        known_bad = triage_res is not None and triage_res["kind"] == "ioc"
         # Post-detection incident gate (delta 20): applies to attack
         # decisions only, after the decision line is on disk — a match
         # writes ONE gate.jsonl line; enforce mode withholds the
@@ -653,7 +665,8 @@ class Pipeline:
         # Shadow mode changes nothing but the gate's own evidence.
         gated = False
         if self.gate is not None and rec["verdict"] == "attack":
-            gated = self._gate_after_detection(rec) is not None
+            gated = self._gate_after_detection(
+                rec, known_bad=known_bad) is not None
         # Post-detection layer (delta 7): consumes the emitted decision;
         # the raw log above is already on disk and is never altered.
         if rec["verdict"] == "attack" and not (
@@ -662,16 +675,13 @@ class Pipeline:
         # Post-detection correlation channel (Step 3, delta 8): consumes
         # EVERY decision (attack + normal + uncertain); additive only.
         self.correlation.submit(rec)
-        # Post-detection triage (B4, delta 16): consumes the SAME
-        # already-emitted record; the decision line above is on disk
-        # and is never altered — triage only writes its own additive
-        # evidence (triage.jsonl / loop events) and, for an ioc match
-        # on a non-attack verdict, submits a SHALLOW COPY to the
-        # aggregator so an incident forms.
-        if self.triage is not None:
-            self._triage_after_detection(rec)
+        # Triage phase 2: an ioc match on a non-attack verdict submits
+        # a SHALLOW COPY to the aggregator so an incident forms (after
+        # the original's own submit, as before).
+        if known_bad and rec["verdict"] != "attack":
+            self._submit_ioc_copy(rec)
 
-    def _gate_after_detection(self, rec):
+    def _gate_after_detection(self, rec, known_bad=False):
         """D37/D38 (delta 20): apply the injected IncidentGate to one
         already-emitted attack decision. Never mutates `rec`; never
         touches decisions.jsonl. One gate.jsonl line per MATCHED
@@ -679,7 +689,7 @@ class Pipeline:
         Serialized like triage — handle_flow runs on the capture AND
         sweeper threads."""
         with self._gate_lock:
-            res = self.gate.evaluate(rec)
+            res = self.gate.evaluate(rec, known_bad=known_bad)
             self.gate.record(res)
             if res is None:
                 return None
@@ -698,7 +708,9 @@ class Pipeline:
         decisions.jsonl. One triage.jsonl line per CHANGED decision;
         one triage_entry_expired loop event per rule id the first time
         its expiry is hit in this run (event emitted BEFORE the run's
-        first change/ignore it belongs to)."""
+        first change/ignore it belongs to). Returns the triage result
+        (None = no rule matched) — handle_flow uses an ioc result to
+        bypass the gate and to submit the ioc copy (phase 2)."""
         today = datetime.fromtimestamp(rec["decision_wall_ts"],
                                        timezone.utc).date()
         with self._triage_lock:
@@ -711,17 +723,19 @@ class Pipeline:
             self.sink({"type": "triage_entry_expired",
                        "rule_id": rule_id,
                        "runtime_version": RUNTIME_VERSION})
-        if res is not None and res["kind"] == "ioc" \
-                and rec["verdict"] != "attack":
-            # The aggregator groups by canonical reason, so an ioc
-            # incident (signature ioc_match) never merges with a
-            # detector incident for the same pair. The copy is shallow:
-            # nothing downstream mutates the shared attrs dict.
-            copy = dict(rec)
-            copy["verdict"] = "attack"
-            copy["reason"] = "ioc_match"
-            copy["route"] = "confident_attack"
-            self.aggregator.submit(copy)
+        return res
+
+    def _submit_ioc_copy(self, rec):
+        """B4 phase 2: an ioc match on a NON-attack verdict forms an
+        incident. The aggregator groups by canonical reason, so an ioc
+        incident (signature ioc_match) never merges with a detector
+        incident for the same pair. The copy is shallow: nothing
+        downstream mutates the shared attrs dict."""
+        copy = dict(rec)
+        copy["verdict"] = "attack"
+        copy["reason"] = "ioc_match"
+        copy["route"] = "confident_attack"
+        self.aggregator.submit(copy)
 
     def _write_triage(self, rec, res):
         """One triage.jsonl line per CHANGED decision (caller holds

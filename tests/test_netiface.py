@@ -107,6 +107,17 @@ class NetifaceSelection(unittest.TestCase):
         self.assertIsNone(pick_iface(routes[:6]),
                           "only virtual candidates -> None")
 
+    def test_pick_excludes_vpn_tunnels(self):
+        """2026-10-07 review fix: a VPN's lower-metric default route
+        must never move the capture onto decrypted tunnel traffic."""
+        from nids.netiface import pick_iface
+        routes = [("tun0", 50), ("tap0", 50), ("wg0", 50),
+                  ("tailscale0", 50), ("ztabcdef12", 50),
+                  ("enp0s20f0u4u4", 100)]
+        self.assertEqual(pick_iface(routes), "enp0s20f0u4u4")
+        self.assertIsNone(pick_iface(routes[:5]),
+                          "only tunnel candidates -> None")
+
     def test_pick_tie_broken_by_name(self):
         from nids.netiface import pick_iface
         self.assertEqual(
@@ -736,6 +747,36 @@ class DispatcherScript(unittest.TestCase):
         self._run(td, bin_dir, syscfg, self.ROUTES_DOCKER)
         self.assertIn("-i enp0s20f0u4u4", syscfg.read_text())
         self.assertNotIn("-i docker0", syscfg.read_text())
+
+    def test_ignores_vpn_tunnel(self):
+        """2026-10-07 review fix: same tunnel exclusions as netiface."""
+        td, bin_dir, syscfg = self._sandbox()
+        self._run(td, bin_dir, syscfg,
+                  "default dev tun0 proto static scope link metric 50\n"
+                  "default dev wg0 metric 40\n" + self.ROUTES_USB)
+        self.assertIn("-i enp0s20f0u4u4", syscfg.read_text())
+
+    def test_unrewritable_options_never_restarts(self):
+        """2026-10-07 review fix: a trailing comment after the quoted
+        OPTIONS value hides the -i token from the rewrite — the file
+        must stay untouched (no .orig) and suricata must NOT restart
+        (it would stay on the old iface while logging a move, on every
+        NM event)."""
+        commented = ('OPTIONS="-i wlp0s20f3 --user suricata"'
+                     ' # set by owner\n')
+        td, bin_dir, syscfg = self._sandbox()
+        syscfg.write_text(commented)
+        for _ in range(2):
+            r = self._run(td, bin_dir, syscfg, self.ROUTES_USB)
+            self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(syscfg.read_text(), commented)
+        self.assertFalse((td / "systemctl.log").exists(),
+                         "nothing rewritten: no restart")
+        self.assertFalse(
+            syscfg.with_name(syscfg.name + ".orig").exists())
+        self.assertEqual(
+            sorted(x.name for x in td.iterdir()),
+            ["bin", "suricata"], "no tmp file left behind")
 
     def test_no_default_iface_is_a_noop(self):
         td, bin_dir, syscfg = self._sandbox()

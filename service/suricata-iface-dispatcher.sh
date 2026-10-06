@@ -25,7 +25,7 @@ set -eu
 SYSCONFIG=${SURICATA_SYSCONFIG:-/etc/sysconfig/suricata}
 DRY_RUN=${SURICATA_IFACE_DRY_RUN:-0}
 TAG=suricata-iface
-EXCLUDES="lo docker* br-* virbr* veth* vnet*"
+EXCLUDES="lo docker* br-* virbr* veth* vnet* tun* tap* wg* tailscale* zt*"
 
 LC_ALL=C
 export LC_ALL
@@ -179,6 +179,17 @@ done < "$SYSCONFIG"
 
 if [ "$replaced" -ne 1 ]; then
     log "no OPTIONS= line in $SYSCONFIG; nothing to do"
+    exit 0
+fi
+
+# Refuse when the rewrite changed nothing (e.g. a trailing comment
+# after the quoted OPTIONS value hides the -i token from
+# replace_iface_line): restarting suricata would leave it on the old
+# interface while logging a move — on EVERY NM event (2026-10-07
+# review fix).
+if cmp -s "$tmp" "$SYSCONFIG"; then
+    log "could not rewrite the -i token in $SYSCONFIG (unsupported" \
+        "OPTIONS syntax?); suricata stays on $current — edit it by hand"
     exit 0
 fi
 

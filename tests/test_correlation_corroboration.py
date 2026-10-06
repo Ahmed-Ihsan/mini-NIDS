@@ -242,6 +242,35 @@ class DnsCorroboration(unittest.TestCase):
         self.assertEqual(s["background_tags"], 0)
         self.assertEqual(s["corroborated_exempt"], 1)
 
+    def test_dns_event_corroborates_the_other_transport(self):
+        """2026-10-07 review fix: a dns pair merges TCP and UDP :53
+        and its record's protocol is only the window's first flow, so
+        a TCP incident is corroborated by a record stamped "17" — a
+        non-TCP/UDP incident on the same pair is not."""
+        gk_tcp = "10.0.0.9|10.0.0.2|core_threshold|6"
+        gk_icmp = "10.0.0.9|10.0.0.2|core_threshold|1"
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "correlation.jsonl"
+            ch = CorrelationChannel(p, known_resolvers=RESOLVERS)
+            ch.submit(_flow(5000.0, fused=0.10))   # UDP first: DNS-1
+            for gk, proto in ((gk_tcp, "6"), (gk_icmp, "1")):
+                for i, t in enumerate((4900.0, 5000.0, 5100.0,
+                                       5200.0), 1):
+                    ch.enrich_incident(_incident(
+                        "INC-%s-%d" % (proto, i), gk, proto=proto,
+                        first=t, last=t))
+            tcp = ch.enrich_incident(_incident(
+                "INC-6-5", gk_tcp, proto="6", first=5300.0, last=5300.0))
+            icmp = ch.enrich_incident(_incident(
+                "INC-1-5", gk_icmp, proto="1", first=5300.0,
+                last=5300.0))
+            ch.stop_flush()
+        self.assertEqual(tcp["correlation"]["corroborated_by"],
+                         ["DNS-000001"])
+        self.assertFalse(tcp["correlation"]["background_suspect"])
+        self.assertTrue(icmp["correlation"]["background_suspect"])
+        self.assertEqual(icmp["correlation"]["rule"], "burst_repeat")
+
     def test_dns_event_outside_horizon_still_tags(self):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "correlation.jsonl"
@@ -577,6 +606,29 @@ class CorrSim(unittest.TestCase):
             self.assertEqual(runs["run-a"]["known_attack"],
                              {"incidents": 0, "shown": 0, "demoted": 0})
 
+    def test_repeated_mark_flags_accumulate(self):
+        """2026-10-07 review fix: repeating --attack-ip/--attack-span
+        adds marks (argparse extend) instead of keeping only the last
+        flag."""
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            _write_run(td, "run-a",
+                       _attack_decisions("172.30.0.50", self.TS5)
+                       + _attack_decisions("10.9.9.9", self.TS5))
+            for marks in (["--attack-ip", "172.30.0.50",
+                           "--attack-ip", "10.9.9.9"],
+                          ["--attack-span", "172.30.0.50", "0", "1e12",
+                           "--attack-span", "10.9.9.9", "0", "1e12"]):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    rc = cli.main(["corr-sim", "--runs", str(td),
+                                   "--json"] + marks)
+                self.assertEqual(rc, 0, marks)
+                t = json.loads(out.getvalue())["totals"]
+                self.assertEqual(t["known_attack"]["incidents"],
+                                 t["incidents"], marks)
+                self.assertGreater(t["incidents"], 5, marks)
+
     def test_invalid_args_exit_2(self):
         with tempfile.TemporaryDirectory() as td:
             td = Path(td)
@@ -590,6 +642,9 @@ class CorrSim(unittest.TestCase):
                     ["--attack-span", "999.9.9.9",
                      "2026-09-24 02:00", "2026-09-24 02:07"],
                     ["--attack-ip", "not-an-ip"],
+                    # 2026-10-07 review fix: START after END
+                    ["--attack-span", "10.9.9.9",
+                     "2026-09-24 02:07", "2026-09-24 02:00"],
                     ["--known-resolvers", "999.1.1.1"]):
                 err = io.StringIO()
                 with contextlib.redirect_stderr(err):

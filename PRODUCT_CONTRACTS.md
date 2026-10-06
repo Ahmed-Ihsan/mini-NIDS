@@ -283,7 +283,10 @@ verdict is created, altered, or suppressed; `decisions.jsonl` and
   non-empty `sweep_event_ids` join (unchanged law); or a
   `beacon_pair` / `dns_unexpected_server` event of the same
   direction-agnostic pair (`{client_ip, server_ip} == {src_ip,
-  dst_ip}`) and protocol with `e.first_ts <= incident.last_seen` AND
+  dst_ip}`) and protocol (a `dns_unexpected_server` event matches
+  any TCP/UDP incident — its pair merges both transports and its
+  `protocol` is only the window's first flow; review fix 2026-10-07)
+  with `e.first_ts <= incident.last_seen` AND
   `e.last_ts >= incident.first_seen − CORROBORATION_HORIZON_S`. New
   pinned constant `CORROBORATION_HORIZON_S = BEACON_COOLDOWN_S`
   (900 s) — derived from the emit law (a persisting pair re-fires at
@@ -682,8 +685,12 @@ default**: with no gate flag on `live`/`replay` no gate exists,
     the address-class rule) is reported; the order is fixed and
     deterministic.
   - **Always bypass:** triage IOC copies (`reason == "ioc_match"` —
-    known-bad wins) never pass through the gate, and the gate applies
-    ONLY to `verdict == "attack"` decisions.
+    known-bad wins) never pass through the gate, nor does an ATTACK
+    decision that triage matches as `ioc` (it gets no copy, so
+    withholding it would leave the known-bad flow with no incident;
+    triage runs before the gate for this — review fix 2026-10-07;
+    `gate-sim --triage FILE` mirrors it). The gate applies ONLY to
+    `verdict == "attack"` decisions.
 - **Modes** (`--gate-mode {shadow,enforce}`, default shadow):
   - **shadow** (default): every decision is still submitted —
     incidents are unchanged; each matched decision gets ONE line in
@@ -742,7 +749,9 @@ idle link (the service ran on `wlp0s20f3` while the traffic moved to
   parse `/proc/net/route` for IPv4 default routes (`Destination`
   `00000000`, `RTF_UP` flag set); the LOWEST metric wins, ties are
   broken by interface name; virtual/container interfaces `lo`,
-  `docker*`, `br-*`, `virbr*`, `veth*`, `vnet*` never qualify;
+  `docker*`, `br-*`, `virbr*`, `veth*`, `vnet*` and VPN tunnels
+  `tun*`, `tap*`, `wg*`, `tailscale*`, `zt*` (review fix 2026-10-07)
+  never qualify;
   nothing qualifying → `None` (never an error).
 - **`-i auto`** (`nids.cli live`): the interface is resolved AFTER
   the scorer load (fresh choice) and BEFORE any run-dir allocation.

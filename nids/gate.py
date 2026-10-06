@@ -24,7 +24,9 @@ Provenance
 #           broadcast x.x.x.255 heuristic is deliberately NOT included
 #           (owner decision D38; spec §4). Known-bad ALWAYS bypasses:
 #           evaluate() never matches a triage IOC copy (reason
-#           "ioc_match"). When BOTH rules match, D38 (mcast) is
+#           "ioc_match") nor a decision the caller flags known_bad
+#           (an ioc-matched attack decision; 2026-10-07 review fix —
+#           the Pipeline runs triage BEFORE the gate for this). When BOTH rules match, D38 (mcast) is
 #           reported — the address-class rule wins; the order is fixed
 #           and deterministic. Stateless rules, bounded state (per-
 #           rule int counters are the ONLY state); evaluate() is pure
@@ -106,15 +108,19 @@ class IncidentGate:
         self.hits = {"mm_floor": 0, "mcast": 0}
         self.evaluated_attacks = 0
 
-    def evaluate(self, rec):
+    def evaluate(self, rec, known_bad=False):
         """One decision record -> match dict | None. Applies ONLY to
-        verdict=="attack"; a triage IOC copy (reason "ioc_match") is
-        known-bad and ALWAYS bypasses. D38 is evaluated first: when
+        verdict=="attack"; known-bad ALWAYS bypasses: a triage IOC
+        copy (reason "ioc_match") and any decision the caller reports
+        as known_bad (triage matched an ioc entry on it — 2026-10-07
+        review fix: an ioc-matched ATTACK decision gets no copy, so
+        withholding it would leave a known-bad flow with no
+        incident). D38 is evaluated first: when
         both rules match, the address-class rule (mcast) is reported —
         a fixed, deterministic order."""
         if rec.get("verdict") != "attack":
             return None
-        if rec.get("reason") == "ioc_match":
+        if known_bad or rec.get("reason") == "ioc_match":
             return None
         if self.mcast and _is_mcast_dst(
                 (rec.get("attrs") or {}).get("dst_ip")):

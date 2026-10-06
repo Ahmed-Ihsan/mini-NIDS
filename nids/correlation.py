@@ -132,6 +132,9 @@ DNS_UNEXPECTED_COOLDOWN_S = 900.0  # B3: per-pair event-time re-fire
 # within that horizon behind the incident's first_seen; a wider window
 # could add nothing, a narrower one could drop a real re-fire gap.
 CORROBORATION_HORIZON_S = BEACON_COOLDOWN_S
+# The transports a dns_unexpected_server pair qualifies on (B3: TCP or
+# UDP to :53) — the corroboration join accepts either for a dns event.
+DNS_PROTOCOLS = ("6", "17")
 
 
 def parse_known_resolvers(values):
@@ -653,7 +656,7 @@ class DnsServerCorrelator:
             return
         a = rec.get("attrs") or {}
         proto = canonical_token(a.get("protocol", ""))
-        if proto not in ("6", "17"):
+        if proto not in DNS_PROTOCOLS:
             return
         ident = _pair_identity(a, proto)
         if ident is None or ident[2] != "53":
@@ -878,7 +881,8 @@ class CorrelationChannel:
         before, only the tag decision changes. Corroboration: a
         matching sweep event (existing join law), or a beacon_pair /
         dns_unexpected_server event of the same direction-agnostic
-        pair ({client, server} == {src, dst}) and protocol whose span
+        pair ({client, server} == {src, dst}) and protocol (dns: any
+        TCP/UDP incident — the pair merges both transports) whose span
         satisfies e.first_ts <= t AND e.last_ts >= first_seen -
         CORROBORATION_HORIZON_S (a persisting pair re-fires at most
         once per its 900 s cooldown, so the horizon always holds its
@@ -942,9 +946,14 @@ class CorrelationChannel:
                        and e["protocol"] == proto
                        and e["first_ts"] <= t
                        and e["last_ts"] >= horizon]
+                # dns law is transport-agnostic over TCP/UDP: a dns pair
+                # is keyed by (client, server) only and merges both
+                # transports, while its record's protocol is just the
+                # window's FIRST flow — so a TCP/53 incident must match
+                # a record stamped "17" (2026-10-07 review fix)
                 dns = [e["event_id"] for e in self._dns_events
                        if {e["client_ip"], e["server_ip"]} == pair
-                       and e["protocol"] == proto
+                       and proto in DNS_PROTOCOLS
                        and e["first_ts"] <= t
                        and e["last_ts"] >= horizon]
                 if sweep_ids or bcn or dns:

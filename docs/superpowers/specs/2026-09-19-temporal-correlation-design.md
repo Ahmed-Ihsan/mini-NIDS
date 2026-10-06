@@ -329,7 +329,11 @@ of:
   and protocol, with `e.first_ts <= incident.last_seen` AND
   `e.last_ts >= incident.first_seen − CORROBORATION_HORIZON_S`;
 - **dns:** an emitted `dns_unexpected_server` event under the same
-  pair/protocol law and the same time law.
+  pair law and the same time law; the protocol may be EITHER TCP (6)
+  or UDP (17) — a dns pair is keyed by (client, server) only and
+  merges both transports, so its record's `protocol` (the window's
+  first flow) cannot decide a TCP/53 vs UDP/53 incident (review fix
+  2026-10-07).
 
 New pinned constant `CORROBORATION_HORIZON_S = BEACON_COOLDOWN_S`
 (900 s) — DERIVED, not tuned: a persisting beacon/dns pair re-fires at
