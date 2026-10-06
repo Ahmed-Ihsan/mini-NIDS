@@ -155,6 +155,23 @@ Provenance
 #                real-time latency), so the meaningless 60 s
 #                budget_teacher_ms is dropped; budget_scoring_ms stays
 #                (scoring latency is a real SLA).
+#           (20) D37/D38 incident gate (2026-10-06): an optional
+#                injected IncidentGate (nids.gate) runs in handle_flow
+#                between the decision append and the aggregator submit
+#                — pure post-detection rules (multimodz corroboration
+#                floor; multicast/broadcast destinations) that pick
+#                which attack decisions become incidents. A match
+#                writes ONE gate.jsonl line; shadow mode (default)
+#                still submits everything (incidents unchanged),
+#                enforce mode withholds the matched decision from the
+#                aggregator ONLY — verdicts, decisions.jsonl, the
+#                correlation channel and triage are untouched, and
+#                triage's ioc copy never passes through the gate.
+#                None = disabled: gate.jsonl is never created and the
+#                report carries no `incident_gate` key (byte-identical
+#                outputs; the same law as `triage`/`alert_sink`)
+#                (spec docs/superpowers/specs/2026-10-06-incident-
+#                gate-proposals.md; contract §8.2);
 """
 import array
 import json
@@ -458,7 +475,7 @@ class Pipeline:
 
     def __init__(self, mode, scorer, out_dir, teacher=None,
                  record_features=False, known_resolvers=None,
-                 triage=None, syslog=None):
+                 triage=None, syslog=None, gate=None):
         self.mode = mode
         self.scorer = scorer
         self.teacher = teacher if teacher is not None else _DegradedTeacher()
@@ -480,6 +497,16 @@ class Pipeline:
         # handle_flow runs on the capture AND the sweeper thread: the
         # rule counters and triage.jsonl appends are serialized here
         self._triage_lock = threading.Lock()
+        # D37/D38 (delta 20): injected IncidentGate (nids.gate) or
+        # None. None = gate disabled: gate.jsonl is never created and
+        # the report carries no `incident_gate` key (byte-identical
+        # outputs). Shadow never changes an incident; enforce
+        # withholds matched decisions from the aggregator only.
+        self.gate = gate
+        self.gate_path = self.out_dir / "gate.jsonl"
+        # the gate's counters and gate.jsonl appends are serialized
+        # here, exactly like triage (capture AND sweeper threads)
+        self._gate_lock = threading.Lock()
         # A2 (delta 14): periodic checkpoint of the bounded aggregates —
         # a DIFFERENT file; the final report above keeps its contract
         # (its presence still means the run finished cleanly)
@@ -598,9 +625,20 @@ class Pipeline:
             self._count_decision(rec)
         self.fused_sample.append(s["fused"])
         jappend(self.decisions_path, rec)
+        # Post-detection incident gate (delta 20): applies to attack
+        # decisions only, after the decision line is on disk — a match
+        # writes ONE gate.jsonl line; enforce mode withholds the
+        # decision from the aggregator (the ONLY effect: verdicts,
+        # decisions.jsonl, correlation and triage are untouched, and
+        # the triage ioc copy below never passes through the gate).
+        # Shadow mode changes nothing but the gate's own evidence.
+        gated = False
+        if self.gate is not None and rec["verdict"] == "attack":
+            gated = self._gate_after_detection(rec) is not None
         # Post-detection layer (delta 7): consumes the emitted decision;
         # the raw log above is already on disk and is never altered.
-        if rec["verdict"] == "attack":
+        if rec["verdict"] == "attack" and not (
+                gated and self.gate.mode == "enforce"):
             self.aggregator.submit(rec)
         # Post-detection correlation channel (Step 3, delta 8): consumes
         # EVERY decision (attack + normal + uncertain); additive only.
@@ -613,6 +651,27 @@ class Pipeline:
         # aggregator so an incident forms.
         if self.triage is not None:
             self._triage_after_detection(rec)
+
+    def _gate_after_detection(self, rec):
+        """D37/D38 (delta 20): apply the injected IncidentGate to one
+        already-emitted attack decision. Never mutates `rec`; never
+        touches decisions.jsonl. One gate.jsonl line per MATCHED
+        decision; returns the match dict (None = submitted as usual).
+        Serialized like triage — handle_flow runs on the capture AND
+        sweeper threads."""
+        with self._gate_lock:
+            res = self.gate.evaluate(rec)
+            self.gate.record(res)
+            if res is None:
+                return None
+            a = rec["attrs"]
+            jappend(self.gate_path, {
+                "type": "gate", "key": rec["key"], "ts": rec["ts"],
+                "rule": res["rule"], "reason": res["reason"],
+                "mode": self.gate.mode, "fused": rec["fused"],
+                "dst_ip": a.get("dst_ip"), "dst_port": a.get("dst_port"),
+                "runtime_version": RUNTIME_VERSION})
+        return res
 
     def _triage_after_detection(self, rec):
         """B4 (delta 16): apply the injected TriageRules to one
@@ -984,6 +1043,10 @@ class Pipeline:
         # exists ONLY when the sink is enabled.
         if self.syslog is not None:
             report["alert_sink"] = self.syslog.summary()
+        # D37/D38 (delta 20): same law as `triage`/`alert_sink` — the
+        # `incident_gate` block exists ONLY when the gate is enabled.
+        if self.gate is not None:
+            report["incident_gate"] = self.gate.summary()
         return report
 
 
@@ -1013,18 +1076,21 @@ class CheckpointThread(threading.Thread):
 
 
 def run_replay(pcaps, out_dir, scorer, teacher=None, known_resolvers=None,
-               triage=None, syslog=None):
+               triage=None, syslog=None, gate=None):
     """Replay assembly (v13 run_replay; scorer/teacher injected). B3
     (delta 15): known_resolvers feeds the correlation channel's DNS
     detector (None = disabled). B4 (delta 16): triage (a TriageRules
     or None) runs post-detection; None keeps every output
     byte-identical and creates no triage.jsonl. B6 (delta 17): syslog
     (an IncidentSyslogSink or None) forwards every closed incident;
-    None keeps every output byte-identical."""
+    None keeps every output byte-identical. D37/D38 (delta 20): gate
+    (an IncidentGate or None) picks which attack decisions become
+    incidents; None keeps every output byte-identical and creates no
+    gate.jsonl."""
     from .capture import run_replay_pcaps
     p = Pipeline("replay", scorer, out_dir, teacher=teacher,
                  known_resolvers=known_resolvers, triage=triage,
-                 syslog=syslog)
+                 syslog=syslog, gate=gate)
     if p.teacher.degraded:
         p.sink({"type": "teacher_warning", "warning": p.teacher.warning})
     p.worker = AuditWorker(p.sink, p.out_dir)
@@ -1051,7 +1117,7 @@ def run_live_mode(iface, pcap_stream, out_dir, scorer, eve_path,
                   teacher=None, record_features=False,
                   capture_file=None, capture_err_log=None,
                   stop_event=None, checkpoint_s=60, known_resolvers=None,
-                  triage=None, syslog=None):
+                  triage=None, syslog=None, gate=None):
     """Live assembly (v13 run_live_mode; scorer/paths injected). F3:
     capture_file selects the no-drop file-tail producer instead of the
     dumpcap stdout pipe. stop_event (SIGTERM-race fix): when the caller
@@ -1067,12 +1133,15 @@ def run_live_mode(iface, pcap_stream, out_dir, scorer, eve_path,
     triage (a TriageRules or None) runs post-detection; None keeps
     every output byte-identical and creates no triage.jsonl. B6
     (delta 17): syslog (an IncidentSyslogSink or None) forwards every
-    closed incident; None keeps every output byte-identical."""
+    closed incident; None keeps every output byte-identical. D37/D38
+    (delta 20): gate (an IncidentGate or None) picks which attack
+    decisions become incidents; None keeps every output byte-identical
+    and creates no gate.jsonl."""
     from .capture import run_live
     p = Pipeline("live", scorer, out_dir, teacher=teacher,
                  record_features=record_features,
                  known_resolvers=known_resolvers, triage=triage,
-                 syslog=syslog)
+                 syslog=syslog, gate=gate)
     if p.teacher.degraded:
         p.sink({"type": "teacher_warning", "warning": p.teacher.warning})
         print(f"WARNING: {p.teacher.warning}")

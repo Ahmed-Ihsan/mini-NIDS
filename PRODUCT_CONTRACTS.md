@@ -613,3 +613,86 @@ thread exists, and every output — including the exact
   requested).
 - **Webhook/remote egress is out of scope** for this version: the
   local syslog socket is the only supported target.
+
+### 8.2 Incident gate (V1.10)
+
+Post-detection incident gate (`nids/gate.py`; spec:
+`docs/superpowers/specs/2026-10-06-incident-gate-proposals.md`).
+Decides which ALREADY-EMITTED attack decisions are turned into
+incidents; it never changes a score, a verdict, a route or a line of
+`decisions.jsonl` (the detector stays frozen — spec §2). **OFF by
+default**: with no gate flag on `live`/`replay` no gate exists,
+`gate.jsonl` is never created, and every output — including the exact
+`live_report.json` key set — is byte-identical.
+
+- **Rules** (enabled per flag; owner decisions D37/D38, approved
+  2026-10-06):
+  - **D37 `--gate-mm-floor X`** — a multimodz-ONLY decision
+    (`fusion_pred` true AND `core_alert` false, defined from the
+    scorer signals so a degraded-teacher run whose reason becomes
+    `degraded_escalation` behaves identically) whose `fused` is below
+    the corroboration floor X is not submitted to the aggregator.
+    `0 < X <= 0.97` — the 0.97 value is a HARD CEILING, not a
+    suggestion: benchmark S1 `W12:DoS-Slowloris` survives as a single
+    multimodz-only decision at 0.987 and live dnscat2 reaches down to
+    0.9747. Owner decision D37: X = 0.90.
+  - **D38 `--gate-mcast`** — an attack decision whose `attrs.dst_ip`
+    parses as IPv4 multicast (`224.0.0.0/4`), IPv6 multicast
+    (`ff00::/8`) or the limited broadcast `255.255.255.255` is not
+    submitted to the aggregator. Unparsable/missing `dst_ip` never
+    matches; the directed-broadcast `x.x.x.255` heuristic is
+    deliberately NOT included (owner decision D38 — `.255` is a valid
+    host on any subnet wider than /24). Blind spot, stated plainly:
+    attacks carried TO a multicast/broadcast address produce no
+    incident (Responder-style poisoning answers its victims over
+    unicast and stays fully gated by the normal path — spec §4).
+  - **Precedence:** when BOTH rules match one decision, D38 (mcast —
+    the address-class rule) is reported; the order is fixed and
+    deterministic.
+  - **Always bypass:** triage IOC copies (`reason == "ioc_match"` —
+    known-bad wins) never pass through the gate, and the gate applies
+    ONLY to `verdict == "attack"` decisions.
+- **Modes** (`--gate-mode {shadow,enforce}`, default shadow):
+  - **shadow** (default): every decision is still submitted —
+    incidents are unchanged; each matched decision gets ONE line in
+    `gate.jsonl` as would-drop evidence.
+  - **enforce**: matched decisions are withheld from the aggregator —
+    the ONLY effect. The decision line keeps `verdict: "attack"`, the
+    correlation channel still sees every decision, triage still runs,
+    and the syslog sink only ever sees incidents that formed.
+    Would-drop decisions never appear in `nids.cli queue` (the queue
+    stays uncertain-only — owner decision).
+- **Startup refusal** (same law as `--triage`/`--syslog`): the gate is
+  constructed BEFORE the scorer load and any run-dir allocation; an
+  invalid value prints `nids: invalid --gate-...: <reason>` to stderr
+  and exits 2, starting nothing. Refused: `mm_floor` not a finite
+  float with `0 < mm_floor <= 0.97` (0, negative, NaN, inf, > 0.97);
+  `--gate-mode` values other than `shadow|enforce`; a bare
+  `--gate-mode` with no rule flag (a mode without a rule silently does
+  nothing — refused so no operator walks away believing a control is
+  active). No rule flag = the gate is disabled.
+- **gate.jsonl record** (one line per MATCHED decision only; never
+  created when the gate is off or nothing matched):
+  `{"type": "gate", "key", "ts", "rule", "reason", "mode", "fused",
+  "dst_ip", "dst_port", "runtime_version"}`. It is A4 evidence and is
+  in `ARCHIVE_FILES`.
+- **Reporting:** the final `live_report.json` gains an
+  `"incident_gate"` block ONLY when the gate is enabled (disabled runs
+  carry no `incident_gate` key — the same byte-identical-when-off law
+  as `triage`/`alert_sink`):
+  `{"mode", "rules": {"mm_floor": X|null, "mcast": bool},
+  "would_drop"|"dropped": {"mm_floor": n, "mcast": n},
+  "evaluated_attacks": n}` — `would_drop` in shadow, `dropped` in
+  enforce.
+- **Offline validation:** `python3 -m nids.cli gate-sim --runs ROOT
+  [--mm-floor X] [--mcast] [--json]` streams the recorded runs (the
+  triage-sim run universe and dedup law; `.gz`-only runs listed as
+  skipped), applies the gate exactly as the runtime would, and replays
+  each run's deduped attack decisions through the REAL
+  `AlertAggregator` twice — ungated vs gated-withheld — inside a
+  throwaway temp dir. Reports per run and totals: attack decisions,
+  would-drops per rule, incidents ungated → gated with the reduction
+  %, and the per-rule top-10 would-drop `(dst_ip, dst_port)` services
+  for owner review. Read-only: nothing is ever written under `--runs`.
+  At least one of `--mm-floor`/`--mcast` is required (exit 2
+  otherwise). Run gate-sim BEFORE enforcing anything (spec §6).

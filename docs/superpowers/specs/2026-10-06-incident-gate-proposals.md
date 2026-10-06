@@ -1,6 +1,6 @@
 # False-alarm reduction: incident-gate proposals D37 and D38
 
-Status: **proposed — awaiting owner decision.** Nothing here is implemented.
+Status: **approved 2026-10-06 — implemented (shadow default).**
 
 ## 1. Problem
 

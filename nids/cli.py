@@ -104,17 +104,38 @@ Provenance
 #               reason to stderr and exits 2, starting nothing);
 #               omitted = the sink is DISABLED and every output stays
 #               byte-identical (enabled runs add an `alert_sink` block
-#               to live_report.json) (spec 2026-09-28 §5 B6).
+#               to live_report.json) (spec 2026-09-28 §5 B6);
+#           (17) D37/D38 incident gate (2026-10-06): live/replay gain
+#               --gate-mm-floor X / --gate-mcast / --gate-mode
+#               {shadow,enforce} (default shadow) — an optional
+#               post-detection IncidentGate (nids.gate) that picks
+#               which attack decisions become incidents; validated
+#               BEFORE the scorer load and any run-dir allocation
+#               (invalid values and a bare --gate-mode print the
+#               reason to stderr and exit 2, starting nothing; no rule
+#               flag = the gate is DISABLED, byte-identical outputs).
+#               New OFFLINE READ-ONLY subcommand `gate-sim --runs ROOT
+#               [--mm-floor X] [--mcast] [--json]`: streams every
+#               run's deduped attack decisions, applies the gate
+#               exactly as the runtime would, and replays them through
+#               the REAL AlertAggregator twice (ungated vs gated-
+#               withheld, in a throwaway temp dir) — reporting
+#               would-drops per rule, incidents ungated -> gated with
+#               the reduction % and the top would-drop services;
+#               writes nothing (spec docs/superpowers/specs/
+#               2026-10-06-incident-gate-proposals.md).
 
 Usage:
   python3 -m nids.cli replay PCAP [PCAP...] [--eve PATH] [--out DIR]
                         [--known-resolvers IP[,IP...]] [--triage FILE]
-                        [--syslog PATH]
+                        [--syslog PATH] [--gate-mm-floor X]
+                        [--gate-mcast] [--gate-mode {shadow,enforce}]
   python3 -m nids.cli live -i IFACE [--pcap-stream FIFO] [--eve PATH]
                         [--out DIR] [--record-features]
                         [--checkpoint-s S]
                         [--known-resolvers IP[,IP...]] [--triage FILE]
-                        [--syslog PATH]
+                        [--syslog PATH] [--gate-mm-floor X]
+                        [--gate-mcast] [--gate-mode {shadow,enforce}]
   python3 -m nids.cli status  [--out DIR]
   python3 -m nids.cli doctor  [--out DIR] [--eve PATH]
   python3 -m nids.cli verify
@@ -123,6 +144,8 @@ Usage:
   python3 -m nids.cli refresh-manifest
   python3 -m nids.cli archive --out ROOT --older-than-days N [--dry-run]
   python3 -m nids.cli triage-sim --triage FILE --runs ROOT [--json]
+  python3 -m nids.cli gate-sim --runs ROOT [--mm-floor X] [--mcast]
+                        [--json]
   python3 -m nids.cli queue [--run DIR | --out ROOT] [--top N]
                         [--min-fused X] [--json]
   python3 -m nids.cli lab-eval --labels FILE [--out DIR] [--tol S]
@@ -131,6 +154,7 @@ Usage:
 import argparse
 import json
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -217,10 +241,51 @@ def _syslog_sink_or_exit(args):
         return 2
 
 
+def _gate_or_exit(args, required=False):
+    """D37/D38: construct the IncidentGate BEFORE anything expensive
+    happens (scorer load, run-dir allocation) — same refusal law as
+    B3/B4/B6. Returns the gate, None when DISABLED, or 2 after
+    printing the reason to stderr.
+    - replay/live: no rule flag = the gate is disabled (None — every
+      output stays byte-identical). A bare --gate-mode (no rule flag)
+      is REFUSED: a mode with no rule silently does nothing, and an
+      operator must never believe a control is active when it is not.
+    - gate-sim (required=True): at least one of --mm-floor/--mcast is
+      required — a sim without a rule has nothing to report."""
+    if hasattr(args, "gate_mm_floor"):    # replay/live flags
+        mm_floor = args.gate_mm_floor
+        mcast = bool(args.gate_mcast)
+        mode = args.gate_mode
+    else:                                 # gate-sim flags (shadow only)
+        mm_floor = getattr(args, "mm_floor", None)
+        mcast = bool(getattr(args, "mcast", False))
+        mode = None
+    if mm_floor is None and not mcast:
+        if required:
+            print("nids: gate-sim needs a rule: give --mm-floor "
+                  "and/or --mcast", file=sys.stderr)
+            return 2
+        if mode is not None:
+            print("nids: invalid --gate-mode: a mode without a rule "
+                  "flag (--gate-mm-floor/--gate-mcast) enables "
+                  "nothing", file=sys.stderr)
+            return 2
+        return None
+    from .gate import IncidentGate
+    try:
+        return IncidentGate(mm_floor=mm_floor, mcast=mcast,
+                            mode=mode or "shadow")
+    except ValueError as e:   # GateConfigError is a ValueError
+        print("nids: invalid --gate-mm-floor/--gate-mcast/--gate-mode:"
+              " %s" % e, file=sys.stderr)
+        return 2
+
+
 def cmd_replay(args):
-    # B3/B4/B6 (deltas 12/13/16): validation FIRST — an invalid list,
-    # triage file or syslog socket must refuse to start (exit 2)
-    # without loading the scorer or littering a run dir
+    # B3/B4/B6 + D37/D38 (deltas 12/13/16/17): validation FIRST — an
+    # invalid list, triage file, syslog socket or gate config must
+    # refuse to start (exit 2) without loading the scorer or littering
+    # a run dir
     resolvers = _known_resolvers_or_exit(args)
     if resolvers == 2:
         return 2
@@ -229,20 +294,24 @@ def cmd_replay(args):
         return 2
     syslog = _syslog_sink_or_exit(args)
     if syslog == 2:
+        return 2
+    gate = _gate_or_exit(args)
+    if gate == 2:
         return 2
     from .alerts import LiveTeacher
     from .runtime import allocate_run_dir, run_replay
     teacher = LiveTeacher(args.eve) if args.eve else None
     out_dir = args.out or str(allocate_run_dir(DEFAULT_OUT, "replay"))
     run_replay(args.pcaps, out_dir, _scorer(), teacher=teacher,
-               known_resolvers=resolvers, triage=triage, syslog=syslog)
+               known_resolvers=resolvers, triage=triage, syslog=syslog,
+               gate=gate)
     return 0   # report is on disk; a truthy return here would exit(1)
 
 
 def cmd_live(args):
-    # B3/B4/B6 (deltas 12/13/16): validation BEFORE the scorer load /
-    # run dir, like cmd_replay — and before the signal handlers, which
-    # are only needed once the (30s) load begins
+    # B3/B4/B6 + D37/D38 (deltas 12/13/16/17): validation BEFORE the
+    # scorer load / run dir, like cmd_replay — and before the signal
+    # handlers, which are only needed once the (30s) load begins
     resolvers = _known_resolvers_or_exit(args)
     if resolvers == 2:
         return 2
@@ -251,6 +320,9 @@ def cmd_live(args):
         return 2
     syslog = _syslog_sink_or_exit(args)
     if syslog == 2:
+        return 2
+    gate = _gate_or_exit(args)
+    if gate == 2:
         return 2
     import signal
     import threading
@@ -286,7 +358,7 @@ def cmd_live(args):
                            stop_event=stop,
                            checkpoint_s=args.checkpoint_s,
                            known_resolvers=resolvers, triage=triage,
-                           syslog=syslog)
+                           syslog=syslog, gate=gate)
     _finish_pointer(args.out, run_dir, report)
     return 0
 
@@ -499,6 +571,144 @@ def cmd_triage_sim(args):
     return 0
 
 
+def _reduction_pct(ungated, gated):
+    """Incident reduction % (gated vs ungated); None when nothing was
+    ungated (no reduction to speak of)."""
+    return round((ungated - gated) * 100.0 / ungated, 2) if ungated \
+        else None
+
+
+def _gate_sim(gate, runs_root):
+    """D37/D38: offline, read-only simulation of the incident gate over
+    the recorded runs under ROOT — the run universe, dedup and skip law
+    of triage-sim (_sim_run_dirs, first emission wins). Every run's
+    deduped attack decisions are replayed through the REAL
+    AlertAggregator TWICE — once ungated, once with the gate's matches
+    withheld — inside a throwaway temp dir (never under ROOT), so the
+    incident counts measure exactly what enforce would have changed.
+    The gate itself is applied exactly as the runtime would. Only
+    bounded aggregates are kept: per-run counters, per-rule service
+    counters for the top-10 and the aggregators' own open-incident
+    state. Writes nothing."""
+    from .aggregation import AlertAggregator
+    top = {r: {} for r in ("mm_floor", "mcast")}   # rule -> service n
+    totals = {"attack_decisions": 0,
+              "would_drop": {"mm_floor": 0, "mcast": 0},
+              "incidents_ungated": 0, "incidents_gated": 0}
+    runs = []
+    skipped = []
+    for run_dir in _sim_run_dirs(runs_root):
+        dec = run_dir / "decisions.jsonl"
+        if not dec.is_file():
+            if (run_dir / "decisions.jsonl.gz").is_file():
+                skipped.append(run_dir.name or str(run_dir))
+            continue
+        name = run_dir.name or str(run_dir)
+        seen = set()
+        n_dec = 0
+        n_atk = 0
+        drops = {"mm_floor": 0, "mcast": 0}
+        with tempfile.TemporaryDirectory() as sim_td:
+            ungated = AlertAggregator(Path(sim_td) / "ungated.jsonl")
+            gated = AlertAggregator(Path(sim_td) / "gated.jsonl")
+            with open(dec, "r") as fh:
+                for line in fh:
+                    try:
+                        rec = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(rec, dict):
+                        continue
+                    k = rec.get("key")
+                    if k in seen:            # first emission wins (A1)
+                        continue
+                    seen.add(k)
+                    n_dec += 1
+                    if rec.get("verdict") != "attack":
+                        continue
+                    n_atk += 1
+                    ungated.submit(rec)      # ungated: EVERY attack
+                    res = gate.evaluate(rec)
+                    if res is None:
+                        gated.submit(rec)
+                        continue
+                    rule = res["rule"]
+                    drops[rule] += 1
+                    a = rec.get("attrs") or {}
+                    svc = (str(a.get("dst_ip")),
+                           str(a.get("dst_port")))
+                    top[rule][svc] = top[rule].get(svc, 0) + 1
+            n_ungated = ungated.stop_flush()["incidents"]
+            n_gated = gated.stop_flush()["incidents"]
+        runs.append({"run": name, "decisions": n_dec,
+                     "attack_decisions": n_atk,
+                     "would_drop": dict(drops),
+                     "incidents_ungated": n_ungated,
+                     "incidents_gated": n_gated,
+                     "reduction_pct": _reduction_pct(n_ungated,
+                                                     n_gated)})
+        totals["attack_decisions"] += n_atk
+        for rule in drops:
+            totals["would_drop"][rule] += drops[rule]
+        totals["incidents_ungated"] += n_ungated
+        totals["incidents_gated"] += n_gated
+    totals["reduction_pct"] = _reduction_pct(totals["incidents_ungated"],
+                                             totals["incidents_gated"])
+    top_out = {}
+    for rule in ("mm_floor", "mcast"):
+        ranked = sorted(top[rule].items(),
+                        key=lambda kv: (-kv[1], kv[0]))[:10]
+        top_out[rule] = [{"dst_ip": ip, "dst_port": port, "count": n}
+                         for (ip, port), n in ranked]
+    return {"runs": runs, "skipped": skipped, "totals": totals,
+            "top_services": top_out}
+
+
+def _print_gate_sim(res):
+    for r in res["runs"]:
+        print("run %s: %d decisions, %d attack, would-drop"
+              " mm_floor=%d mcast=%d, incidents %d -> %d (%s%%)"
+              % (r["run"], r["decisions"], r["attack_decisions"],
+                 r["would_drop"]["mm_floor"],
+                 r["would_drop"]["mcast"], r["incidents_ungated"],
+                 r["incidents_gated"], r["reduction_pct"]))
+    t = res["totals"]
+    print("totals:")
+    print("  attack decisions %d" % t["attack_decisions"])
+    print("  would-drop mm_floor %d  mcast %d"
+          % (t["would_drop"]["mm_floor"], t["would_drop"]["mcast"]))
+    print("  incidents ungated %d -> gated %d (%s%% reduction)"
+          % (t["incidents_ungated"], t["incidents_gated"],
+             t["reduction_pct"]))
+    for rule in ("mm_floor", "mcast"):
+        rows = res["top_services"][rule]
+        if not rows:
+            continue
+        print("  top %s would-drop services:" % rule)
+        for row in rows:
+            print("    %-42s :%-6s %d"
+                  % (row["dst_ip"], row["dst_port"], row["count"]))
+    if res["skipped"]:
+        print("skipped (decisions.jsonl.gz only): %s"
+              % ", ".join(res["skipped"]))
+
+
+def cmd_gate_sim(args):
+    # D37/D38 (delta 17): refusal law first — at least one rule flag is
+    # required, invalid values exit 2 before any reading starts.
+    # READ-ONLY: nothing is ever written under --runs (the aggregator
+    # replays land in a throwaway temp dir).
+    gate = _gate_or_exit(args, required=True)
+    if gate == 2:
+        return 2
+    res = _gate_sim(gate, args.runs)
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        _print_gate_sim(res)
+    return 0
+
+
 def _queue_annotations(r):
     """The row's annotation badges, e.g.
     `BEACON×5 DNS×7 IOC×142 SWEEP×2 BENIGN`."""
@@ -618,6 +828,22 @@ def main(argv=None):
                          "unusable socket refuses to start); "
                          "omitted = the incident syslog sink is "
                          "disabled")
+    rp.add_argument("--gate-mm-floor", type=float, default=None,
+                    help="D37: incident-gate multimodz corroboration "
+                         "floor (0 < X <= 0.97; multimodz-only attack "
+                         "decisions whose fused score is below X are "
+                         "gated); omitted = the rule is disabled")
+    rp.add_argument("--gate-mcast", action="store_true",
+                    help="D38: gate attack decisions whose destination "
+                         "is IPv4 multicast (224.0.0.0/4), IPv6 "
+                         "multicast (ff00::/8) or 255.255.255.255 "
+                         "(limited broadcast)")
+    rp.add_argument("--gate-mode", default=None,
+                    help="D37/D38: shadow (default — incidents "
+                         "unchanged, gate.jsonl evidence only) or "
+                         "enforce (matched decisions are withheld "
+                         "from the aggregator); given without any "
+                         "rule flag it refuses to start")
 
     lv = sub.add_parser("live", help="live mode on an interface")
     lv.add_argument("-i", "--iface", required=True)
@@ -653,6 +879,22 @@ def main(argv=None):
                          "unusable socket refuses to start); "
                          "omitted = the incident syslog sink is "
                          "disabled")
+    lv.add_argument("--gate-mm-floor", type=float, default=None,
+                    help="D37: incident-gate multimodz corroboration "
+                         "floor (0 < X <= 0.97; multimodz-only attack "
+                         "decisions whose fused score is below X are "
+                         "gated); omitted = the rule is disabled")
+    lv.add_argument("--gate-mcast", action="store_true",
+                    help="D38: gate attack decisions whose destination "
+                         "is IPv4 multicast (224.0.0.0/4), IPv6 "
+                         "multicast (ff00::/8) or 255.255.255.255 "
+                         "(limited broadcast)")
+    lv.add_argument("--gate-mode", default=None,
+                    help="D37/D38: shadow (default — incidents "
+                         "unchanged, gate.jsonl evidence only) or "
+                         "enforce (matched decisions are withheld "
+                         "from the aggregator); given without any "
+                         "rule flag it refuses to start")
 
     st = sub.add_parser("status", help="last run summary")
     st.add_argument("--out", default=str(DEFAULT_OUT))
@@ -704,6 +946,23 @@ def main(argv=None):
                     help="print the report as a JSON object instead "
                          "of text")
 
+    gs = sub.add_parser(
+        "gate-sim",
+        help="D37/D38: offline read-only incident-gate simulation "
+             "over recorded runs (never writes anything)")
+    gs.add_argument("--runs", required=True,
+                    help="runs root: every immediate run-<id> child "
+                         "(and the root itself when it holds "
+                         "decisions.jsonl) is simulated")
+    gs.add_argument("--mm-floor", type=float, default=None,
+                    help="D37: multimodz corroboration floor "
+                         "(0 < X <= 0.97)")
+    gs.add_argument("--mcast", action="store_true",
+                    help="D38: gate multicast/broadcast destinations")
+    gs.add_argument("--json", action="store_true",
+                    help="print the report as a JSON object instead "
+                         "of text")
+
     q = sub.add_parser(
         "queue",
         help="B5: ranked, annotated list of a run's route-uncertain "
@@ -748,6 +1007,7 @@ def main(argv=None):
             "refresh-manifest": cmd_refresh_manifest,
             "archive": cmd_archive,
             "triage-sim": cmd_triage_sim,
+            "gate-sim": cmd_gate_sim,
             "queue": cmd_queue,
             "lab-eval": cmd_lab_eval}[args.cmd](args)
 

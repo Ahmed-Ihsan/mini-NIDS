@@ -13,8 +13,8 @@ Provenance
 #           run is never touched) and older than --older-than-days
 #           (age = now - mtime of live_report.json). Per evidence file
 #           (decisions.jsonl, engine_decisions.jsonl, incidents.jsonl,
-#           correlation.jsonl, loop_events.jsonl, triage.jsonl —
-#           nothing else): stream to
+#           correlation.jsonl, loop_events.jsonl, triage.jsonl,
+#           gate.jsonl — nothing else): stream to
 #           <name>.gz.tmp (gzip header mtime=0 for reproducibility)
 #           while sha256-ing the plain bytes, fsync, then re-read the
 #           .tmp streaming and sha256 the DECOMPRESSED bytes; the plain
@@ -36,6 +36,9 @@ Provenance
 # delta:    2026-10-04 (D2/Task 2.1): feedback_queue.jsonl removed from
 #           ARCHIVE_FILES — the runtime no longer produces it
 #           (nids/runtime.py delta 18).
+# delta:    2026-10-06 (D37/D38): gate.jsonl added to ARCHIVE_FILES —
+#           the incident gate's evidence file (nids/gate.py, nids/
+#           runtime.py delta 20).
 """
 import gzip
 import hashlib
@@ -55,6 +58,7 @@ ARCHIVE_FILES = (
     "correlation.jsonl",
     "loop_events.jsonl",
     "triage.jsonl",
+    "gate.jsonl",
 )
 
 _DAY_S = 86400.0
