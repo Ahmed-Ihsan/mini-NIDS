@@ -1,0 +1,322 @@
+# Explainable detections (XAI): live-lite + offline deep
+
+Status: **draft 2026-10-07 — awaiting owner review.**
+
+## 1. Goal
+
+Make every NIDS alarm explainable to two readers, in priority order:
+
+1. **SOC analyst triage** — "why was this incident raised?" readable at a
+   glance in `incidents.jsonl` / syslog, so an incident can be dismissed
+   or escalated quickly.
+2. **Model debugging / tuning (owner)** — "which features drive alarms,
+   per service?", to find false-positive causes and guide triage rules,
+   gate thresholds and feature fixes.
+
+Success: every attack decision and incident carries a faithful, compact
+explanation when `--explain` is on; an offline command gives a
+statistically honest feature-family attribution for any recorded
+decision or incident, and a global per-service view over many.
+
+Non-goals: explaining `normal`/`uncertain` decisions live; changing any
+score, verdict, route, threshold or model; a UI.
+
+## 2. Constraints
+
+- **The detector stays frozen.** D28 verdict = `core_alert OR mm_alarm`
+  (`nids/scoring.py`), models and thresholds pinned and checked by
+  `nids.cli verify`. XAI is strictly post-detection and additive.
+- **Live budget.** `score_row` costs ~5.5 ms; the live part must add
+  < 1 ms p95 per attack decision and nothing per non-attack decision.
+- **No new dependencies.** `requirements.txt` is pinned and verified
+  (P13); `shap` is not in it. All XAI math is NumPy over the existing
+  scorer.
+- **Byte-identical when off.** Without `--explain`, `decisions.jsonl`,
+  `incidents.jsonl` and `live_report.json` are byte-identical to today
+  (same law as `triage` / `alert_sink` / `incident_gate`).
+- **Integrity.** New modules are covered by `PRODUCT_MANIFEST.json`
+  (P6) and import nothing from research code (P7).
+
+## 3. Evidence (measured 2026-10-07)
+
+Throwaway probes over the owner's live service runs (12 recent runs,
+438,264 decisions, 22,208 attack decisions; 2,025 attack decisions with
+recorded `x_raw`), with the real promoted scorer. Probe scripts were
+scratch only.
+
+| Finding | Number | Design consequence |
+|---|---|---|
+| Attack reasons | 80% `specialist_multimodz`, **20% `core_threshold`** | A multimodz-only explanation is wrong for 1 in 5 attacks |
+| multimodz score = `max_j |z_j|` per cluster | exact by construction (`zoo_score`) | The arg-max feature IS the multimodz cause — exact live explanation |
+| multimodz alarms on a feature whose cluster MAD ≈ 0 | **97%** (z > 10⁴) | Never print "σ"; phrase as "normally X in this cluster, here Y" |
+| Top multimodz drivers | `init_bwd_win_byts` 65535 (normally 0), `fwd_pkt_len_std` 69.6 (0), `fwd_pkts_s` 26.5 M/s (5.6), `syn_flag_cnt` 8 (0) | Readable; `fwd_pkts_s` blow-up on ~0-duration flows is a likely FP source |
+| Per-feature GMM Mahalanobis split (dominant component) | resetting "top" features made flows **more** anomalous (−246% vs −48% random) | Rejected — full covariance couples features |
+| LOF `kneighbors` / one `score_row` / batch `score_matrix` row | 4.7 ms / 5.5 ms / 0.087 ms | Anything model-based beyond multimodz is offline + batched |
+| Per-feature permutation Shapley on fused | additive to 1e-16; 1.5 s/decision; **top-5 seed agreement 2.2/5**, unchanged at 4× permutations | Feature-level ranking is noise beyond top 1–2 |
+| Why | ~46/59 features significant (|φ| > 2 SE); top-3 = 22–25% of mass; correlated families split credit within error bars | Attribute by feature **family** |
+| Grouped (7-family) Shapley on fused | 0.5–0.75 s at 64 perms, SE ≈ 0.006; clear leaders stable, near-ties swap | Report φ ± 95% CI, mark overlapping families as tied |
+| Counterfactual "reset top features until normal" | failed for 7/12 within 20 changes | Dropped |
+| Deletion faithfulness (top-5 → nearest-normal values) | fused drop 0.018 vs 0.000 random | Real signal; reported per explanation |
+
+## 4. Design overview
+
+Two new modules, one optional flag, one new subcommand:
+
+| Unit | Purpose | Depends on |
+|---|---|---|
+| `nids/explain.py` | **Live-lite** explainer: pure, O(features), per attack decision; incident roll-up helper | scorer states (read-only) |
+| `nids/xai.py` | **Offline deep**: grouped Shapley, nearest-normal neighbors, faithfulness, global aggregation | scorer `score_matrix`, `explain.FAMILIES` |
+| `nids/runtime.py` | wire `--explain` into `Pipeline.handle_flow` and the report | `explain` |
+| `nids/aggregation.py` | roll decision explanations into the incident record (additive) | `explain.IncidentRollup` |
+| `nids/cli.py` | `--explain` on `live`/`replay`; new `explain` subcommand | `xai` |
+
+## 5. Live-lite explanation (`nids/explain.py`)
+
+### 5.1 When
+
+Only when `--explain` is given, and only for `verdict == "attack"`
+decisions (computed in `handle_flow` from the same `x` and score dict,
+before the decision line is appended). Never for normal/uncertain/error.
+
+### 5.2 Per-decision block
+
+Added to the decision record as `"explanation"`:
+
+```json
+{
+  "method": "native-v1",
+  "drivers": {"lof": 0.72, "gmm_5": 0.991, "gmm_10": 0.98,
+              "gmm_50": 0.97, "multimodz": 0.998},
+  "fused_terms": {"lof": 0.252, "gmm_5": 0.248, "gmm_10": 0.196,
+                  "gmm_50": 0.194},
+  "multimodz": {
+    "alarm": true, "cluster": 2,
+    "top": [
+      {"feature": "init_bwd_win_byts", "value": 65535.0,
+       "normal": 0.0, "cluster_constant": true},
+      {"feature": "fwd_pkt_len_std", "value": 69.566,
+       "normal": 0.0, "cluster_constant": true},
+      {"feature": "syn_flag_cnt", "value": 8.0,
+       "normal": 0.0, "cluster_constant": true}
+    ]
+  },
+  "ood_features": ["fwd_pkts_s"],
+  "feature_attribution": "offline",
+  "summary": "multimodz: init_bwd_win_byts=65535 (normally 0 in this traffic cluster)"
+}
+```
+
+Field law (all exact, no approximation):
+
+- `drivers` — the five detector percentiles already computed by
+  `score_row` (`pcts`), rounded to 4 dp.
+- `fused_terms` — `pcts[n] * WEIGHTS[n]` for the four fused members,
+  `WEIGHTS` read from `nids.fusion` (loaded from the promoted artifact,
+  never a literal); `fuse()` is exactly their sum, so the terms sum to
+  `fused`. Ranks which detector moved the fused score.
+- `multimodz` — cluster `c = gm.predict(xs)`; `z = (xs − med[c]) /
+  mad[c]`; `top` = the `TOP_K = 3` features by `|z|` descending (ties by
+  feature index). `value` = the RAW (unscaled, unclipped) `x_raw[j]`;
+  `normal` = `mn[j] + med[c][j] * span[j]` (raw units);
+  `cluster_constant` = `mad[c][j] <= MAD_CONST_EPS` (1e-6). No z or σ
+  number is emitted (97% are degenerate). `alarm` = `spec_alarms.multimodz`.
+- `ood_features` — names of features with `x_raw < mn` or
+  `x_raw > mn + span` (the same test as `ood_frac`), first 5 by index.
+- `feature_attribution` — always `"offline"`: points the reader to
+  `nids.cli explain` for model-based attribution.
+- `summary` — one sentence, deterministic template:
+  - multimodz alarm: `"multimodz: <f>=<value> (normally <normal> in this
+    traffic cluster)"` (top-1; `normally constant <normal>` when
+    `cluster_constant`);
+  - core alarm without multimodz: `"core detectors: <top fused term
+    name> <pct>, <second> <pct> — feature attribution: nids.cli
+    explain"`;
+  - both: the multimodz sentence + `"; core fused <fused>"`.
+  Numbers formatted with `%.6g`.
+
+### 5.3 Incident roll-up
+
+`AlertAggregator` keeps, per open incident and only when a submitted
+decision carries `explanation` (bounded state):
+
+- counter of multimodz top-1 feature names (≤ 16 distinct, overflow
+  counted as `"_other"`);
+- counter of `ood_features` names (≤ 16 distinct);
+- max of each detector percentile; count of decisions explained.
+
+At close it adds `"explanation"` to the incident:
+
+```json
+{"method": "native-v1", "explained": 42,
+ "multimodz_top": [["init_bwd_win_byts", 30], ["fwd_pkt_len_std", 9]],
+ "ood_top": [["fwd_pkts_s", 12]],
+ "drivers_max": {"gmm_5": 0.995, "lof": 0.81, "multimodz": 0.999},
+ "summary": "42 flows; multimodz mostly init_bwd_win_byts (30/42, normally 0); core gmm_5 up to 0.995"}
+```
+
+`multimodz_top` / `ood_top` keep at most 3 entries each. The serialized
+incident `explanation` is capped at **600 bytes** (lists truncated from
+the tail, then `summary` truncated) because the syslog sink forwards the
+whole incident record. An incident with no explained decision (e.g. an
+ioc_match copy) gets no `explanation` key.
+
+### 5.4 Report
+
+`live_report.json` gains, only with `--explain`:
+`"explain": {"enabled": true, "explained": N, "latency_ms": {"p50", "p95"}}`
+(latency measured around the explainer call only; scoring latency
+unchanged).
+
+### 5.5 Errors
+
+The explainer never raises into `handle_flow`: any exception yields
+`"explanation": {"method": "native-v1", "error": "<type>"}` and is
+counted in the report block. A decision is never lost to XAI.
+
+## 6. Offline deep explanation (`nids/xai.py`, `nids.cli explain`)
+
+Read-only over recorded runs; needs `x_raw` (the service records it via
+`--record-features`). Writes nothing under `--run`/`--runs`.
+
+### 6.1 Feature families (pinned, `explain.FAMILIES`)
+
+| Family | Features |
+|---|---|
+| `timing` | `flow_duration`, `flow_iat_*` (4), `fwd_iat_*` (5), `bwd_iat_*` (5), `active_mean` |
+| `rates` | `flow_byts_s`, `flow_pkts_s`, `fwd_pkts_s`, `bwd_pkts_s`, `down_up_ratio` |
+| `volume` | `tot_fwd_pkts`, `tot_bwd_pkts`, `totlen_fwd_pkts`, `totlen_bwd_pkts` |
+| `pkt_size` | `fwd_pkt_len_*` (4), `bwd_pkt_len_*` (4), `pkt_len_*` (5), `pkt_size_avg`, `fwd_header_len`, `bwd_header_len` |
+| `tcp_flags` | `fwd_psh_flags`, `bwd_psh_flags`, `fwd_urg_flags`, `fin/syn/rst/psh/ack/urg_flag_cnt` |
+| `tcp_window` | `init_fwd_win_byts`, `init_bwd_win_byts`, `fwd_act_data_pkts` |
+| `bulk` | `fwd/bwd_byts_b_avg`, `fwd/bwd_pkts_b_avg`, `fwd/bwd_blk_rate_avg` |
+
+Every one of the 59 scorer features belongs to exactly one family; a
+test pins this against `scorer.features`.
+
+### 6.2 Grouped Shapley (main method)
+
+- Value function: the fused score `f(xs)` via batched `score_matrix` on
+  scaled rows (`--per-detector`: each of `lof`, `gmm_5`, `gmm_10`,
+  `gmm_50` percentiles separately, ~4× cost).
+- Players: the 7 families. Interventional permutation Shapley against a
+  background of `N_BG = 16` real training rows (the scaled training
+  matrix held by the frozen LOF model), chosen with `SEED_BG`; `N_PERM =
+  256` permutations with `SEED_PERM`. All seeds pinned → reproducible.
+- Output per family: `phi`, standard error over permutation×background
+  samples, 95% CI = `phi ± 1.96·SE`.
+- **Additivity check:** `|Σ phi − (f(x) − mean f(bg))| < 1e-9`, printed;
+  failure is an error (exit 1).
+- **Ties:** families are listed by `phi` descending; adjacent families
+  whose CIs overlap are marked `≈ tied` (text) / `"tied_with"` (JSON).
+- Expected cost ~2–3 s per decision (`N_PERM = 256`).
+
+### 6.3 Description inside the top family
+
+For the family with the largest `phi`: the `NN = 5` nearest training rows
+(Euclidean, scaled space) → their per-feature median in raw units; list
+the family's features with `value` and `normal_nn` sorted by
+`|xs − nn_median|` (scaled). Labelled **"how it differs from nearest
+normal flows (descriptive, not attribution)"**.
+
+### 6.4 Faithfulness
+
+Per explained decision: replace the top-2 families' features with the
+nearest-normal-row values → `drop_top`; same for 2 families chosen with
+a pinned seed among the rest → `drop_rand`. Reported; if
+`drop_top <= drop_rand` the explanation is flagged
+`"faithful": false` and the text output says so prominently.
+
+### 6.5 Command surface
+
+```
+python3 -m nids.cli explain --run DIR (--key KEY | --incident INC-ID)
+                            [--per-detector] [--json]
+python3 -m nids.cli explain --runs ROOT --global [--sample N]
+                            [--by service|reason] [--json]
+```
+
+- `--incident`: explains up to `INC_MAX = 20` of the incident's
+  `decision_keys` (the aggregator keeps up to 256; the first 20 in
+  recorded order) and aggregates their family `phi` (mean ± CI); the
+  output states how many were explained of how many recorded.
+- `--global`: reservoir-samples `N` (default 200) attack decisions with
+  `x_raw` across the run universe (same universe/dedup/skip law as
+  `gate-sim`, `_corr_sim_run_dirs`), pinned seed; reports per group
+  (`service` = `dst_ip:dst_port/proto`, or `reason`): count, mean family
+  `phi` ± CI, and an exact multimodz top-1 feature tally (cheap, all
+  sampled decisions). Top 15 groups by count.
+- Refusals (exit 2, before any heavy work): unknown key/incident; no
+  `x_raw` on the selected decision(s) ("run was not recorded with
+  --record-features"); `--key` and `--incident` together or neither in
+  single mode; `--global` without `--runs`; `--sample` < 1.
+- Exit 0 success, 1 additivity failure, 2 refusal.
+
+## 7. Analyst surfaces
+
+| Surface | Change |
+|---|---|
+| `decisions.jsonl` | `explanation` on attack decisions (§5.2), `--explain` only |
+| `incidents.jsonl` | `explanation` roll-up (§5.3), ≤ 600 bytes |
+| syslog / SIEM | inherits the incident `explanation` (sink forwards the full record) — no sink code change |
+| `live_report.json` | `explain` block (§5.4) |
+| `nids.cli explain` | drill-down + global (§6) |
+| queue, doctor, gate, triage, correlation | unchanged in v1 |
+
+`service/nids.service` is **not** changed by this work; enabling
+`--explain` in the live service is a separate owner decision after
+review of a few days of output.
+
+## 8. Testing
+
+Live (`tests/test_explain.py`):
+- multimodz top-1 feature == arg-max of `|z|` that produced the
+  multimodz score, against the real promoted scorer on recorded rows.
+- `cluster_constant` ⇔ `mad <= 1e-6`; `normal`/`value` in raw units.
+- `fused_terms` sum to `fused` (1e-12); `ood_features` consistent with
+  `ood_frac`.
+- Summary templates for multimodz-only, core-only, both.
+- Explainer exception → error block, decision still written.
+- `--explain` off → decisions/incidents/report byte-identical (same
+  harness as the gate tests).
+- Incident roll-up: bounded counters, `_other` overflow, 600-byte cap,
+  no `explanation` on an incident with no explained decision.
+- Performance: p95 explain latency < 1 ms over 1,000 attack rows.
+
+Offline (`tests/test_xai.py`):
+- Synthetic additive value function over families → grouped Shapley
+  returns the exact family contributions.
+- Additivity check; identical output for identical seeds.
+- Tie marking with overlapping CIs.
+- `FAMILIES` partitions exactly the 59 scorer features.
+- Read-only snapshot of `--runs` (as in the gate-sim tests).
+- Every refusal path exits 2 and reads nothing heavy.
+- Faithfulness flag set when `drop_top <= drop_rand` (stubbed scorer).
+
+Integration:
+- `explain --global` on a recorded lab run (`tests/lab_docker` replay
+  output) completes and reports `faithful` for the majority of sampled
+  decisions.
+
+Integrity:
+- `nids.cli verify` PASS with the manifest updated for the two new
+  modules; no new requirement; full suite green.
+
+## 9. Risks
+
+- **`_fit_X` is a private scikit-learn attribute** (the background /
+  neighbor rows). Mitigated by the pinned `scikit-learn==1.9.0` and a
+  test that fails loudly if the attribute is missing or its shape is not
+  `(n_fit, 59)`.
+- **Interventional Shapley evaluates off-manifold hybrids** (background
+  + flow features mixed). Accepted and stated in the output header; the
+  family grouping keeps most correlated features together, which limits
+  it.
+- **Throughput during bursts:** live part is ~0.2 ms/attack decision
+  (measured); the 1 ms p95 test guards it.
+
+## 10. Owner decisions
+
+1. Live part opt-in via `--explain`, default off — **proposed**.
+2. Enable `--explain` in `service/nids.service` — **deferred** (after
+   reviewing output).
+3. Family definitions in §6.1 — **proposed**, owner may rename/regroup.
