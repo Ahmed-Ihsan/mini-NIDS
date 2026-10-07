@@ -22,10 +22,13 @@ Type=simple
 # Suricata teacher is kept on the same interface by the root
 # NetworkManager dispatcher hook 90-suricata-iface (service/README.md;
 # contract PRODUCT_CONTRACTS.md §8.3).
+# XAI --explain ON (owner decision 2026-10-08): attack decisions and
+# incidents gain an "explanation" block, live_report.json an
+# "explain" block; scores/verdicts unchanged (contract §8.4).
 WorkingDirectory=/home/ahmed/Documents/myProject/product/v1.9
 Environment="PYTHONPATH=/home/ahmed/Documents/myProject/product/v1.9"
 ExecStartPre=/home/ahmed/anaconda3/bin/python3 -m nids.cli verify
-ExecStart=/home/ahmed/anaconda3/bin/python3 -m nids.cli live -i auto --eve /var/log/suricata/eve.json --record-features --gate-mm-floor 0.90 --gate-mcast --gate-mode shadow --out "/home/ahmed/Documents/myProject/product/v1.9/out/live_runs/service"
+ExecStart=/home/ahmed/anaconda3/bin/python3 -m nids.cli live -i auto --eve /var/log/suricata/eve.json --record-features --gate-mm-floor 0.90 --gate-mcast --gate-mode shadow --explain --out "/home/ahmed/Documents/myProject/product/v1.9/out/live_runs/service"
 Restart=on-failure
 RestartSec=5
 

@@ -335,9 +335,9 @@ python3 -m nids.cli explain --runs ROOT --global [--sample N]
 | `nids.cli explain` | drill-down + global (§6) |
 | queue, doctor, gate, triage, correlation | unchanged in v1 |
 
-`service/nids.service` is **not** changed by this work; enabling
-`--explain` in the live service is a separate owner decision after
-review of a few days of output.
+`service/nids.service` was not changed by the XAI implementation;
+the owner enabled `--explain` in the live service on 2026-10-08 as a
+separate decision (§11.2).
 
 ## 8. Testing
 
@@ -411,8 +411,11 @@ Integrity:
 ## 11. Owner decisions
 
 1. Live part opt-in via `--explain`, default off — **approved (review 1)**.
-2. Enable `--explain` in `service/nids.service` — **deferred** (review
-   1): first a controlled trial run, then decide on measured output.
+2. Enable `--explain` in `service/nids.service` — **enabled
+   2026-10-08** (owner decision; deferred at review 1). No separate
+   controlled live trial was run first; the offline global reports
+   (200 sampled attack decisions) were reviewed instead. Watch the
+   `explain` latency block in `live_report.json`.
 3. Family definitions in §6.1 — **approved in principle (review 1)**,
    on condition that each of the 59 features is in exactly one family
    and the table stays pinned and documented.
