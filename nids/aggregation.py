@@ -27,12 +27,24 @@ Provenance
 #           must never fail because of the sink. With on_close unset
 #           the record — and every byte of incidents.jsonl — is
 #           identical to the pre-B6 law.
+#           V1.9 XAI Task 3 (2026-10-07, spec
+#           docs/superpowers/specs/2026-10-07-xai-design.md §5.3):
+#           decision "explanation" blocks (attack decisions, --explain
+#           only) are folded into a per-incident explain.IncidentRollup
+#           and closed incidents carry "explanation" — a block HARD-
+#           capped at 600 serialized bytes (the syslog sink forwards the
+#           whole record) — between runtime_version and anything enrich
+#           adds. Error blocks are never rolled up. Decisions without an
+#           explanation roll up nothing: the record — and every byte of
+#           incidents.jsonl — is identical to the pre-XAI law.
 """
 import json
 import math
 import threading
 from datetime import datetime
 from pathlib import Path
+
+from .explain import IncidentRollup
 
 INACTIVITY_GAP_S = 60.0      # operational sessionization parameter —
 MAX_LIFETIME_S = 900.0       # NOT a detection threshold, not a frozen artifact
@@ -179,6 +191,16 @@ class AlertAggregator:
                 inc["specs"][name] = inc["specs"].get(name, 0) + 1
         if rec.get("degraded"):
             inc["degraded"] = True
+        # XAI §5.3: fold the decision's explanation block into the
+        # per-incident roll-up. Error blocks ({...,"error": ...}) are
+        # NEVER rolled up; decisions without an explanation roll up
+        # nothing (bounded state exists only when explanations arrive).
+        e = rec.get("explanation")
+        if isinstance(e, dict) and "error" not in e:
+            x = inc.get("xai")
+            if x is None:
+                x = inc["xai"] = IncidentRollup()
+            x.add(e)
 
     # -- closing ------------------------------------------------------
     def sweep(self):
@@ -226,6 +248,15 @@ class AlertAggregator:
             "close_reason": reason,
             "runtime_version": self.runtime_version,
         }
+        # XAI §5.3: the roll-up block goes in BEFORE enrich runs, so the
+        # key order is ...runtime_version, explanation, correlation.
+        # An incident whose decisions had no (non-error) explanation
+        # gets NO explanation key — byte-identical to the pre-XAI law.
+        x = inc.get("xai")
+        if x is not None:
+            e = x.to_dict()
+            if e is not None:
+                out["explanation"] = e
         if self.enrich is not None:
             extra = self.enrich(out)
             if extra:

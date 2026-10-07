@@ -31,7 +31,19 @@ Provenance
 #           the nids.fusion module (artifact-loaded, never a literal).
 #           Every emitted JSON number passes through finite_or_none
 #           (non-finite -> null; §9 review focus 1).
+#
+#           Task 3 scope (2026-10-07, spec §5.3): the incident roll-up
+#           helper IncidentRollup — bounded per-incident state (counters
+#           capped at INC_MAX_NAMES distinct names, overflow "_other"),
+#           the deterministic summary template, and the 600-byte HARD
+#           cap on the serialized block (the syslog sink forwards the
+#           whole incident record): truncation in the pinned order
+#           ood_top tail -> multimodz_top tail -> summary bytes (whole
+#           characters only, trailing "…"), "truncated": true iff any
+#           step ran. Strictly additive: the roll-up consumes emitted
+#           explanation blocks and never touches a decision.
 """
+import json
 import math
 from pathlib import Path
 
@@ -300,3 +312,192 @@ class LiveExplainer:
 
 def _fmt(v):
     return "%.6g" % v
+
+
+# --- §5.3 incident roll-up — pinned constants ---------------------------
+
+INC_MAX_NAMES = 16    # distinct names kept per counter; overflow "_other"
+INC_TOP = 3           # entries kept in multimodz_top / ood_top
+INC_CAP_BYTES = 600   # HARD cap: len(json.dumps(block).encode()) <= this
+
+_DETECTOR_ORDER = ("lof", "gmm_5", "gmm_10", "gmm_50", "multimodz")
+_CORE_ORDER = ("lof", "gmm_5", "gmm_10", "gmm_50")
+_OTHER = "_other"
+
+
+class _CappedCounter:
+    """Name tally keeping at most INC_MAX_NAMES distinct names; further
+    NEW names are counted under "_other" (spec §5.3)."""
+
+    __slots__ = ("counts",)
+
+    def __init__(self):
+        self.counts = {}
+
+    def add(self, name):
+        c = self.counts
+        if name in c or len(c) < INC_MAX_NAMES:
+            c[name] = c.get(name, 0) + 1
+        else:
+            c[_OTHER] = c.get(_OTHER, 0) + 1
+
+    def top(self, k):
+        """Up to k [name, count] pairs, most common first, ties by name
+        ascending ("_other" competes like any name)."""
+        return sorted(self.counts.items(),
+                      key=lambda kv: (-kv[1], kv[0]))[:k]
+
+
+class IncidentRollup:
+    """§5.3 per-incident explanation roll-up (bounded state).
+
+    The aggregator folds every decision `explanation` block (error
+    blocks excluded — never rolled up) into counters capped at
+    INC_MAX_NAMES distinct names each, the per-detector max percentile,
+    and the first-seen normal/cluster_constant of every multimodz top-1
+    name (what the summary quotes). to_dict() builds the incident
+    "explanation" block and enforces the 600-byte HARD cap in the pinned
+    order — the syslog sink forwards the whole incident record, so the
+    block must ALWAYS serialize within the cap.
+    """
+
+    def __init__(self):
+        self._explained = 0
+        self._mm = _CappedCounter()      # multimodz top-1 feature names
+        self._ood = _CappedCounter()     # ood_features names
+        self._drivers = {}               # detector -> max percentile
+        self._mm_first = {}              # top-1 name -> (normal, const)
+
+
+    def add(self, explanation):
+        """Fold ONE per-decision explanation block in. Error blocks are
+        never passed here (the aggregator filters them). Shape-guarded:
+        a malformed block counts as explained but contributes nothing —
+        this runs inside the aggregator's submit path and must never
+        raise."""
+        self._explained += 1
+        mm = explanation.get("multimodz")
+        top = mm.get("top") if isinstance(mm, dict) else None
+        if isinstance(top, (list, tuple)) and top:
+            t0 = top[0]
+            name = t0.get("feature") if isinstance(t0, dict) else None
+            if isinstance(name, str) and name:
+                self._mm.add(name)       # counted, alarm or not
+                if name not in self._mm_first:
+                    self._mm_first[name] = (
+                        finite_or_none(t0.get("normal")),
+                        bool(t0.get("cluster_constant")))
+        ood = explanation.get("ood_features")
+        if isinstance(ood, (list, tuple)):
+            for name in ood:
+                if isinstance(name, str) and name:
+                    self._ood.add(name)
+        drivers = explanation.get("drivers")
+        if isinstance(drivers, dict):
+            for name, pct in drivers.items():
+                v = finite_or_none(pct)  # None (non-finite) skipped
+                if v is None:
+                    continue
+                cur = self._drivers.get(name)
+                if cur is None or v > cur:
+                    self._drivers[name] = v
+
+    # -- output --------------------------------------------------------
+    def to_dict(self):
+        """The §5.3 block, ALWAYS within INC_CAP_BYTES when serialized
+        (default json.dumps); None when nothing was explained. Truncation
+        order, stop as soon as it fits: pop ood_top tail -> pop
+        multimodz_top tail -> shorten summary (whole characters, trailing
+        "…") -> pop drivers_max tail; "truncated": true (last key, its
+        own bytes count toward the cap) iff any step ran. Adversarial
+        names can embed INTO the summary (the template quotes the top-1
+        feature name), so when the sequence above still does not fit,
+        the summary is cut again — with lists and drivers minimal that
+        always achieves the cap (§5.3: the result is always valid JSON
+        and never exceeds the cap)."""
+        if not self._explained:
+            return None
+        best = None
+        for name in _CORE_ORDER:
+            v = self._drivers.get(name)
+            if v is not None and (best is None or v > self._drivers[best]):
+                best = name
+        d = {
+            "method": "native-v1",
+            "explained": self._explained,
+            "multimodz_top": [[n, c] for n, c in self._mm.top(INC_TOP)],
+            "ood_top": [[n, c] for n, c in self._ood.top(INC_TOP)],
+            "drivers_max": self._drivers_out(),
+            "summary": self._summary(best),
+        }
+
+        def over():
+            return len(json.dumps(d).encode("utf-8")) > INC_CAP_BYTES
+
+        if over():
+            d["truncated"] = True        # its own bytes count toward the cap
+            while d["ood_top"] and over():
+                d["ood_top"].pop()
+            if over():
+                while d["multimodz_top"] and over():
+                    d["multimodz_top"].pop()
+            if over():
+                self._shorten_summary(d, over)
+            if over():
+                while d["drivers_max"] and over():
+                    del d["drivers_max"][next(reversed(d["drivers_max"]))]
+            if over():                   # adversarial-names case: the
+                self._shorten_summary(d, over)   # pops above freed room
+        return d
+
+    def _drivers_out(self):
+        """Pinned detector order lof, gmm_5, gmm_10, gmm_50, multimodz —
+        only those seen — values rounded to 4 dp."""
+        out = {n: round(self._drivers[n], 4)
+               for n in _DETECTOR_ORDER if n in self._drivers}
+        for n in self._drivers:          # defensive: never seen in practice
+            if n not in out:
+                out[n] = round(self._drivers[n], 4)
+        return out
+
+    def _summary(self, best):
+        """§5.3 deterministic template; numbers via %.6g. The normal /
+        cluster_constant quoted are those of the top-1 name's FIRST
+        occurrence; a None normal prints as "unknown"."""
+        parts = ["%s flows" % _fmt(self._explained)]
+        top = self._mm.top(1)
+        if top:
+            name, count = top[0]
+            normal, const = self._mm_first.get(name, (None, False))
+            normal = "unknown" if normal is None else _fmt(normal)
+            parts.append("multimodz mostly %s (%s/%s, normally %s%s)"
+                         % (name, _fmt(count), _fmt(self._explained),
+                            "constant " if const else "", normal))
+        if best is not None:
+            parts.append("core %s up to %s"
+                         % (best, _fmt(round(self._drivers[best], 4))))
+        return "; ".join(parts)
+
+    @staticmethod
+    def _shorten_summary(d, over):
+        """Longest byte prefix of summary that fits (decode with
+        errors="ignore" — never splits a character), plus "…". Keeps the
+        original summary when even the bare ellipsis would not fit (the
+        bloat is elsewhere — the next truncation step handles it)."""
+        raw = d["summary"].encode("utf-8")
+
+        def fits(n):
+            probe = dict(d)
+            probe["summary"] = raw[:n].decode("utf-8", "ignore") + "…"
+            return len(json.dumps(probe).encode("utf-8")) <= INC_CAP_BYTES
+
+        if not fits(0):
+            return
+        lo, hi = 0, len(raw)             # invariant: fits(lo), not fits(hi+1)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if fits(mid):
+                lo = mid
+            else:
+                hi = mid - 1
+        d["summary"] = raw[:lo].decode("utf-8", "ignore") + "…"
