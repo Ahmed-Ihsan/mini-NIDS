@@ -112,6 +112,22 @@ class TestGroupedShapleySynthetic(unittest.TestCase):
         b = grouped_shapley(f, xs, bg, groups, n_perm=8, seed=99991)
         self.assertNotEqual(float(a["phi"][0]), float(b["phi"][0]))
 
+    def test_position_dependent_f_keeps_additivity_exact(self):
+        """Regression (2026-10-08): the real batched scorer is not
+        row-position invariant (BLAS noise + ECDF steps). An f whose
+        value depends on the row's position in the batch must still
+        give exact additivity, because identical rows are evaluated
+        once and share one value."""
+        groups = self._groups6()
+        xs = np.arange(6, dtype=float) / 6.0
+        bg = np.random.default_rng(3).random((4, 6))
+
+        def f(X):          # value depends on batch position
+            return X.sum(1) + 1e-4 * np.arange(len(X))
+
+        res = grouped_shapley(f, xs, bg, groups, n_perm=7, seed=5)
+        self.assertLess(res["additivity_error"], 1e-12)
+
     def test_single_batched_call(self):
         groups = self._groups6()
         xs = np.arange(6, dtype=float) / 6.0
@@ -127,8 +143,11 @@ class TestGroupedShapleySynthetic(unittest.TestCase):
         n_perm = 5
         grouped_shapley(f, xs, bg, groups, n_perm=n_perm, seed=SEED_PERM)
         self.assertEqual(seen["n"], 1)
-        self.assertEqual(seen["shape"],
-                         (n_perm * bg.shape[0] * (len(groups) + 1) + 1, 6))
+        # distinct rows only (review fix 2026-10-08): never more than the
+        # full coalition matrix, and xs (all full-coalition rows) once
+        self.assertLessEqual(seen["shape"][0],
+                             n_perm * bg.shape[0] * (len(groups) + 1) + 1)
+        self.assertEqual(seen["shape"][1], 6)
         np.testing.assert_array_equal(seen["last"], xs)  # xs is the last row
 
     def test_order_unresolved_marks_only_overlapping_adjacent(self):

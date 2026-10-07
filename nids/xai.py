@@ -22,13 +22,32 @@ Provenance
 #           and read-only: nothing here may change a score, a
 #           percentile, a verdict, a route or a threshold, and no
 #           scikit-learn private attribute is ever read (§9 criterion
-#           7). Later tasks add nearest_normal/faithfulness (§6.3/§6.4)
-#           and the global report (§6.5) here. Imports limited to
+#           7). Task 6 scope (2026-10-07, spec §6.2-§6.4): the CLI
+#           layer over the engine — find_decisions (streams
+#           decisions.jsonl[.gz] via nids.queue._open_stream, first
+#           emission per key wins, early stop), nearest_normal (§6.3
+#           description inside the top family, the NN nearest
+#           training rows of the §6.0 reference set — descriptive,
+#           never feeds attribution), faithfulness (§6.4 sanity check
+#           ONLY — never changes a verdict, score, exit path or the
+#           attribution), and explain_decision (the per-decision
+#           report: recorded fused vs batch fx and their difference,
+#           grouped phi ± CI per family, additivity, description,
+#           faithfulness, optional per-detector views, the §6.2
+#           "what the numbers mean" note). Same seeds + input ->
+#           identical output; no timestamps, no unordered sets. The
+#           --global report (§6.5) is a later task. Imports limited to
 #           stdlib/numpy/nids.
 """
+import json
+from pathlib import Path
+
 import numpy as np
 
-from .explain import XaiDataError, finite_or_none
+from .explain import (FAMILIES, XaiDataError, family_index, finite_or_none,
+                      training_rows)
+from .features import clip_scale
+from .queue import _open_stream
 
 # --- pinned constants (spec §6.2, §6.3, §6.5; owner-pinned seeds) -------
 
@@ -91,6 +110,28 @@ def detector_value_function(scorer, name):
             dtype=np.float64)
 
     return f
+
+
+def _eval_distinct(f, matrix, who):
+    """Evaluate f ONCE over the DISTINCT rows of `matrix` and map the
+    values back, so identical inputs always get identical outputs.
+
+    Why (2026-10-08 review fix): the batched scorer is not row-position
+    invariant — BLAS rounding moves identical rows' raw detector scores
+    by ~1e-16 depending on their position in the batch, and an ECDF
+    step boundary turns that into a ±1-step percentile flip. The full-
+    coalition rows and xs are identical inputs; evaluated separately
+    they could differ by ~1e-4 and break the exact telescoping
+    (additivity) identity on a correct engine. Deduplicating also skips
+    the n_perm*B duplicate full-coalition rows. Still exactly ONE f
+    call; np.unique's sorted order makes it deterministic."""
+    uniq, inverse = np.unique(matrix, axis=0, return_inverse=True)
+    vals = np.asarray(f(uniq), dtype=np.float64).reshape(-1)
+    if vals.size != uniq.shape[0]:
+        raise XaiDataError(
+            "%s: f returned %d value(s) for %d row(s)"
+            % (who, vals.size, uniq.shape[0]))
+    return vals[np.asarray(inverse).reshape(-1)]
 
 
 def grouped_shapley(f, xs, background, groups, n_perm=N_PERM,
@@ -176,12 +217,7 @@ def grouped_shapley(f, xs, background, groups, n_perm=N_PERM,
     matrix[:-1] = coalition.reshape(-1, d)
     matrix[-1] = xs                           # xs itself, LAST row
 
-    vals = np.asarray(f(matrix), dtype=np.float64)
-    if vals.size != matrix.shape[0]:
-        raise XaiDataError(
-            "grouped_shapley: f returned %d value(s) for %d row(s)"
-            % (vals.size, matrix.shape[0]))
-    vals = vals.reshape(-1)
+    vals = _eval_distinct(f, matrix, "grouped_shapley")
 
     block = vals[:-1].reshape(n_perm, B, G + 1)
     fx = float(vals[-1])
@@ -261,4 +297,201 @@ def order_unresolved(phi, ci95, names):
             "ci95": [finite_or_none(lo), finite_or_none(hi)],
             "order_unresolved_with": with_,
         })
+    return out
+
+
+# --- Task 6 (spec §6.2-§6.4): the CLI layer over the engine -------------
+
+# §6.2 header sentence — "what the numbers mean", printed first in every
+# text output and carried as "note" in every JSON output.
+NOTE = (
+    "Each family value phi is that family's Shapley share of ONE pinned "
+    "attribution function — the change in that function's output from "
+    "its baseline to this flow. It describes how the frozen model's "
+    "score responds to the flow's features; it does not prove the true "
+    "cause of an attack, and it says nothing about features the model "
+    "never sees.")
+
+
+def find_decisions(run_dir, keys):
+    """The recorded decisions for `keys` from ONE run's decisions.jsonl
+    (.gz transparent, via nids.queue._open_stream — the same reader the
+    queue uses).
+
+    Streams the file line by line (constant memory): unparsable lines
+    are skipped, the FIRST emission per key wins (older runs contain
+    duplicate emissions, spec A1 — the same dedup law as the sims), and
+    the scan stops early once every key is found. Returns
+    {key: record} in the given key order (keys may be missing when the
+    run never emitted them). Neither file form -> XaiDataError (the
+    CLI refuses, never guesses).
+    """
+    want = list(dict.fromkeys(keys))          # dedupe, keep order
+    missing = set(want)
+    found = {}
+    fh = _open_stream(Path(run_dir) / "decisions.jsonl")
+    if fh is None:
+        raise XaiDataError(
+            "find_decisions: no decisions.jsonl(.gz) in run dir: %s"
+            % run_dir)
+    with fh:
+        for line in fh:
+            if not missing:
+                break                          # every key found: stop early
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            k = rec.get("key")
+            if k in missing:                   # first emission wins (A1)
+                missing.discard(k)
+                found[k] = rec
+    return {k: found[k] for k in want if k in found}
+
+
+def _nearest_row_index(rows, xs):
+    """Index of the row of `rows` nearest to xs (Euclidean, scaled
+    space); ties by row index (stable sort)."""
+    d = np.sqrt(((rows - xs) ** 2).sum(axis=1))
+    return int(np.argsort(d, kind="stable")[0])
+
+
+def nearest_normal(xs, rows, scorer, family_idx, nn=NN, x_raw=None):
+    """§6.3 description inside one family — DESCRIPTIVE, never
+    attribution (it never feeds grouped_shapley or the value
+    functions).
+
+    The `nn` nearest rows of the §6.0 reference set `rows` (Euclidean,
+    scaled space, ties by row index); per feature of the given family
+    (index array into the feature contract): value = the flow's
+    RECORDED raw value x_raw[j] when x_raw is given (review fix
+    2026-10-08: mn + scaled*span would show an out-of-range feature as
+    its clipped training bound), else mn + scaled*span; normal_nn = the raw value of the
+    per-feature MEDIAN of those rows. Sorted by |xs − nn_median|
+    (scaled) descending, ties by feature index. Every number passes
+    finite_or_none (§9 review focus 1)."""
+    xs = np.asarray(xs, dtype=np.float64)
+    rows = np.asarray(rows, dtype=np.float64)
+    order = np.argsort(((rows - xs) ** 2).sum(axis=1), kind="stable")
+    near = rows[order[:nn]]
+    med = np.median(near, axis=0)
+    mn = np.asarray(scorer.mn, dtype=np.float64)
+    span = np.asarray(scorer.span, dtype=np.float64)
+    feats = list(scorer.features)
+    idx = [int(j) for j in np.asarray(family_idx, dtype=np.intp).reshape(-1)]
+    idx.sort(key=lambda j: (-abs(float(xs[j] - med[j])), j))
+    raw = (np.asarray(x_raw, dtype=np.float64) if x_raw is not None
+           else mn + xs * span)
+    return [{"feature": feats[j],
+             "value": finite_or_none(raw[j]),
+             "normal_nn": finite_or_none(mn[j] + med[j] * span[j])}
+            for j in idx]
+
+
+def faithfulness(f, xs, rows, phi, groups, seed=SEED_RAND_FAM):
+    """§6.4 deletion faithfulness — a SANITY CHECK only.
+
+    The top-2 groups by phi are replaced with the single nearest
+    training row's values (nearest_normal row, same metric) -> drop_top
+    = f(xs) − f(x_top); 2 groups drawn with default_rng(seed).choice
+    among the remaining ones -> drop_rand likewise. The two modified
+    rows and xs are evaluated in ONE f call. faithful = drop_top >
+    drop_rand; the flag never changes a verdict, a score, an exit code
+    or the attribution — the CLI only banners it in the text output."""
+    xs = np.asarray(xs, dtype=np.float64)
+    rows = np.asarray(rows, dtype=np.float64)
+    G = len(groups)
+    if G < 4:
+        raise ValueError(
+            "faithfulness: need >= 4 groups (top-2 vs 2 random others),"
+            " got %d" % G)
+    nearest = rows[_nearest_row_index(rows, xs)]
+    order = np.argsort(-np.asarray(phi, dtype=np.float64), kind="stable")
+    top2 = [int(order[0]), int(order[1])]
+    remaining = np.asarray([g for g in range(G) if g not in top2],
+                           dtype=np.intp)
+    rand2 = [int(g) for g in np.random.default_rng(seed).choice(
+        remaining, 2, replace=False)]
+
+    def _swap(row, gs):
+        out = row.copy()
+        for g in gs:
+            idx = np.asarray(groups[g], dtype=np.intp)
+            out[idx] = nearest[idx]
+        return out
+
+    matrix = np.stack([_swap(xs, top2), _swap(xs, rand2), xs])
+    vals = _eval_distinct(f, matrix, "faithfulness")
+    fx = float(vals[2])
+    drop_top = fx - float(vals[0])
+    drop_rand = fx - float(vals[1])
+    return {"drop_top": finite_or_none(drop_top),
+            "drop_rand": finite_or_none(drop_rand),
+            # raw-float comparison: NaN never reads as faithful
+            "faithful": bool(drop_top > drop_rand)}
+
+
+def explain_decision(scorer, rec, per_detector=False, n_perm=None):
+    """The §6.2 explanation of ONE recorded decision (a CONSUMER of the
+    engine — no attribution math here).
+
+    `rec` is the recorded decision line; its "x_raw" (the
+    --record-features payload) is clipped to the scaled space, the §6.0
+    adapter rows are the reference set, and the pinned 7 families the
+    players. grouped_shapley runs over fused_value_function; with
+    per_detector=True each core detector's percentile gets its own run
+    (detector_value_function). Returns the plan's dict: the RECORDED
+    live "fused", the batch attribution value "fx" and their difference
+    (spec §6.2 batch-vs-live note), "baseline", per-family
+    order_unresolved(phi, ci95), "additivity_error", the
+    top_family_description (§6.3, with "top_family"), the faithfulness
+    sanity check (§6.4), the optional "per_detector" views, and the
+    §6.2 "note" header sentence. n_perm=None uses the pinned N_PERM
+    (read at call time); identical inputs + pinned seeds -> an
+    identical dict (no timestamps, no unordered sets)."""
+    x_raw = np.asarray(rec["x_raw"], dtype=np.float64)
+    xs = clip_scale(x_raw, scorer.mn, scorer.span)
+    rows = training_rows(scorer)
+    bg = pick_background(rows)
+    groups = list(family_index(list(scorer.features)).values())
+    names = list(FAMILIES)
+    perm = N_PERM if n_perm is None else int(n_perm)
+
+    f = fused_value_function(scorer)
+    res = grouped_shapley(f, xs, bg, groups, n_perm=perm)
+    fused = finite_or_none(rec.get("fused"))     # the RECORDED value
+    fx = finite_or_none(res["fx"])               # the batch attribution value
+    if fx is None or fused is None:
+        fx_minus = None
+    else:
+        fx_minus = finite_or_none(fx - fused)
+
+    top = int(np.argmax(res["phi"]))
+    out = {
+        "key": rec.get("key"),
+        "fused": fused,
+        "fx": fx,
+        "fx_minus_recorded": fx_minus,
+        "attribution_function": "d28_fused",
+        "unit": "fused-score points",
+        "baseline": finite_or_none(res["baseline"]),
+        "families": order_unresolved(res["phi"], res["ci95"], names),
+        "additivity_error": finite_or_none(res["additivity_error"]),
+        "top_family_description": {
+            "top_family": names[top],
+            "features": nearest_normal(xs, rows, scorer, groups[top],
+                                       x_raw=x_raw),
+        },
+        "faithfulness": faithfulness(f, xs, rows, res["phi"], groups),
+    }
+    if per_detector:
+        per = {}
+        for name in _CORE_DETECTORS:
+            r = grouped_shapley(detector_value_function(scorer, name),
+                                xs, bg, groups, n_perm=perm)
+            per[name] = order_unresolved(r["phi"], r["ci95"], names)
+        out["per_detector"] = per
+    out["note"] = NOTE
     return out

@@ -181,7 +181,24 @@ Provenance
 #               `explanation`, and live_report.json gains an `explain`
 #               block, ONLY when the flag is given (omitted = every
 #               output stays byte-identical; spec
-#               docs/superpowers/specs/2026-10-07-xai-design.md §5).
+#               docs/superpowers/specs/2026-10-07-xai-design.md §5);
+#           (21) XAI explain (2026-10-07): new OFFLINE READ-ONLY
+#               subcommand `explain --run DIR (--key KEY | --incident
+#               INC-ID) [--per-detector] [--json]` — grouped-Shapley
+#               family attribution (nids.xai) for ONE recorded decision
+#               (x_raw via --record-features) or an incident's first 20
+#               decision keys, over the detector's OWN training rows
+#               (§6.0 adapter); reports the recorded fused vs the batch
+#               attribution value fx and their difference, phi ± 95% CI
+#               per family with order-unresolved marking, the §6.3
+#               nearest-normal description, the §6.4 faithfulness
+#               sanity check (never changes an exit path), and the §6.2
+#               "what the numbers mean" header. Refusals (argument
+#               combination; missing run dir / decisions file; unknown
+#               key/incident; missing x_raw; wrong x_raw length) exit 2
+#               BEFORE the scorer load; an additivity failure prints
+#               the report and exits 1; nothing is ever written under
+#               --run (spec §6).
 
 Usage:
   python3 -m nids.cli replay PCAP [PCAP...] [--eve PATH] [--out DIR]
@@ -214,8 +231,11 @@ Usage:
                         [--min-fused X] [--json]
   python3 -m nids.cli lab-eval --labels FILE [--out DIR] [--tol S]
                         [--json]
+  python3 -m nids.cli explain --run DIR (--key KEY | --incident INC-ID)
+                        [--per-detector] [--json]
 """
 import argparse
+import contextlib
 import ipaddress
 import json
 import math
@@ -1202,6 +1222,298 @@ def cmd_lab_eval(args):
     return 0
 
 
+# ------------------------------------------------------------- explain
+
+_EXPLAIN_PER_DET = ("lof", "gmm_5", "gmm_10", "gmm_50")
+
+
+def _x6g(v):
+    """One text-output number law: %.6g, "null" for None."""
+    return "null" if v is None else "%.6g" % v
+
+
+def _scan_incident(run_dir, incident_id):
+    """The incidents.jsonl(.gz) line whose incident_id matches (first
+    wins; .gz transparent via nids.queue._open_stream). None when the
+    file exists but no line matches; XaiDataError when neither file
+    form exists. Read-only, constant memory."""
+    from .explain import XaiDataError
+    from .queue import _open_stream
+    fh = _open_stream(Path(run_dir) / "incidents.jsonl")
+    if fh is None:
+        raise XaiDataError(
+            "no incidents.jsonl(.gz) in run dir: %s" % run_dir)
+    with fh:
+        for line in fh:
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(rec, dict) \
+                    and rec.get("incident_id") == incident_id:
+                return rec
+    return None
+
+
+def _explain_families_agg(fam_lists):
+    """Per-family aggregation over the per-decision order_unresolved
+    lists (incident mode): phi = mean, se = sqrt(Σse_i²)/n (independent
+    per-decision samples), ci95 = phi ± CI_Z*se, then order_unresolved.
+    A family with a null (non-finite) input aggregates to nulls sorted
+    last — never raises, never invents a number."""
+    from .explain import FAMILIES
+    from .xai import CI_Z, order_unresolved
+    names = list(FAMILIES)
+    n = len(fam_lists)
+    phi = []
+    se = []
+    ok = []
+    for nm in names:
+        ps, ss, good = [], [], True
+        for fams in fam_lists:
+            item = next((it for it in fams if it["family"] == nm), None)
+            p = (item or {}).get("phi")
+            lo, hi = (item or {}).get("ci95", (None, None))
+            if p is None or lo is None or hi is None:
+                good = False
+                break
+            ps.append(p)
+            ss.append(((hi - lo) / (2.0 * CI_Z)) ** 2)
+        if good:
+            m = sum(ps) / len(ps)
+            phi.append(m)
+            se.append(math.sqrt(sum(ss)) / n)
+            ok.append(True)
+        else:
+            phi.append(None)
+            se.append(None)
+            ok.append(False)
+    idx = [i for i in range(len(names)) if ok[i]]
+    agg = order_unresolved([phi[i] for i in idx],
+                           [[phi[i] - CI_Z * se[i], phi[i] + CI_Z * se[i]]
+                            for i in idx],
+                           [names[i] for i in idx]) if idx else []
+    agg.extend({"family": nm, "phi": None, "ci95": [None, None],
+                "order_unresolved_with": []}
+               for nm in sorted(names[i] for i in range(len(names))
+                                if not ok[i]))
+    return agg
+
+
+def _explain_incident_report(incident_id, recorded, results,
+                             per_detector):
+    """The incident-mode report: per-family aggregated phi ± CI over
+    the explained decisions, each decision's fx/fused/fx_minus_recorded
+    and faithful flag, and explained/recorded counts (recorded = the
+    incident's decision_keys length, explained = how many of the first
+    INC_MAX were found)."""
+    from .explain import finite_or_none
+    n = len(results)
+    base = [r["baseline"] for r in results]
+    errs = [r["additivity_error"] for r in results]
+    out = {
+        "incident_id": incident_id,
+        "explained": n,
+        "recorded": recorded,
+        "attribution_function": "d28_fused",
+        "unit": "fused-score points",
+        "baseline": (finite_or_none(sum(base) / n)
+                     if all(b is not None for b in base) else None),
+        "families": _explain_families_agg(
+            [r["families"] for r in results]),
+        "additivity_error": (max(errs)
+                             if all(e is not None for e in errs) else None),
+        "decisions": [{"key": r["key"], "fx": r["fx"],
+                       "fused": r["fused"],
+                       "fx_minus_recorded": r["fx_minus_recorded"],
+                       "faithful": r["faithfulness"]["faithful"],
+                       "additivity_error": r["additivity_error"]}
+                      for r in results],
+        "note": results[0]["note"],
+    }
+    if per_detector:
+        out["per_detector"] = {
+            name: _explain_families_agg(
+                [r["per_detector"][name] for r in results])
+            for name in _EXPLAIN_PER_DET}
+    return out
+
+
+def _print_family_lines(fams):
+    for it in fams:
+        lo, hi = it["ci95"]
+        half = None if (lo is None or hi is None) else (hi - lo) / 2.0
+        phi = it["phi"]          # explicit sign: phi may be negative
+        line = "  %s %s ±%s" % (it["family"],
+                                "null" if phi is None else "%+.6g" % phi,
+                                _x6g(half))
+        if it["order_unresolved_with"]:
+            line += "  order unresolved with %s" % ", ".join(
+                it["order_unresolved_with"])
+        print(line)
+
+
+def _print_explain_decision(res):
+    print(res["note"])
+    print("%s  fused(recorded) %s  attribution fx %s  (batch-vs-live %s)"
+          "  baseline %s"
+          % (res["key"], _x6g(res["fused"]), _x6g(res["fx"]),
+             _x6g(res["fx_minus_recorded"]), _x6g(res["baseline"])))
+    _print_family_lines(res["families"])
+    d = res["top_family_description"]
+    print("how it differs from nearest normal flows (descriptive, not"
+          " attribution):")
+    for feat in d["features"][:8]:
+        print("  %s %s (nearest-normal median %s)"
+              % (feat["feature"], _x6g(feat["value"]),
+                 _x6g(feat["normal_nn"])))
+    fa = res["faithfulness"]
+    print("faithfulness (sanity check): drop_top %s vs drop_rand %s"
+          % (_x6g(fa["drop_top"]), _x6g(fa["drop_rand"])))
+    if not fa["faithful"]:
+        print("NOT FAITHFUL: top families did not lower the score more"
+              " than random ones")
+    for name, fams in (res.get("per_detector") or {}).items():
+        print("per-detector attribution function %s:" % name)
+        _print_family_lines(fams)
+
+
+def _print_explain_incident(res):
+    print(res["note"])
+    print("%s  explained %d of %d recorded  baseline %s"
+          % (res["incident_id"], res["explained"], res["recorded"],
+             _x6g(res["baseline"])))
+    print("families (mean over %d explained decisions):"
+          % res["explained"])
+    _print_family_lines(res["families"])
+    print("decisions:")
+    for d in res["decisions"]:
+        print("  key %s  fx %s  fused %s  (batch-vs-live %s)  faithful"
+              " %s"
+              % (d["key"], _x6g(d["fx"]), _x6g(d["fused"]),
+                 _x6g(d["fx_minus_recorded"]),
+                 "true" if d["faithful"] else "false"))
+    for name, fams in (res.get("per_detector") or {}).items():
+        print("per-detector attribution function %s (mean over"
+              " decisions):" % name)
+        _print_family_lines(fams)
+
+
+def _explain_exit_code(additivity_error, what):
+    """Exit 0 success; exit 1 when the additivity check failed (the
+    report was still printed — the stderr line follows it)."""
+    from .xai import ADDITIVITY_TOL
+    if additivity_error is not None \
+            and additivity_error <= ADDITIVITY_TOL:
+        return 0
+    print("nids: explain: additivity check failed for %s: |Σphi − (fx −"
+          " baseline)| = %s > %s"
+          % (what, _x6g(additivity_error), _x6g(ADDITIVITY_TOL)),
+          file=sys.stderr)
+    return 1
+
+
+def cmd_explain(args):
+    # XAI (delta 21): OFFLINE READ-ONLY drill-down over ONE recorded
+    # run — grouped-Shapley attribution for one decision or an
+    # incident's first INC_MAX decision keys. Refusal law first, ALL
+    # before the scorer load (exit 2, "nids: explain: " on stderr);
+    # nothing is ever written under --run.
+    from .explain import FAMILIES, XaiDataError, training_rows
+    from .xai import INC_MAX, explain_decision, find_decisions
+    expected_len = sum(len(m) for m in FAMILIES.values())
+    # (1) argument combination: --run required, exactly one of
+    # --key/--incident
+    has_key = args.key is not None
+    has_inc = args.incident is not None
+    if (has_key == has_inc) or not args.run:
+        print("nids: explain: give --run DIR and exactly one of --key"
+              " KEY or --incident INC-ID", file=sys.stderr)
+        return 2
+    # (2) run dir + decisions.jsonl[.gz]
+    run_dir = Path(args.run)
+    if not ((run_dir / "decisions.jsonl").is_file()
+            or (run_dir / "decisions.jsonl.gz").is_file()):
+        print("nids: explain: no decisions.jsonl(.gz) in run dir: %s"
+              % run_dir, file=sys.stderr)
+        return 2
+    # (3) key / incident found
+    try:
+        if has_key:
+            found = find_decisions(run_dir, [args.key])
+            if not found:
+                print("nids: explain: key not found in %s: %s"
+                      % (run_dir, args.key), file=sys.stderr)
+                return 2
+            recs = [found[args.key]]
+            m_recorded = 1
+        else:
+            inc = _scan_incident(run_dir, args.incident)
+            if inc is None:
+                print("nids: explain: incident not found in %s: %s"
+                      % (run_dir, args.incident), file=sys.stderr)
+                return 2
+            all_keys = list(inc.get("decision_keys") or [])
+            keys = all_keys[:INC_MAX]
+            found = find_decisions(run_dir, keys)
+            if not found:
+                print("nids: explain: incident %s: none of its %d"
+                      " decision keys found in %s"
+                      % (args.incident, len(keys), run_dir),
+                      file=sys.stderr)
+                return 2
+            m_recorded = len(all_keys)
+            recs = [found[k] for k in keys if k in found]
+    except XaiDataError as e:
+        print("nids: explain: %s" % e, file=sys.stderr)
+        return 2
+    # (4) every selected decision recorded x_raw
+    for rec in recs:
+        if rec.get("x_raw") is None:
+            print("nids: explain: decision %s has no x_raw — the run"
+                  " was not recorded with --record-features"
+                  % rec.get("key"), file=sys.stderr)
+            return 2
+    # (5) every x_raw has the contract length
+    for rec in recs:
+        n = len(rec["x_raw"])
+        if n != expected_len:
+            print("nids: explain: decision %s: x_raw length %d != %d"
+                  " (recorded by another feature contract)"
+                  % (rec.get("key"), n, expected_len), file=sys.stderr)
+            return 2
+    # _scorer() prints a load-info line with wall-clock timings; it goes
+    # to STDERR here so --json stdout is pure JSON and the report is
+    # byte-reproducible (review fix 2026-10-08, owner gate point 7)
+    with contextlib.redirect_stdout(sys.stderr):
+        scorer = _scorer()
+    try:
+        training_rows(scorer)
+    except XaiDataError as e:
+        print("nids: explain: %s" % e, file=sys.stderr)
+        return 2
+    if has_key:
+        res = explain_decision(scorer, recs[0],
+                               per_detector=args.per_detector)
+        if args.json:
+            print(json.dumps(res, indent=2, allow_nan=False))
+        else:
+            _print_explain_decision(res)
+        return _explain_exit_code(res["additivity_error"],
+                                  what="decision %s" % res["key"])
+    results = [explain_decision(scorer, rec,
+                                per_detector=args.per_detector)
+               for rec in recs]
+    rep = _explain_incident_report(args.incident, m_recorded, results,
+                                   args.per_detector)
+    if args.json:
+        print(json.dumps(rep, indent=2, allow_nan=False))
+    else:
+        _print_explain_incident(rep)
+    return _explain_exit_code(rep["additivity_error"],
+                              what="incident %s" % args.incident)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
         prog="nids", description="V1.9 product CLI (D28 weighted fusion)")
@@ -1468,6 +1780,28 @@ def main(argv=None):
                      help="print the report as a JSON object instead "
                           "of the table")
 
+    ex = sub.add_parser(
+        "explain",
+        help="XAI (2026-10-07): grouped-Shapley family attribution "
+             "for ONE recorded decision or incident (READ-ONLY, "
+             "writes nothing)")
+    ex.add_argument("--run", default=None,
+                    help="run directory holding decisions.jsonl(.gz) "
+                         "(and incidents.jsonl(.gz) for --incident)")
+    ex.add_argument("--key", default=None,
+                    help="decision key to explain (exactly one of "
+                         "--key/--incident)")
+    ex.add_argument("--incident", default=None,
+                    help="incident id to explain (its first 20 "
+                         "decision keys; exactly one of "
+                         "--key/--incident)")
+    ex.add_argument("--per-detector", action="store_true",
+                    help="also attribute each core detector's own "
+                         "percentile (lof, gmm_5, gmm_10, gmm_50)")
+    ex.add_argument("--json", action="store_true",
+                    help="print the report as a JSON object instead "
+                         "of text")
+
     args = ap.parse_args(argv)
     return {"replay": cmd_replay, "live": cmd_live, "status": cmd_status,
             "doctor": cmd_doctor, "verify": cmd_verify, "iface": cmd_iface,
@@ -1478,7 +1812,8 @@ def main(argv=None):
             "gate-sim": cmd_gate_sim,
             "corr-sim": cmd_corr_sim,
             "queue": cmd_queue,
-            "lab-eval": cmd_lab_eval}[args.cmd](args)
+            "lab-eval": cmd_lab_eval,
+            "explain": cmd_explain}[args.cmd](args)
 
 
 if __name__ == "__main__":
