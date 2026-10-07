@@ -134,6 +134,11 @@
         "sha256": "4c6fdd5105bea5f6f6642e999a67f1ad994dbfe42069a358661c4d073a66c039",
         "state": "extracted",
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
+      },
+      "product/v1.9/nids/xai.py": {
+        "sha256": "32548f548333c5435c07c423c43ab5256a63780ccee1f046361740f50c2c0df4",
+        "state": "extracted",
+        "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       }
     },
     "baseline_commit": "66b3228addabecccf828e79f4517cdbd06252aac"

@@ -1,0 +1,264 @@
+"""V1.9 explainable detections (XAI) — offline grouped-Shapley engine.
+
+Provenance
+# origin:   new — V1.9 explainable detections (XAI), spec §6
+# source:   n/a
+# baseline: 66b3228addabecccf828e79f4517cdbd06252aac
+# delta:    new module (2026-10-07, spec
+#           docs/superpowers/specs/2026-10-07-xai-design.md §6.2, on
+#           the reference set of §6.0 and the families of §6.1).
+#           Grouped permutation Shapley over the pinned 7 feature
+#           families: the attribution function f is the D28 fused
+#           score (or one detector's percentile with --per-detector)
+#           computed with the BATCHED score_matrix — never score_row —
+#           over rows built as mn + Xs*span from the scaled space (§6.0
+#           adapter rows). ALL coalition rows of an explanation, plus
+#           the explained row xs itself as the last row, are evaluated
+#           in EXACTLY ONE f call (the performance law); a family
+#           "joins" by setting ALL its member features to xs at once
+#           (interventional). Seeds pinned -> identical output for
+#           identical inputs. Every output float passes through
+#           finite_or_none where it is serialized. Strictly offline
+#           and read-only: nothing here may change a score, a
+#           percentile, a verdict, a route or a threshold, and no
+#           scikit-learn private attribute is ever read (§9 criterion
+#           7). Later tasks add nearest_normal/faithfulness (§6.3/§6.4)
+#           and the global report (§6.5) here. Imports limited to
+#           stdlib/numpy/nids.
+"""
+import numpy as np
+
+from .explain import XaiDataError, finite_or_none
+
+# --- pinned constants (spec §6.2, §6.3, §6.5; owner-pinned seeds) -------
+
+N_BG = 16               # background rows drawn per explanation
+N_PERM = 256            # family permutations per explanation
+SEED_BG = 1007          # background draw
+SEED_PERM = 2007        # permutation draws
+SEED_RAND_FAM = 3007    # faithfulness random-family draw (later task)
+SEED_GLOBAL = 4007      # --global reservoir sampling (later task)
+NN = 5                  # nearest training rows for the description
+INC_MAX = 20            # incident mode: decisions explained
+GLOBAL_SAMPLE = 200     # --global default sample size
+GLOBAL_TOP_GROUPS = 15  # --global groups kept
+CI_Z = 1.96             # normal-approximation 95% CI multiplier
+ADDITIVITY_TOL = 1e-9   # |Σphi − (f(x) − baseline)| must stay below
+
+_CORE_DETECTORS = ("lof", "gmm_5", "gmm_10", "gmm_50")
+
+
+def fused_value_function(scorer):
+    """The §6.2 attribution function: the D28 fused score of scaled
+    rows.
+
+    Takes SCALED rows (values in [0, 1], the space of
+    explain.training_rows) and maps them back to raw
+    (`mn + Xs * span`) for the batched `score_matrix` — the exact
+    inverse of clip_scale, which score_matrix applies itself. Returns
+    a float64 (n,) array. Never score_row, never a private attribute.
+    """
+    mn = np.asarray(scorer.mn, dtype=np.float64)
+    span = np.asarray(scorer.span, dtype=np.float64)
+
+    def f(Xs):
+        X = np.asarray(Xs, dtype=np.float64)
+        return np.asarray(
+            scorer.score_matrix(mn + X * span)["fused"], dtype=np.float64)
+
+    return f
+
+
+def detector_value_function(scorer, name):
+    """§6.2 `--per-detector` attribution function: ONE core detector's
+    percentile of scaled rows (batched, as fused_value_function).
+
+    `name` must be one of lof, gmm_5, gmm_10, gmm_50 — multimodz is
+    the separate OR-gate alarm, never an attribution function
+    (ValueError otherwise).
+    """
+    if name not in _CORE_DETECTORS:
+        raise ValueError(
+            "detector_value_function: unknown detector %r — expected "
+            "one of %s" % (name, ", ".join(_CORE_DETECTORS)))
+    mn = np.asarray(scorer.mn, dtype=np.float64)
+    span = np.asarray(scorer.span, dtype=np.float64)
+
+    def f(Xs):
+        X = np.asarray(Xs, dtype=np.float64)
+        return np.asarray(
+            scorer.score_matrix(mn + X * span)["pcts"][name],
+            dtype=np.float64)
+
+    return f
+
+
+def grouped_shapley(f, xs, background, groups, n_perm=N_PERM,
+                    seed=SEED_PERM):
+    """Grouped permutation Shapley with standard errors (§6.2).
+
+    `f` maps an (n, d) SCALED matrix to (n,); `xs` is the explained
+    scaled row; `background` the reference rows; `groups` a list of
+    feature-index arrays that must partition range(d) exactly (a
+    family "joins" by setting ALL its member features to xs at once).
+    For each of `n_perm` permutations of the groups (drawn from one
+    `default_rng(seed)`) and each background row, the chain of
+    coalitions is evaluated; the per-sample contribution of a group is
+    value-after-join minus value-before. ALL coalition rows, plus `xs`
+    itself as the last row, are built first and evaluated in EXACTLY
+    ONE `f` call.
+
+    Returns {"phi": ndarray(G), "se": ndarray(G), "ci95": ndarray(G,2)
+    = [phi - CI_Z*se, phi + CI_Z*se], "fx": float, "baseline": float,
+    "additivity_error": float} — phi/se are means/standard errors over
+    the n_perm * len(background) samples; baseline is the mean of f
+    over the background rows (the first row of every permutation
+    block, reused — no extra call); additivity_error =
+    |Σphi − (fx − baseline)| (§6.2: below ADDITIVITY_TOL or exit 1).
+
+    Refusals (never a guess): groups that do not partition
+    range(len(xs)) exactly or a background that is not 2-D of the same
+    width raise XaiDataError; n_perm < 1 raises ValueError.
+    """
+    xs = np.asarray(xs, dtype=np.float64)
+    if xs.ndim != 1:
+        raise XaiDataError(
+            "grouped_shapley: check 'xs 1-D' failed — ndim=%d"
+            % xs.ndim)
+    d = int(xs.size)
+    groups = [np.asarray(g, dtype=np.intp).reshape(-1) for g in groups]
+    G = len(groups)
+    all_idx = np.concatenate(groups) if G else np.empty(0, dtype=np.intp)
+    if not np.array_equal(np.sort(all_idx), np.arange(d)):
+        raise XaiDataError(
+            "grouped_shapley: check 'groups partition the features' "
+            "failed — groups must partition range(%d) exactly, got %s"
+            % (d, sorted(all_idx.tolist())))
+    background = np.asarray(background, dtype=np.float64)
+    if background.ndim != 2:
+        raise XaiDataError(
+            "grouped_shapley: check 'background 2-D' failed — ndim=%d"
+            % background.ndim)
+    if background.shape[1] != d:
+        raise XaiDataError(
+            "grouped_shapley: check 'background width' failed — "
+            "%d != len(xs)=%d" % (background.shape[1], d))
+    if background.shape[0] < 1:
+        raise XaiDataError(
+            "grouped_shapley: check 'background rows' failed — empty "
+            "background")
+    if n_perm < 1:
+        raise ValueError(
+            "grouped_shapley: n_perm must be >= 1, got %r" % (n_perm,))
+
+    B = int(background.shape[0])
+    rng = np.random.default_rng(seed)
+    perms = np.empty((n_perm, G), dtype=np.intp)
+    for i in range(n_perm):
+        perms[i] = rng.permutation(G)
+
+    # Coalition rows, fully vectorised: row (i, j, k) is background row
+    # j with exactly the groups perms[i, :k] joined (their features set
+    # to xs). k = 0 is the untouched background row (the baseline row
+    # of the block); k = G is the full coalition (== xs elementwise).
+    rows_i = np.arange(n_perm)
+    group_of = np.empty(d, dtype=np.intp)
+    for g, idx in enumerate(groups):
+        group_of[idx] = g
+    joined = np.zeros((n_perm, G + 1, G), dtype=bool)
+    for k in range(1, G + 1):
+        joined[:, k, :] = joined[:, k - 1, :]
+        joined[rows_i, k, perms[:, k - 1]] = True
+    from_xs = joined[:, :, group_of]          # (n_perm, G+1, d) mask
+    coalition = np.where(from_xs[:, None, :, :], xs,
+                         background[None, :, None, :])
+    matrix = np.empty((n_perm * B * (G + 1) + 1, d), dtype=np.float64)
+    matrix[:-1] = coalition.reshape(-1, d)
+    matrix[-1] = xs                           # xs itself, LAST row
+
+    vals = np.asarray(f(matrix), dtype=np.float64)
+    if vals.size != matrix.shape[0]:
+        raise XaiDataError(
+            "grouped_shapley: f returned %d value(s) for %d row(s)"
+            % (vals.size, matrix.shape[0]))
+    vals = vals.reshape(-1)
+
+    block = vals[:-1].reshape(n_perm, B, G + 1)
+    fx = float(vals[-1])
+    baseline = float(block[:, :, 0].mean())   # f over the background rows
+    contrib = block[:, :, 1:] - block[:, :, :-1]      # (n_perm, B, G)
+    # Reorder the permutation axis to group index: the contribution of
+    # group g in permutation i sits at position pos[i, g].
+    pos = np.empty((n_perm, G), dtype=np.intp)
+    pos[rows_i[:, None], perms] = np.arange(G)
+    per_group = np.take_along_axis(contrib, pos[:, None, :], axis=2)
+    samples = per_group.reshape(n_perm * B, G)
+    n_samples = n_perm * B
+    phi = samples.mean(axis=0)
+    if n_samples == 1:
+        se = np.zeros(G, dtype=np.float64)
+    else:
+        se = samples.std(axis=0, ddof=1) / np.sqrt(n_samples)
+    ci95 = np.column_stack((phi - CI_Z * se, phi + CI_Z * se))
+    return {
+        "phi": phi,
+        "se": se,
+        "ci95": ci95,
+        "fx": fx,
+        "baseline": baseline,
+        "additivity_error": float(abs(float(phi.sum()) - (fx - baseline))),
+    }
+
+
+def pick_background(rows, n=N_BG, seed=SEED_BG):
+    """§6.2 background: n reference rows drawn WITHOUT replacement from
+    the §6.0 adapter rows with the pinned seed.
+
+    XaiDataError when fewer than n rows exist (never a silent
+    smaller draw).
+    """
+    rows = np.asarray(rows)
+    if rows.ndim != 2:
+        raise XaiDataError(
+            "pick_background: check 'rows 2-D' failed — ndim=%d"
+            % rows.ndim)
+    if rows.shape[0] < n:
+        raise XaiDataError(
+            "pick_background: check 'enough rows' failed — %d rows < "
+            "n=%d" % (rows.shape[0], n))
+    idx = np.random.default_rng(seed).choice(rows.shape[0], n,
+                                             replace=False)
+    return rows[idx]
+
+
+def order_unresolved(phi, ci95, names):
+    """§6.2 order marking: families sorted by phi descending (ties by
+    name ascending); each item lists the ADJACENT neighbours (previous
+    / next in that order) whose CI overlaps its own — overlap =
+    lo1 <= hi2 and lo2 <= hi1. This states only that the sampling
+    cannot resolve the ORDER at 95%%, not that the contributions are
+    equal. Every emitted float passes through finite_or_none (§9
+    review focus 1)."""
+    items = sorted(
+        ((float(phi[i]), str(names[i]),
+          float(ci95[i][0]), float(ci95[i][1]))
+         for i in range(len(names))),
+        key=lambda t: (-t[0], t[1]))
+    out = []
+    for k, (p, name, lo, hi) in enumerate(items):
+        with_ = []
+        if k > 0:
+            prev = items[k - 1]
+            if lo <= prev[3] and prev[2] <= hi:
+                with_.append(prev[1])
+        if k + 1 < len(items):
+            nxt = items[k + 1]
+            if lo <= nxt[3] and nxt[2] <= hi:
+                with_.append(nxt[1])
+        out.append({
+            "family": name,
+            "phi": finite_or_none(p),
+            "ci95": [finite_or_none(lo), finite_or_none(hi)],
+            "order_unresolved_with": with_,
+        })
+    return out

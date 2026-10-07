@@ -248,6 +248,14 @@ Pinned definitions:
   with the batched `score_matrix`. `--per-detector` swaps `f` for one
   detector's percentile at a time. multimodz is not part of `f` (it is
   the separate OR-gate alarm, explained exactly by the live block).
+- **Batch vs live (measured 2026-10-07, Task 5 review):** `f` is the
+  BATCHED `score_matrix` fused score. Scoring a row inside a batch vs
+  alone can move a detector percentile by ±1 ECDF step (1/n_fit =
+  2.2e-4; LOF up to 4 steps) for ~23% of rows — BLAS rounding crossing
+  a step boundary. So `f(x)` may differ from the live recorded `fused`
+  by a few 1e-4 (far below the ~±0.007 CIs). Outputs therefore report
+  BOTH `fx` (the attribution function) and the recorded `fused`, and
+  their difference; the explanation is of `f`, as stated.
 - **Unit:** fused-score points (dimensionless, range [0, 1]); `phi`
   values are in the same unit and sum to `f(x) − baseline`.
 - **Reference set:** the adapter rows of §6.0 (the detector's own
