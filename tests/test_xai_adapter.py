@@ -22,36 +22,19 @@ import numpy as np
 from nids.cli import MODELS
 from nids.explain import FAMILIES, XaiDataError, family_index, training_rows
 from nids.features import clip_scale
-from nids.scoring import D28Scorer
+from tests.xai_fixtures import contract_features, real_scorer
 
-# The scorer's exact 59-feature contract order (models/feature_contract.json).
-CONTRACT_59 = [
-    "flow_duration", "flow_byts_s", "flow_pkts_s", "fwd_pkts_s",
-    "bwd_pkts_s", "tot_fwd_pkts", "tot_bwd_pkts", "totlen_fwd_pkts",
-    "totlen_bwd_pkts", "fwd_pkt_len_max", "fwd_pkt_len_min",
-    "fwd_pkt_len_mean", "fwd_pkt_len_std", "bwd_pkt_len_max",
-    "bwd_pkt_len_min", "bwd_pkt_len_mean", "bwd_pkt_len_std",
-    "pkt_len_max", "pkt_len_min", "pkt_len_mean", "pkt_len_std",
-    "pkt_len_var", "fwd_header_len", "bwd_header_len", "fwd_act_data_pkts",
-    "flow_iat_mean", "flow_iat_max", "flow_iat_min", "flow_iat_std",
-    "fwd_iat_tot", "fwd_iat_max", "fwd_iat_min", "fwd_iat_mean",
-    "fwd_iat_std", "bwd_iat_tot", "bwd_iat_max", "bwd_iat_min",
-    "bwd_iat_mean", "bwd_iat_std", "fwd_psh_flags", "bwd_psh_flags",
-    "fwd_urg_flags", "fin_flag_cnt", "syn_flag_cnt", "rst_flag_cnt",
-    "psh_flag_cnt", "ack_flag_cnt", "urg_flag_cnt", "down_up_ratio",
-    "pkt_size_avg", "init_fwd_win_byts", "init_bwd_win_byts",
-    "active_mean", "fwd_byts_b_avg", "fwd_pkts_b_avg", "bwd_byts_b_avg",
-    "bwd_pkts_b_avg", "fwd_blk_rate_avg", "bwd_blk_rate_avg",
-]
+# The scorer's exact 59-feature contract order — read from
+# models/feature_contract.json, never a hand-copied list.
+CONTRACT_59 = contract_features()
 
 
 class TestScorerFitXsAndFamilies(unittest.TestCase):
-    """Against the real promoted scorer (loaded ONCE, ~30 s)."""
+    """Against the real promoted scorer (shared fixture, loaded once)."""
 
     @classmethod
     def setUpClass(cls):
-        cls.s = D28Scorer(models_dir=MODELS)
-        cls.s.load()
+        cls.s = real_scorer()          # shared, loaded once per process
 
     def test_fit_Xs_is_exact_payload_fit_matrix(self):
         with open(MODELS / "live_trial.pkl", "rb") as fh:
