@@ -191,6 +191,23 @@ Provenance
 #                (explicit -i keeps the report byte-identical — the
 #                same law as `triage`/`alert_sink`/`incident_gate`).
 #                Contract: PRODUCT_CONTRACTS.md section 8.3;
+#           (22) XAI --explain (2026-10-07): an optional live
+#                explainer (nids.explain.LiveExplainer, built from the
+#                frozen scorer when explain=True) adds an `explanation`
+#                block to ATTACK decisions only — computed in
+#                handle_flow AFTER score_row from the same x and score
+#                dict, so no detection field can move; any explainer
+#                failure degrades to {"method": "native-v1",
+#                "error": <type>} and the decision is still written
+#                (never lost to XAI). The aggregator rolls non-error
+#                blocks into the incident `explanation` (nids.
+#                aggregation). The report gains an `explain` block
+#                {enabled, explained, errors, latency_ms{p50,p95}}
+#                ONLY when enabled (the same law as
+#                `triage`/`alert_sink`/`incident_gate`); explain=False
+#                keeps every output byte-identical (spec
+#                docs/superpowers/specs/2026-10-07-xai-design.md §5,
+#                §9 criteria 1-2);
 """
 import array
 import json
@@ -209,6 +226,7 @@ import numpy as np
 from .aggregation import AlertAggregator
 from .correlation import CorrelationChannel
 from .alerts import canon
+from .explain import LiveExplainer
 from .features import build_vector
 
 TRIGGER_POOL = 50     # D7 (audit signal only — never executed)
@@ -494,7 +512,7 @@ class Pipeline:
 
     def __init__(self, mode, scorer, out_dir, teacher=None,
                  record_features=False, known_resolvers=None,
-                 triage=None, syslog=None, gate=None):
+                 triage=None, syslog=None, gate=None, explain=False):
         self.mode = mode
         self.scorer = scorer
         self.teacher = teacher if teacher is not None else _DegradedTeacher()
@@ -526,6 +544,17 @@ class Pipeline:
         # the gate's counters and gate.jsonl appends are serialized
         # here, exactly like triage (capture AND sweeper threads)
         self._gate_lock = threading.Lock()
+        # XAI (delta 22): the live explainer is built from the frozen
+        # scorer ONCE when explain=True; None = disabled: no decision
+        # ever gains an `explanation` key and the report carries no
+        # `explain` key (byte-identical outputs; the same law as
+        # `triage`/`alert_sink`/`incident_gate`). Bounded aggregates:
+        # the per-attack explain latency (8 B/attack, like scoring)
+        # and two counters — all mutated under self._lock.
+        self.explainer = LiveExplainer(scorer) if explain else None
+        self._explain_latencies = array.array("d")
+        self._n_explained = 0
+        self._n_explain_errors = 0
         # A2 (delta 14): periodic checkpoint of the bounded aggregates —
         # a DIFFERENT file; the final report above keeps its contract
         # (its presence still means the run finished cleanly)
@@ -638,6 +667,28 @@ class Pipeline:
             "reason": _decide_reason(s) if not degraded else "degraded_escalation",
             "scoring_latency_ms": s["scoring_latency_ms"],
         })
+        # XAI (delta 22): attack decisions ONLY — the explanation is
+        # computed from the same x/s AFTER scoring, so it can never
+        # change a detection field (scoring latency is measured inside
+        # score_row and stays untouched). The explainer never raises
+        # into handle_flow: any failure yields the error block and the
+        # decision is still written (never lost to XAI, spec §5.5).
+        # Normal/uncertain/error decisions never get the key.
+        if self.explainer is not None and rec["verdict"] == "attack":
+            t = time.perf_counter()
+            try:
+                e = self.explainer.explain(x, s)
+                with self._lock:
+                    self._n_explained += 1
+            except Exception as err:
+                e = {"method": "native-v1",
+                     "error": type(err).__name__}
+                with self._lock:
+                    self._n_explain_errors += 1
+            with self._lock:
+                self._explain_latencies.append(
+                    (time.perf_counter() - t) * 1000.0)
+            rec["explanation"] = e
         if self.record_features:
             rec["x_raw"] = [_num(v) for v in x]
         with self._lock:
@@ -1080,6 +1131,23 @@ class Pipeline:
         # `incident_gate` block exists ONLY when the gate is enabled.
         if self.gate is not None:
             report["incident_gate"] = self.gate.summary()
+        # XAI (delta 22): same law — the `explain` block exists ONLY
+        # when the explainer is enabled. p50/p95 over the copied
+        # latency array (None when no attack was explained); explained
+        # counts successes, errors the error blocks (spec §5.4/§5.5).
+        if self.explainer is not None:
+            lat = np.array(self._explain_latencies, dtype=np.float64)
+            report["explain"] = {
+                "enabled": True,
+                "explained": self._n_explained,
+                "errors": self._n_explain_errors,
+                "latency_ms": {
+                    "p50": round(float(np.percentile(lat, 50)), 4)
+                    if len(lat) else None,
+                    "p95": round(float(np.percentile(lat, 95)), 4)
+                    if len(lat) else None,
+                },
+            }
         return report
 
 
@@ -1109,7 +1177,7 @@ class CheckpointThread(threading.Thread):
 
 
 def run_replay(pcaps, out_dir, scorer, teacher=None, known_resolvers=None,
-               triage=None, syslog=None, gate=None):
+               triage=None, syslog=None, gate=None, explain=False):
     """Replay assembly (v13 run_replay; scorer/teacher injected). B3
     (delta 15): known_resolvers feeds the correlation channel's DNS
     detector (None = disabled). B4 (delta 16): triage (a TriageRules
@@ -1119,11 +1187,14 @@ def run_replay(pcaps, out_dir, scorer, teacher=None, known_resolvers=None,
     None keeps every output byte-identical. D37/D38 (delta 20): gate
     (an IncidentGate or None) picks which attack decisions become
     incidents; None keeps every output byte-identical and creates no
-    gate.jsonl."""
+    gate.jsonl. XAI (delta 22): explain=True attaches the live
+    explainer — attack decisions gain an `explanation` block and the
+    report an `explain` block; False (default) keeps every output
+    byte-identical."""
     from .capture import run_replay_pcaps
     p = Pipeline("replay", scorer, out_dir, teacher=teacher,
                  known_resolvers=known_resolvers, triage=triage,
-                 syslog=syslog, gate=gate)
+                 syslog=syslog, gate=gate, explain=explain)
     if p.teacher.degraded:
         p.sink({"type": "teacher_warning", "warning": p.teacher.warning})
     p.worker = AuditWorker(p.sink, p.out_dir)
@@ -1150,7 +1221,8 @@ def run_live_mode(iface, pcap_stream, out_dir, scorer, eve_path,
                   teacher=None, record_features=False,
                   capture_file=None, capture_err_log=None,
                   stop_event=None, checkpoint_s=60, known_resolvers=None,
-                  triage=None, syslog=None, gate=None, iface_meta=None):
+                  triage=None, syslog=None, gate=None, iface_meta=None,
+                  explain=False):
     """Live assembly (v13 run_live_mode; scorer/paths injected). F3:
     capture_file selects the no-drop file-tail producer instead of the
     dumpcap stdout pipe. stop_event (SIGTERM-race fix): when the caller
@@ -1175,12 +1247,15 @@ def run_live_mode(iface, pcap_stream, out_dir, scorer, eve_path,
     at run start and, under auto with follow_s > 0, runs the debounced
     default-route follow watcher whose confirmed switch stops the run
     cleanly and lands in the report's `capture` block (switched_to);
-    None keeps every existing caller byte-identical."""
+    None keeps every existing caller byte-identical. XAI (delta 22):
+    explain=True attaches the live explainer — attack decisions gain
+    an `explanation` block and the report an `explain` block; False
+    (default) keeps every output byte-identical."""
     from .capture import run_live
     p = Pipeline("live", scorer, out_dir, teacher=teacher,
                  record_features=record_features,
                  known_resolvers=known_resolvers, triage=triage,
-                 syslog=syslog, gate=gate)
+                 syslog=syslog, gate=gate, explain=explain)
     if p.teacher.degraded:
         p.sink({"type": "teacher_warning", "warning": p.teacher.warning})
         print(f"WARNING: {p.teacher.warning}")

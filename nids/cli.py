@@ -172,19 +172,30 @@ Provenance
 #               ones. Invalid arguments exit 2 before any reading;
 #               nothing is ever written under --runs (spec
 #               docs/superpowers/specs/2026-09-19-temporal-correlation-
-#               design.md, corroboration amendment section).
+#               design.md, corroboration amendment section);
+#           (20) XAI --explain (2026-10-07): replay/live gain
+#               --explain (store_true — nothing to validate) — passed
+#               through to run_replay/run_live_mode; the runtime adds
+#               an exact live explanation block to ATTACK decisions,
+#               the aggregator rolls those into the incident
+#               `explanation`, and live_report.json gains an `explain`
+#               block, ONLY when the flag is given (omitted = every
+#               output stays byte-identical; spec
+#               docs/superpowers/specs/2026-10-07-xai-design.md §5).
 
 Usage:
   python3 -m nids.cli replay PCAP [PCAP...] [--eve PATH] [--out DIR]
                         [--known-resolvers IP[,IP...]] [--triage FILE]
                         [--syslog PATH] [--gate-mm-floor X]
                         [--gate-mcast] [--gate-mode {shadow,enforce}]
+                        [--explain]
   python3 -m nids.cli live -i IFACE|auto [--pcap-stream FIFO]
                         [--eve PATH] [--out DIR] [--record-features]
                         [--checkpoint-s S] [--iface-follow-s S]
                         [--known-resolvers IP[,IP...]] [--triage FILE]
                         [--syslog PATH] [--gate-mm-floor X]
                         [--gate-mcast] [--gate-mode {shadow,enforce}]
+                        [--explain]
   python3 -m nids.cli status  [--out DIR]
   python3 -m nids.cli doctor  [--out DIR] [--eve PATH]
   python3 -m nids.cli verify
@@ -359,7 +370,11 @@ def cmd_replay(args):
     out_dir = args.out or str(allocate_run_dir(DEFAULT_OUT, "replay"))
     run_replay(args.pcaps, out_dir, _scorer(), teacher=teacher,
                known_resolvers=resolvers, triage=triage, syslog=syslog,
-               gate=gate)
+               gate=gate,
+               # getattr: argparse store_true defaults to False; the
+               # fallback keeps Namespace callers predating --explain
+               # working (same law as --iface-follow-s)
+               explain=getattr(args, "explain", False))
     return 0   # report is on disk; a truthy return here would exit(1)
 
 
@@ -450,6 +465,7 @@ def cmd_live(args):
                            checkpoint_s=args.checkpoint_s,
                            known_resolvers=resolvers, triage=triage,
                            syslog=syslog, gate=gate,
+                           explain=getattr(args, "explain", False),
                            iface_meta={"iface": iface,
                                        "mode": "auto" if iface_auto
                                        else "explicit",
@@ -1232,6 +1248,10 @@ def main(argv=None):
                          "enforce (matched decisions are withheld "
                          "from the aggregator); given without any "
                          "rule flag it refuses to start")
+    rp.add_argument("--explain", action="store_true",
+                    help="XAI (spec 2026-10-07): add an exact live "
+                         "explanation block to attack decisions and "
+                         "incidents (off = byte-identical outputs)")
 
     lv = sub.add_parser("live", help="live mode on an interface")
     lv.add_argument(
@@ -1295,6 +1315,10 @@ def main(argv=None):
                          "enforce (matched decisions are withheld "
                          "from the aggregator); given without any "
                          "rule flag it refuses to start")
+    lv.add_argument("--explain", action="store_true",
+                    help="XAI (spec 2026-10-07): add an exact live "
+                         "explanation block to attack decisions and "
+                         "incidents (off = byte-identical outputs)")
 
     st = sub.add_parser("status", help="last run summary")
     st.add_argument("--out", default=str(DEFAULT_OUT))
