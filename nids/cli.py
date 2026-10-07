@@ -198,7 +198,29 @@ Provenance
 #               key/incident; missing x_raw; wrong x_raw length) exit 2
 #               BEFORE the scorer load; an additivity failure prints
 #               the report and exits 1; nothing is ever written under
-#               --run (spec §6).
+#               --run (spec §6);
+#           (22) XAI explain --global (2026-10-07): `explain` gains
+#               `--runs ROOT --global [--sample N] [--by
+#               service|reason]` — a seeded reservoir sample
+#               (Algorithm R, SEED_GLOBAL, constant memory) of the
+#               corr-sim run universe's attack decisions WITH a usable
+#               x_raw (59 features; per run the FIRST emission per key
+#               wins), each explained by nids.xai.explain_decision and
+#               the exact LiveExplainer multimodz top-1, grouped per
+#               service (dst_ip:dst_port/proto) or reason: count,
+#               pooled family phi ± 95% CI (xai.pooled_families — the
+#               incident aggregation law, now shared from nids.xai),
+#               the exact multimodz top-1 tally and the faithful
+#               fraction; the top 15 groups by count (ties by name).
+#               Refusals (exit 2, "nids: explain: " on stderr, BEFORE
+#               the scorer load): --global requires --runs and forbids
+#               --run/--key/--incident/--per-detector; --runs requires
+#               --global; --sample < 1; --runs not a directory; an
+#               empty READABLE universe (.gz-only runs are listed as
+#               skipped and never read — the sims' law). Exit 0
+#               success, 1 additivity failure (report printed first),
+#               2 refusal; read-only, nothing is ever written under
+#               --runs (spec §6.5).
 
 Usage:
   python3 -m nids.cli replay PCAP [PCAP...] [--eve PATH] [--out DIR]
@@ -233,6 +255,8 @@ Usage:
                         [--json]
   python3 -m nids.cli explain --run DIR (--key KEY | --incident INC-ID)
                         [--per-detector] [--json]
+  python3 -m nids.cli explain --runs ROOT --global [--sample N]
+                        [--by service|reason] [--json]
 """
 import argparse
 import contextlib
@@ -1257,47 +1281,15 @@ def _scan_incident(run_dir, incident_id):
 
 def _explain_families_agg(fam_lists):
     """Per-family aggregation over the per-decision order_unresolved
-    lists (incident mode): phi = mean, se = sqrt(Σse_i²)/n (independent
-    per-decision samples), ci95 = phi ± CI_Z*se, then order_unresolved.
-    A family with a null (non-finite) input aggregates to nulls sorted
-    last — never raises, never invents a number."""
-    from .explain import FAMILIES
-    from .xai import CI_Z, order_unresolved
-    names = list(FAMILIES)
-    n = len(fam_lists)
-    phi = []
-    se = []
-    ok = []
-    for nm in names:
-        ps, ss, good = [], [], True
-        for fams in fam_lists:
-            item = next((it for it in fams if it["family"] == nm), None)
-            p = (item or {}).get("phi")
-            lo, hi = (item or {}).get("ci95", (None, None))
-            if p is None or lo is None or hi is None:
-                good = False
-                break
-            ps.append(p)
-            ss.append(((hi - lo) / (2.0 * CI_Z)) ** 2)
-        if good:
-            m = sum(ps) / len(ps)
-            phi.append(m)
-            se.append(math.sqrt(sum(ss)) / n)
-            ok.append(True)
-        else:
-            phi.append(None)
-            se.append(None)
-            ok.append(False)
-    idx = [i for i in range(len(names)) if ok[i]]
-    agg = order_unresolved([phi[i] for i in idx],
-                           [[phi[i] - CI_Z * se[i], phi[i] + CI_Z * se[i]]
-                            for i in idx],
-                           [names[i] for i in idx]) if idx else []
-    agg.extend({"family": nm, "phi": None, "ci95": [None, None],
-                "order_unresolved_with": []}
-               for nm in sorted(names[i] for i in range(len(names))
-                                if not ok[i]))
-    return agg
+    lists (incident mode AND the --global report): phi = mean, se =
+    sqrt(Σse_i²)/n (independent per-decision samples), ci95 =
+    phi ± CI_Z*se, then order_unresolved. A family with a null
+    (non-finite) input aggregates to nulls sorted last — never raises,
+    never invents a number. Task 7: implemented ONCE as
+    nids.xai.pooled_families (nids.xai must not import the CLI); this
+    delegate keeps the Task 6 call sites unchanged."""
+    from .xai import pooled_families
+    return pooled_families(fam_lists)
 
 
 def _explain_incident_report(incident_id, recorded, results,
@@ -1413,6 +1405,101 @@ def _explain_exit_code(additivity_error, what):
     return 1
 
 
+def _print_explain_global(rep, skipped_gz):
+    """The --global text report: the NOTE line, the one-line summary
+    (sampled/eligible/skipped/faithful %), per group its n= header,
+    the pooled family lines and the exact multimodz top-1 tally, then
+    the .gz-only runs the universe skipped (when any)."""
+    print(rep["note"])
+    ff = rep["faithful_fraction"]
+    print("global attribution — by %s: %d sampled of %d eligible attack"
+          " decisions (skipped %d without usable x_raw); faithful %s%%"
+          % (rep["by"], rep["sampled"], rep["eligible"],
+             rep["skipped_bad_x_raw"],
+             "null" if ff is None else "%.1f" % (100.0 * ff)))
+    for g in rep["groups"]:
+        print("%s  n=%d" % (g["group"], g["count"]))
+        _print_family_lines(g["families"])
+        print("  multimodz top-1: %s" % ", ".join(
+            "%s (%d)" % (f, c) for f, c in g["multimodz_top1"]))
+    if skipped_gz:
+        print("gz-only runs skipped: %s" % ", ".join(skipped_gz))
+
+
+def _explain_global(args):
+    """XAI (delta 22, spec §6.5): the `--global` report over a runs
+    root — a seeded reservoir sample of the universe's attack
+    decisions with a usable x_raw, explained per group by
+    nids.xai.global_report. Refusal law first, ALL before the scorer
+    load (exit 2, "nids: explain: " on stderr): --global requires
+    --runs and forbids the single-mode flags; --runs requires
+    --global; --sample >= 1; --runs an existing directory; a non-empty
+    READABLE universe (the sims' _corr_sim_run_dirs law — .gz-only
+    runs are listed as skipped and never read, exactly like
+    corr-sim/gate-sim). Nothing is ever written under --runs."""
+    from .explain import XaiDataError, training_rows
+    from .xai import ADDITIVITY_TOL, GLOBAL_SAMPLE, global_report
+    if not getattr(args, "global_", False):
+        print("nids: explain: --runs requires --global", file=sys.stderr)
+        return 2
+    if not getattr(args, "runs", None):
+        print("nids: explain: --global requires --runs ROOT",
+              file=sys.stderr)
+        return 2
+    forbidden = [flag for flag, given in (
+        ("--run", args.run), ("--key", args.key),
+        ("--incident", args.incident),
+        ("--per-detector", args.per_detector)) if given]
+    if forbidden:
+        print("nids: explain: --global forbids %s"
+              % ", ".join(forbidden), file=sys.stderr)
+        return 2
+    sample = getattr(args, "sample", GLOBAL_SAMPLE)
+    if sample < 1:
+        print("nids: explain: --sample must be >= 1, got %s" % sample,
+              file=sys.stderr)
+        return 2
+    root = Path(args.runs)
+    if not root.is_dir():
+        print("nids: explain: --runs is not a directory: %s" % root,
+              file=sys.stderr)
+        return 2
+    readable = []
+    skipped_gz = []
+    for run_dir in _corr_sim_run_dirs(root):
+        if (run_dir / "decisions.jsonl").is_file():
+            readable.append(run_dir)
+        elif (run_dir / "decisions.jsonl.gz").is_file():
+            skipped_gz.append(run_dir.name or str(run_dir))
+    if not readable:
+        print("nids: explain: no runs with decisions.jsonl under %s"
+              % root, file=sys.stderr)
+        return 2
+    # _scorer() prints a load-info line with wall-clock timings; it goes
+    # to STDERR here so --json stdout is pure JSON and the report is
+    # byte-reproducible (the same law as single mode)
+    with contextlib.redirect_stdout(sys.stderr):
+        scorer = _scorer()
+    try:
+        training_rows(scorer)
+    except XaiDataError as e:
+        print("nids: explain: %s" % e, file=sys.stderr)
+        return 2
+    rep = global_report(scorer, readable, sample=sample,
+                        by=getattr(args, "by", "service"))
+    if args.json:
+        print(json.dumps(rep, indent=2, allow_nan=False))
+    else:
+        _print_explain_global(rep, skipped_gz)
+    err = rep["additivity_max"]
+    if err is not None and err > ADDITIVITY_TOL:
+        print("nids: explain: additivity check failed for the global"
+              " report: |Σphi − (fx − baseline)| = %s > %s"
+              % (_x6g(err), _x6g(ADDITIVITY_TOL)), file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_explain(args):
     # XAI (delta 21): OFFLINE READ-ONLY drill-down over ONE recorded
     # run — grouped-Shapley attribution for one decision or an
@@ -1422,6 +1509,11 @@ def cmd_explain(args):
     from .explain import FAMILIES, XaiDataError, training_rows
     from .xai import INC_MAX, explain_decision, find_decisions
     expected_len = sum(len(m) for m in FAMILIES.values())
+    # delta 22: the --global branch (its own refusal law, exit 2,
+    # before the scorer load). Any --global/--runs presence routes
+    # here; the single-mode law below is unchanged.
+    if getattr(args, "global_", False) or getattr(args, "runs", None):
+        return _explain_global(args)
     # (1) argument combination: --run required, exactly one of
     # --key/--incident
     has_key = args.key is not None
@@ -1515,6 +1607,7 @@ def cmd_explain(args):
 
 
 def main(argv=None):
+    from .xai import GLOBAL_SAMPLE
     ap = argparse.ArgumentParser(
         prog="nids", description="V1.9 product CLI (D28 weighted fusion)")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1798,6 +1891,25 @@ def main(argv=None):
     ex.add_argument("--per-detector", action="store_true",
                     help="also attribute each core detector's own "
                          "percentile (lof, gmm_5, gmm_10, gmm_50)")
+    ex.add_argument("--runs", default=None,
+                    help="XAI --global: runs root scanned with the "
+                         "corr-sim universe law (immediate run-* "
+                         "children, any other immediate directory "
+                         "holding decisions.jsonl, the root itself; "
+                         ".gz-only runs are listed as skipped)")
+    ex.add_argument("--global", action="store_true", dest="global_",
+                    default=False,
+                    help="XAI: global grouped report — reservoir-sample "
+                         "attack decisions with a usable x_raw across "
+                         "--runs (pinned seed) and report per-group "
+                         "family attribution")
+    ex.add_argument("--sample", type=int, default=GLOBAL_SAMPLE,
+                    help="XAI --global sample size (default %d)"
+                         % GLOBAL_SAMPLE)
+    ex.add_argument("--by", choices=("service", "reason"),
+                    default="service",
+                    help="XAI --global grouping key (default service = "
+                         "dst_ip:dst_port/proto)")
     ex.add_argument("--json", action="store_true",
                     help="print the report as a JSON object instead "
                          "of text")

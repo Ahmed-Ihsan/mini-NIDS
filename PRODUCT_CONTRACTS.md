@@ -807,3 +807,95 @@ idle link (the service ran on `wlp0s20f3` while the traffic moved to
   no-op; logs via `logger -t suricata-iface`.
 - **Pre-flight:** `python3 -m nids.cli iface` prints the resolved
   interface (exit 1 with a message when none resolves).
+
+### 8.4 Explainable detections (XAI, V1.10)
+
+Opt-in explanations over the FROZEN detector (`nids/explain.py` live,
+`nids/xai.py` offline; spec:
+`docs/superpowers/specs/2026-10-07-xai-design.md` §5–§7). Nothing here
+changes a score, a percentile, a verdict, a route, a threshold or a
+model; every emitted JSON number is finite (non-finite serializes as
+`null`); no scikit-learn private attribute is ever read.
+
+- **`--explain` (replay/live, OFF by default):** with the flag, every
+  ATTACK decision gains an exact `"explanation"` block (spec §5.2):
+  `method` `"native-v1"`, `drivers` (the five detector percentiles,
+  4 dp), `fused_terms` (the four weighted core terms — they sum to
+  `fused`), `multimodz` (`alarm`, `cluster`, top-3 features by |z|
+  with the RAW `value`, the cluster's `normal` and
+  `cluster_constant`), `ood_features` (first 5 out-of-range),
+  `feature_attribution` `"offline"` (pointer to `nids.cli explain`)
+  and a one-sentence deterministic `summary`. Without the flag every
+  output — `decisions.jsonl`, `incidents.jsonl`, `live_report.json`
+  (minus `generated`) — is byte-identical to pre-XAI. The explainer
+  never raises into `handle_flow`: any failure writes
+  `{"method": "native-v1", "error": "<Type>"}` and the decision is
+  kept, counted in the report block.
+- **Incident roll-up (spec §5.3):** the aggregator keeps bounded
+  counters per open incident over explained decisions (multimodz
+  top-1 names, ≤ 16 distinct then `"_other"`; ood names; max driver
+  percentiles) and closes with `"explanation"`: `explained`,
+  `multimodz_top` / `ood_top` (≤ 3 entries each), `drivers_max`,
+  `summary`. HARD CAP: `len(json.dumps(e).encode("utf-8")) <= 600`
+  bytes (the syslog sink forwards the whole incident record).
+  Truncation order, until it fits: drop `ood_top` entries from the
+  tail → drop `multimodz_top` entries from the tail → cut `summary`
+  on a UTF-8 character boundary with a trailing `"…"` → drop
+  `drivers_max` entries from the tail → cut `summary` again (adversarial
+  feature names can sit inside the summary itself); `"truncated": true`
+  whenever any step ran (its own bytes count toward the cap). The
+  result is always valid JSON within the cap. An incident with no explained decision carries
+  no `explanation` key.
+- **`live_report.json`:** gains `"explain": {"enabled": true,
+  "explained": N, "errors": N, "latency_ms": {"p50", "p95"}}` ONLY
+  when the flag is given (latency measured around the explainer call
+  only; scoring latency unchanged).
+- **`nids.cli explain` (offline, READ-ONLY; spec §6):** grouped
+  permutation Shapley over the 7 pinned feature families;
+  attribution function = the D28 fused score computed with the
+  BATCHED `score_matrix` over the detector's OWN training rows (the
+  `fit_Xs` adapter); `N_PERM = 256` seeded permutations × 16
+  background rows; per family `phi ± 1.96·SE` with adjacent
+  `order unresolved` marking; an additivity check
+  (`|Σphi − (fx − baseline)| < 1e-9`); a nearest-normal description
+  of the top family (descriptive, never attribution); a faithfulness
+  sanity check (never changes a verdict or an exit path).
+  - **What the numbers mean (stated in every output):** each family
+    value `phi` is that family's Shapley share of ONE pinned
+    attribution function — the change in that function's output from
+    its baseline to this flow. It describes how the frozen model's
+    score responds to the flow's features; it does not prove the true
+    cause of an attack, and it says nothing about features the model
+    never sees.
+  - **Batch vs live:** `f` is the batched `score_matrix` fused score;
+    BLAS row-position rounding can move an ECDF percentile by a step,
+    so outputs report BOTH the batch attribution value `fx` and the
+    RECORDED live `fused`, and their difference; the explanation is
+    of `fx`, as stated.
+  - **Single mode:** `explain --run DIR (--key KEY | --incident
+    INC-ID) [--per-detector] [--json]` — one decision, or an
+    incident's first 20 decision keys with pooled family values
+    (mean phi, se = sqrt(Σse²)/n). `.gz`-archived runs are read
+    transparently; duplicate keys resolve to the FIRST emission.
+  - **Global mode (spec §6.5):** `explain --runs ROOT --global
+    [--sample N] [--by service|reason] [--json]` — reservoir-samples
+    N (default 200) attack decisions WITH a usable `x_raw`
+    (59 features) across the corr-sim run universe (same
+    universe/dedup law as the sims: immediate `run-*` children, any
+    other immediate directory holding `decisions.jsonl`, the root
+    itself; `.gz`-ONLY runs are listed as skipped and never read),
+    pinned seed; reports the top 15 groups by count (`service` =
+    `dst_ip:dst_port/proto`, or `reason`): count, pooled family
+    `phi ± CI95`, an exact multimodz top-1 tally and the faithful
+    fraction.
+  - **Refusals (exit 2, BEFORE the scorer load / any heavy work):**
+    unknown key/incident; missing or wrong-length `x_raw` ("run was
+    not recorded with --record-features" / "58 != 59"); `--key` and
+    `--incident` together or neither in single mode; `--global`
+    without `--runs` (or with `--run`/`--key`/`--incident`/
+    `--per-detector`); `--runs` without `--global`; `--sample` < 1;
+    `--runs` not an existing directory; an empty readable universe.
+  - **Exit codes:** 0 success; 1 additivity failure (the report is
+    printed first); 2 refusal.
+  - **Read-only:** nothing is ever written under `--run`/`--runs`;
+    all seeds pinned — identical input gives byte-identical output.

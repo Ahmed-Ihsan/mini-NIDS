@@ -35,17 +35,33 @@ Provenance
 #           grouped phi ± CI per family, additivity, description,
 #           faithfulness, optional per-detector views, the §6.2
 #           "what the numbers mean" note). Same seeds + input ->
-#           identical output; no timestamps, no unordered sets. The
-#           --global report (§6.5) is a later task. Imports limited to
+#           identical output; no timestamps, no unordered sets.
+#           Task 7 (2026-10-07, spec §6.5): global_report — the
+#           `explain --global` report over an ALREADY-RESOLVED run-dir
+#           list (the CLI computes the corr-sim universe; this module
+#           must not import the CLI): reservoir sampling (Algorithm R,
+#           random.Random(SEED_GLOBAL), constant memory) over the
+#           eligible stream (attack verdict, x_raw a 59-feature list;
+#           per run the FIRST emission per key wins — spec A1), the
+#           reservoir explained in STREAM order with explain_decision
+#           plus the exact LiveExplainer multimodz top-1 (built once),
+#           grouped per service (dst_ip:dst_port/proto, missing parts
+#           '?') or reason, families pooled by pooled_families (mean
+#           phi, se = sqrt(Σse²)/n — the same law the CLI incident
+#           mode uses, now living here so both share ONE
+#           implementation), top groups by count (ties by name).
+#           Same seeds + input -> identical output. Imports limited to
 #           stdlib/numpy/nids.
 """
 import json
+import math
+import random
 from pathlib import Path
 
 import numpy as np
 
-from .explain import (FAMILIES, XaiDataError, family_index, finite_or_none,
-                      training_rows)
+from .explain import (FAMILIES, LiveExplainer, XaiDataError, family_index,
+                      finite_or_none, training_rows)
 from .features import clip_scale
 from .queue import _open_stream
 
@@ -56,7 +72,7 @@ N_PERM = 256            # family permutations per explanation
 SEED_BG = 1007          # background draw
 SEED_PERM = 2007        # permutation draws
 SEED_RAND_FAM = 3007    # faithfulness random-family draw (later task)
-SEED_GLOBAL = 4007      # --global reservoir sampling (later task)
+SEED_GLOBAL = 4007      # --global reservoir sampling (Task 7)
 NN = 5                  # nearest training rows for the description
 INC_MAX = 20            # incident mode: decisions explained
 GLOBAL_SAMPLE = 200     # --global default sample size
@@ -495,3 +511,195 @@ def explain_decision(scorer, rec, per_detector=False, n_perm=None):
         out["per_detector"] = per
     out["note"] = NOTE
     return out
+
+
+# --- Task 7 (spec §6.5): the `explain --global` report -------------------
+
+def pooled_families(fam_lists):
+    """Pooled per-family aggregation over per-decision order_unresolved
+    lists — the ONE shared law of incident mode and the --global
+    report (spec §6.5): phi = mean, se = sqrt(Σse_i²)/n over the
+    per-decision samples (independent), ci95 = phi ± CI_Z·se, then
+    order_unresolved. A family with a null (non-finite) input in ANY
+    decision aggregates to nulls sorted last — never raises, never
+    invents a number. (Moved here from the CLI in Task 7 so nids.xai
+    needs no import of nids.cli; the CLI delegates to this.)"""
+    names = list(FAMILIES)
+    n = len(fam_lists)
+    phi = []
+    se = []
+    ok = []
+    for nm in names:
+        ps, ss, good = [], [], True
+        for fams in fam_lists:
+            item = next((it for it in fams if it["family"] == nm), None)
+            p = (item or {}).get("phi")
+            lo, hi = (item or {}).get("ci95", (None, None))
+            if p is None or lo is None or hi is None:
+                good = False
+                break
+            ps.append(p)
+            ss.append(((hi - lo) / (2.0 * CI_Z)) ** 2)
+        if good:
+            phi.append(sum(ps) / len(ps))
+            se.append(math.sqrt(sum(ss)) / n)
+            ok.append(True)
+        else:
+            phi.append(None)
+            se.append(None)
+            ok.append(False)
+    idx = [i for i in range(len(names)) if ok[i]]
+    agg = order_unresolved([phi[i] for i in idx],
+                           [[phi[i] - CI_Z * se[i], phi[i] + CI_Z * se[i]]
+                            for i in idx],
+                           [names[i] for i in idx]) if idx else []
+    agg.extend({"family": nm, "phi": None, "ci95": [None, None],
+                "order_unresolved_with": []}
+               for nm in sorted(names[i] for i in range(len(names))
+                                if not ok[i]))
+    return agg
+
+
+def _global_group_key(rec, by):
+    """§6.5 group key: `service` = dst_ip:dst_port/proto (missing
+    parts '?'), `reason` = the decision's reason ('?' when absent).
+    `by` is validated by global_report."""
+    if by == "service":
+        attrs = rec.get("attrs") or {}
+        return "%s:%s/%s" % (attrs.get("dst_ip") or "?",
+                             attrs.get("dst_port") or "?",
+                             attrs.get("protocol") or "?")
+    return rec.get("reason") or "?"
+
+
+def global_report(scorer, run_dirs, sample=GLOBAL_SAMPLE, by="service",
+                  seed=SEED_GLOBAL, n_perm=None):
+    """The §6.5 `explain --global` report over a run universe.
+
+    `run_dirs` is the ALREADY-RESOLVED list of run directories (the
+    CLI computes the corr-sim universe with its own helper — this
+    module must not import the CLI); runs are streamed in the given
+    order via nids.queue._open_stream (the .gz-archived form is read
+    transparently).
+
+    Eligible = decision lines with verdict "attack" whose "x_raw" is a
+    list of the contract length (59); per run the FIRST emission per
+    key wins (spec A1, the same dedup law as the sims); attack lines
+    with a missing/None/wrong-length x_raw are counted in
+    "skipped_bad_x_raw" and never eligible. A reservoir sample of
+    `sample` eligible decisions is kept with Algorithm R
+    (`random.Random(seed)`, one draw per eligible item once the
+    reservoir is full — constant memory, only the sample is held),
+    then explained in STREAM order (kept items sorted by their stream
+    index) so the output is deterministic: explain_decision for the
+    grouped Shapley families and the exact LiveExplainer multimodz
+    top-1 feature (built once), one score_row per sampled decision.
+
+    Per group (service = dst_ip:dst_port/proto with missing parts '?',
+    or reason): count, pooled families (pooled_families — mean phi,
+    se = sqrt(Σse²)/n), the multimodz top-1 tally (≤ 5 [feature,
+    count] pairs, most common first, ties by name) and the group's
+    faithful fraction. The top GLOBAL_TOP_GROUPS groups by count
+    (ties by group name) are kept. Output floats pass through
+    finite_or_none; no timestamps, no unordered iteration in the
+    output. Same seeds + input -> an identical dict.
+
+    `by` outside {service, reason} and `sample` < 1 raise ValueError
+    (the CLI refuses both before any work)."""
+    if by not in ("service", "reason"):
+        raise ValueError(
+            "global_report: unknown by %r — expected 'service' or "
+            "'reason'" % (by,))
+    if sample < 1:
+        raise ValueError(
+            "global_report: sample must be >= 1, got %r" % (sample,))
+    expected_len = sum(len(m) for m in FAMILIES.values())
+
+    # Reservoir sampling (Algorithm R) over the eligible stream.
+    rng = random.Random(seed)
+    reservoir = []                    # [(stream_index, rec)]
+    eligible = 0
+    skipped_bad = 0
+    for run_dir in run_dirs:
+        fh = _open_stream(Path(run_dir) / "decisions.jsonl")
+        if fh is None:
+            continue                  # universe law keeps this away
+        with fh:
+            seen = set()              # per-run dedupe (A1: first wins)
+            for line in fh:
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                if rec.get("verdict") != "attack":
+                    continue
+                k = rec.get("key")
+                if k in seen:
+                    continue
+                seen.add(k)
+                x = rec.get("x_raw")
+                if not isinstance(x, list) or len(x) != expected_len:
+                    skipped_bad += 1
+                    continue
+                eligible += 1
+                if len(reservoir) < sample:
+                    reservoir.append((eligible - 1, rec))
+                else:
+                    j = rng.randrange(eligible)
+                    if j < sample:
+                        reservoir[j] = (eligible - 1, rec)
+    reservoir.sort(key=lambda t: t[0])          # stream order
+
+    # Explain the reservoir: grouped Shapley + exact multimodz top-1.
+    live = LiveExplainer(scorer)
+    stats = {}                        # group -> accumulators (first-seen)
+    n_sampled = 0
+    faithful_n = 0
+    errs = []
+    for _, rec in reservoir:
+        er = explain_decision(scorer, rec, n_perm=n_perm)
+        x = rec["x_raw"]
+        top1 = live.explain(
+            x, scorer.score_row(x))["multimodz"]["top"][0]["feature"]
+        name = _global_group_key(rec, by)
+        st = stats.get(name)
+        if st is None:
+            st = stats[name] = {"count": 0, "fams": [], "mm": {},
+                                "faith": 0}
+        st["count"] += 1
+        st["fams"].append(er["families"])
+        st["mm"][top1] = st["mm"].get(top1, 0) + 1
+        if er["faithfulness"]["faithful"]:
+            st["faith"] += 1
+            faithful_n += 1
+        errs.append(er["additivity_error"])
+        n_sampled += 1
+
+    groups = []
+    for name in sorted(stats, key=lambda nm:
+                       (-stats[nm]["count"], nm))[:GLOBAL_TOP_GROUPS]:
+        st = stats[name]
+        mm = sorted(st["mm"].items(), key=lambda kv: (-kv[1], kv[0]))[:5]
+        groups.append({
+            "group": name,
+            "count": st["count"],
+            "families": pooled_families(st["fams"]),
+            "multimodz_top1": [[f, c] for f, c in mm],
+            "faithful_fraction": finite_or_none(st["faith"] / st["count"]),
+        })
+    additivity_max = None
+    if errs and all(e is not None for e in errs):
+        additivity_max = finite_or_none(max(errs))
+    return {
+        "by": by,
+        "sampled": n_sampled,
+        "eligible": eligible,
+        "skipped_bad_x_raw": skipped_bad,
+        "faithful_fraction": (finite_or_none(faithful_n / n_sampled)
+                              if n_sampled else None),
+        "additivity_max": additivity_max,
+        "groups": groups,
+        "note": NOTE,
+    }
