@@ -1,6 +1,7 @@
 # Explainable detections (XAI): live-lite + offline deep
 
-Status: **draft 2026-10-07 — awaiting owner review.**
+Status: **draft rev 2 2026-10-07 — owner review 1 (conditional approval)
+applied: training-data adapter, attribution semantics, acceptance criteria.**
 
 ## 1. Goal
 
@@ -54,7 +55,7 @@ scratch only.
 | LOF `kneighbors` / one `score_row` / batch `score_matrix` row | 4.7 ms / 5.5 ms / 0.087 ms | Anything model-based beyond multimodz is offline + batched |
 | Per-feature permutation Shapley on fused | additive to 1e-16; 1.5 s/decision; **top-5 seed agreement 2.2/5**, unchanged at 4× permutations | Feature-level ranking is noise beyond top 1–2 |
 | Why | ~46/59 features significant (|φ| > 2 SE); top-3 = 22–25% of mass; correlated families split credit within error bars | Attribute by feature **family** |
-| Grouped (7-family) Shapley on fused | 0.5–0.75 s at 64 perms, SE ≈ 0.006; clear leaders stable, near-ties swap | Report φ ± 95% CI, mark overlapping families as tied |
+| Grouped (7-family) Shapley on fused | 0.5–0.75 s at 64 perms, SE ≈ 0.006; clear leaders stable, near-ties swap | Report φ ± 95% CI; overlapping CIs = order unresolved |
 | Counterfactual "reset top features until normal" | failed for 7/12 within 20 changes | Dropped |
 | Deletion faithfulness (top-5 → nearest-normal values) | fused drop 0.018 vs 0.000 random | Real signal; reported per explanation |
 
@@ -64,7 +65,8 @@ Two new modules, one optional flag, one new subcommand:
 
 | Unit | Purpose | Depends on |
 |---|---|---|
-| `nids/explain.py` | **Live-lite** explainer: pure, O(features), per attack decision; incident roll-up helper | scorer states (read-only) |
+| `nids/scoring.py` | ONE additive line: keep the already-computed scaled training matrix as `self.fit_Xs` (read-only); no math change | — |
+| `nids/explain.py` | **Live-lite** explainer: pure, O(features), per attack decision; incident roll-up helper; the `training_rows()` adapter (§6.0) | scorer states (read-only) |
 | `nids/xai.py` | **Offline deep**: grouped Shapley, nearest-normal neighbors, faithfulness, global aggregation | scorer `score_matrix`, `explain.FAMILIES` |
 | `nids/runtime.py` | wire `--explain` into `Pipeline.handle_flow` and the report | `explain` |
 | `nids/aggregation.py` | roll decision explanations into the incident record (additive) | `explain.IncidentRollup` |
@@ -154,10 +156,14 @@ At close it adds `"explanation"` to the incident:
  "summary": "42 flows; multimodz mostly init_bwd_win_byts (30/42, normally 0); core gmm_5 up to 0.995"}
 ```
 
-`multimodz_top` / `ood_top` keep at most 3 entries each. The serialized
-incident `explanation` is capped at **600 bytes** (lists truncated from
-the tail, then `summary` truncated) because the syslog sink forwards the
-whole incident record. An incident with no explained decision (e.g. an
+`multimodz_top` / `ood_top` keep at most 3 entries each. **Hard cap:**
+`len(json.dumps(explanation).encode("utf-8")) <= 600` for every
+incident, because the syslog sink forwards the whole incident record.
+Safe truncation, in order, until it fits: drop `ood_top` entries from
+the tail, then `multimodz_top` entries from the tail, then shorten
+`summary` to fit with a trailing `"…"` (cut on a UTF-8 character
+boundary), and set `"truncated": true`. The result is always valid JSON
+and never exceeds the cap. An incident with no explained decision (e.g. an
 ioc_match copy) gets no `explanation` key.
 
 ### 5.4 Report
@@ -178,6 +184,36 @@ counted in the report block. A decision is never lost to XAI.
 Read-only over recorded runs; needs `x_raw` (the service records it via
 `--record-features`). Writes nothing under `--run`/`--runs`.
 
+### 6.0 Reference data: the `training_rows()` adapter
+
+The reference (background / nearest-neighbour) rows are the detector's
+OWN training data: `D28Scorer.load()` reads `payload["fit_X"]` from the
+promoted `live_trial.pkl` — SHA-256-checked against the manifest and
+validated against the feature contract BEFORE unpickling — scales it
+with `clip_scale(fit_X, mn, span)` and fits every detector on exactly
+that matrix (`Xs_fit`). Today the matrix is discarded after fitting;
+the scorer will keep it as the public read-only attribute `fit_Xs`
+(`flags.writeable = False`). No scikit-learn private attribute is used.
+(Measured 2026-10-07: `LOF._fit_X` is array-equal to it, 4507 × 59.)
+
+All offline access goes through ONE adapter,
+`explain.training_rows(scorer) -> ndarray`, which raises
+`XaiDataError` (exit 2 at the CLI, never a silent fallback or a
+substitute dataset) unless ALL hold:
+
+- `scorer.fit_Xs` exists, is 2-D with shape `(scorer.n_fit,
+  len(scorer.features))` and is entirely finite;
+- `scorer.features` equals the feature-contract order (the same list the
+  scaler `mn`/`span` were validated against);
+- every value lies in `[0, 1]` (the `clip_scale` range).
+
+Tests (`tests/test_xai.py`) pin, against the real promoted payload:
+adapter rows `==` `clip_scale(payload["fit_X"], mn, span)` (exact), the
+LOF model's fitted rows equal them (cross-check of "same data the
+detector was built on"; the TEST may read `LOF._fit_X` for this one
+assertion — product code never does, §9 criterion 7), feature order `==` `payload["features"]`, and
+each refusal path above raises `XaiDataError`.
+
 ### 6.1 Feature families (pinned, `explain.FAMILIES`)
 
 | Family | Features |
@@ -190,24 +226,51 @@ Read-only over recorded runs; needs `x_raw` (the service records it via
 | `tcp_window` | `init_fwd_win_byts`, `init_bwd_win_byts`, `fwd_act_data_pkts` |
 | `bulk` | `fwd/bwd_byts_b_avg`, `fwd/bwd_pkts_b_avg`, `fwd/bwd_blk_rate_avg` |
 
-Every one of the 59 scorer features belongs to exactly one family; a
-test pins this against `scorer.features`.
+Every one of the 59 scorer features belongs to exactly ONE family
+(verified 2026-10-07: 16 + 5 + 4 + 16 + 9 + 3 + 6 = 59, no overlap); a
+test pins this partition against `scorer.features`, and any change to
+the table is a spec change (owner decision 3).
 
 ### 6.2 Grouped Shapley (main method)
 
-- Value function: the fused score `f(xs)` via batched `score_matrix` on
-  scaled rows (`--per-detector`: each of `lof`, `gmm_5`, `gmm_10`,
-  `gmm_50` percentiles separately, ~4× cost).
-- Players: the 7 families. Interventional permutation Shapley against a
-  background of `N_BG = 16` real training rows (the scaled training
-  matrix held by the frozen LOF model), chosen with `SEED_BG`; `N_PERM =
-  256` permutations with `SEED_PERM`. All seeds pinned → reproducible.
-- Output per family: `phi`, standard error over permutation×background
-  samples, 95% CI = `phi ± 1.96·SE`.
+**What the numbers mean (stated in every output header).** Each family
+value `phi` is that family's Shapley share of ONE pinned attribution
+function — the change in that function's output from its baseline to
+this flow. It describes how the frozen model's score responds to the
+flow's features; it does **not** prove the true cause of an attack, and
+it says nothing about features the model never sees.
+
+Pinned definitions:
+
+- **Attribution function** `f`: the D28 fused score of a scaled row,
+  `fuse(pcts)` = Σ `WEIGHTS[n]·pct_n` over `lof`, `gmm_5`, `gmm_10`,
+  `gmm_50` (ECDF percentiles against the frozen `fit_sorted`), computed
+  with the batched `score_matrix`. `--per-detector` swaps `f` for one
+  detector's percentile at a time. multimodz is not part of `f` (it is
+  the separate OR-gate alarm, explained exactly by the live block).
+- **Unit:** fused-score points (dimensionless, range [0, 1]); `phi`
+  values are in the same unit and sum to `f(x) − baseline`.
+- **Reference set:** the adapter rows of §6.0 (the detector's own
+  4,507 training rows, scaled).
+- **Background / baseline:** `N_BG = 16` reference rows drawn without
+  replacement with `SEED_BG`; `baseline = mean f(background row)`.
+- **Family coalition:** a family "joins" by setting ALL of its member
+  features to the flow's scaled values at once (interventional);
+  absent families keep the background row's values.
+- **Sampling:** `N_PERM = 256` uniformly random family permutations
+  (`SEED_PERM`), each evaluated against every background row.
+- **Players:** the 7 families of §6.1. All seeds pinned → identical
+  output for identical inputs.
+- Output per family: `phi`, standard error over the
+  permutation×background samples, 95% CI = `phi ± 1.96·SE` (normal
+  approximation over 4,096 samples).
 - **Additivity check:** `|Σ phi − (f(x) − mean f(bg))| < 1e-9`, printed;
   failure is an error (exit 1).
 - **Ties:** families are listed by `phi` descending; adjacent families
-  whose CIs overlap are marked `≈ tied` (text) / `"tied_with"` (JSON).
+  whose CIs overlap are marked `order unresolved` (text) /
+  `"order_unresolved_with"` (JSON). This states only that the sampling
+  cannot resolve their ORDER at 95% — it does not claim their
+  contributions are equal.
 - Expected cost ~2–3 s per decision (`N_PERM = 256`).
 
 ### 6.3 Description inside the top family
@@ -220,7 +283,9 @@ normal flows (descriptive, not attribution)"**.
 
 ### 6.4 Faithfulness
 
-Per explained decision: replace the top-2 families' features with the
+A **sanity check only** — correctness of the attribution is
+established by the exact synthetic tests (§8), not by this. Per
+explained decision: replace the top-2 families' features with the
 nearest-normal-row values → `drop_top`; same for 2 families chosen with
 a pinned seed among the rest → `drop_rand`. Reported; if
 `drop_top <= drop_rand` the explanation is flagged
@@ -286,7 +351,7 @@ Offline (`tests/test_xai.py`):
 - Synthetic additive value function over families → grouped Shapley
   returns the exact family contributions.
 - Additivity check; identical output for identical seeds.
-- Tie marking with overlapping CIs.
+- `order_unresolved_with` marking when CIs overlap (and absent when they do not).
 - `FAMILIES` partitions exactly the 59 scorer features.
 - Read-only snapshot of `--runs` (as in the gate-sim tests).
 - Every refusal path exits 2 and reads nothing heavy.
@@ -301,12 +366,33 @@ Integrity:
 - `nids.cli verify` PASS with the manifest updated for the two new
   modules; no new requirement; full suite green.
 
-## 9. Risks
+## 9. Acceptance criteria (all must hold to merge)
 
-- **`_fit_X` is a private scikit-learn attribute** (the background /
-  neighbor rows). Mitigated by the pinned `scikit-learn==1.9.0` and a
-  test that fails loudly if the attribute is missing or its shape is not
-  `(n_fit, 59)`.
+1. **Detection unchanged:** scores, percentiles, verdicts, routes and
+   thresholds identical with and without `--explain` (existing parity
+   tests + a with/without comparison on a recorded replay).
+2. **Byte-identical when off:** without `--explain`, `decisions.jsonl`,
+   `incidents.jsonl` and `live_report.json` (minus the wall-clock
+   `generated` field) are byte-identical to the pre-XAI code.
+3. **600-byte hard cap** on every serialized incident `explanation`,
+   with the safe truncation of §5.3 (tested with adversarially long
+   feature names and summaries).
+4. **Exact attribution correctness** on synthetic value functions with
+   known family contributions (primary correctness evidence).
+5. **Faithfulness on real data** reported as a sanity check (§6.4);
+   never a substitute for 4.
+6. **No new dependency;** `requirements.txt` and its lock unchanged;
+   `nids.cli verify` PASS with the manifest covering the new modules
+   and the `scoring.py` hash update.
+7. **No scikit-learn private attribute** in product code (an AST test
+   rejects `._fit_X` and any `._`-prefixed attribute access on model
+   objects in `nids/explain.py` / `nids/xai.py`).
+
+## 10. Risks
+
+- **Training-data drift between payload and fitted models:** prevented
+  by construction (same in-memory matrix) and pinned by the §6.0 tests;
+  the adapter refuses rather than substitutes.
 - **Interventional Shapley evaluates off-manifold hybrids** (background
   + flow features mixed). Accepted and stated in the output header; the
   family grouping keeps most correlated features together, which limits
@@ -314,9 +400,13 @@ Integrity:
 - **Throughput during bursts:** live part is ~0.2 ms/attack decision
   (measured); the 1 ms p95 test guards it.
 
-## 10. Owner decisions
+## 11. Owner decisions
 
-1. Live part opt-in via `--explain`, default off — **proposed**.
-2. Enable `--explain` in `service/nids.service` — **deferred** (after
-   reviewing output).
-3. Family definitions in §6.1 — **proposed**, owner may rename/regroup.
+1. Live part opt-in via `--explain`, default off — **approved (review 1)**.
+2. Enable `--explain` in `service/nids.service` — **deferred** (review
+   1): first a controlled trial run, then decide on measured output.
+3. Family definitions in §6.1 — **approved in principle (review 1)**,
+   on condition that each of the 59 features is in exactly one family
+   and the table stays pinned and documented.
+4. Training data via the payload-backed `fit_Xs` adapter, no private
+   scikit-learn attribute — **rev 2, pending confirmation**.
