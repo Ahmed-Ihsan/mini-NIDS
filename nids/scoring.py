@@ -215,6 +215,8 @@ class D28Scorer:
         Xf = np.asarray(payload["fit_X"], dtype=np.float64)
         self.n_fit = len(Xf)
         Xs_fit = clip_scale(Xf, self.mn, self.span)
+        self.fit_Xs = Xs_fit
+        self.fit_Xs.flags.writeable = False
         self.cal = {n: np.asarray(payload["fit_sorted"][n], dtype=np.float64)
                     for n in LIVE_MEMBERS}
 

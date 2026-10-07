@@ -41,7 +41,7 @@
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
       "product/v1.9/nids/scoring.py": {
-        "sha256": "a4eed05f71c93f7fcee4db74d80bb87f4659a2bf136914faabb27939271bbc23",
+        "sha256": "937f5864150a5083b8045945d9b1a08aff0c384840f7f4aa1ea0db65452c6150",
         "state": "extracted",
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
@@ -127,6 +127,11 @@
       },
       "product/v1.9/nids/netiface.py": {
         "sha256": "dc4e46c8b557dde1c36d0ba37c2c33f2229401f27c0e662cd5a3cc77bd21afb8",
+        "state": "extracted",
+        "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
+      },
+      "product/v1.9/nids/explain.py": {
+        "sha256": "64c4edb9f96c00181931f2b3e278c54926499ad923f1c298a41320e41a49d61d",
         "state": "extracted",
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       }
