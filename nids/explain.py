@@ -17,14 +17,28 @@ Provenance
 #           59; any change to the table is a spec change, owner
 #           decision 3). Later tasks add the live per-decision
 #           explainer (§5.2) and the incident roll-up helper (§5.3)
+#           explainer (§5.2) and the incident roll-up helper (§5.3)
 #           here. Strictly post-detection and additive: nothing in this
 #           module may change a score, a percentile, a verdict, a route
 #           or a threshold. No scikit-learn private attribute is ever
 #           read (§9 criterion 7); imports limited to stdlib/numpy/nids.
+#
+#           Task 2 scope (2026-10-07, spec §5.1/§5.2/§5.5): the
+#           live-lite per-decision explainer LiveExplainer — the exact
+#           multimodz/detector/OOD facts of the frozen scorer, computed
+#           after score_row from the same x and score dict, never
+#           changing one (§2). fusion.WEIGHTS is read at call time via
+#           the nids.fusion module (artifact-loaded, never a literal).
+#           Every emitted JSON number passes through finite_or_none
+#           (non-finite -> null; §9 review focus 1).
 """
+import math
 from pathlib import Path
 
 import numpy as np
+
+from . import fusion
+from .features import clip_scale
 
 
 class XaiDataError(ValueError):
@@ -176,3 +190,113 @@ def training_rows(scorer):
             "training_rows: check 'contract order' failed — "
             "scorer.features differs from the feature-contract order")
     return fit_Xs
+
+
+# --- §5.2 live-lite explainer — pinned constants -----------------------
+
+TOP_K = 3              # multimodz "top" features kept
+MAD_CONST_EPS = 1e-6   # cluster_constant iff mad[c][j] <= this
+OOD_MAX = 5            # ood_features: first 5 by feature index
+
+
+def finite_or_none(v):
+    """The one JSON-number law of every XAI emitter (§9 review focus 1):
+    float(v) when finite, else None (serializes as null, never Infinity —
+    invalid JSON for SIEM parsers)."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+class LiveExplainer:
+    """§5.2 live-lite per-decision explainer — exact, pure, O(features).
+
+    Built once per pipeline from the frozen scorer's state; explain()
+    runs only AFTER score_row, on the same x_raw and score dict, and
+    cannot change a score (strictly post-detection, additive). Reads
+    only public scorer attributes; no scikit-learn private attribute is
+    touched (§9 criterion 7). fusion.WEIGHTS is read at call time via
+    the nids.fusion module — the promoted artifact's values, never a
+    literal here.
+    """
+
+    def __init__(self, scorer):
+        self.features = list(scorer.features)
+        self.mn = np.asarray(scorer.mn, dtype=np.float64)
+        self.span = np.asarray(scorer.span, dtype=np.float64)
+        self.mm = scorer.states["multimodz"]      # gm / med / mad
+
+    def explain(self, x_raw, s):
+        """The §5.2 block for one attack decision.
+
+        `x_raw` is the RAW feature vector, `s` the score_row dict
+        (pcts / fused / core_alert / spec_alarms). All facts are exact:
+        the multimodz top-K IS the arg-max of |z| that produced the
+        multimodz score; fused_terms sum to fused; ood_features apply
+        the same test as ood_frac.
+        """
+        x_raw = np.asarray(x_raw, dtype=np.float64)
+        xs = clip_scale(x_raw, self.mn, self.span)
+        c = int(self.mm["gm"].predict(xs[None, :])[0])
+        med_c = np.asarray(self.mm["med"], dtype=np.float64)[c]
+        mad_c = np.asarray(self.mm["mad"], dtype=np.float64)[c]
+        z = (xs - med_c) / mad_c
+        # |z| descending; stable sort keeps lower feature index on ties
+        top_idx = np.argsort(-np.abs(z), kind="stable")[:TOP_K]
+        top_raw = [(int(j), float(x_raw[j]),
+                    float(self.mn[j] + med_c[j] * self.span[j]),
+                    bool(mad_c[j] <= MAD_CONST_EPS))
+                   for j in top_idx]
+        top = [{"feature": self.features[j],
+                "value": finite_or_none(val),
+                "normal": finite_or_none(normal),
+                "cluster_constant": const}
+               for j, val, normal, const in top_raw]
+        pcts = s["pcts"]
+        drivers = {n: finite_or_none(round(float(p), 4))
+                   for n, p in pcts.items()}
+        weights = fusion.WEIGHTS
+        terms = [(n, float(pcts[n]) * float(weights[n]))
+                 for n in fusion.CORE_ORDER]
+        fused_terms = {n: finite_or_none(round(term, 4))
+                       for n, term in terms}
+        ood = np.flatnonzero(
+            (x_raw < self.mn) | (x_raw > self.mn + self.span))[:OOD_MAX]
+        mm_alarm = bool(s["spec_alarms"]["multimodz"])
+        core_alert = bool(s["core_alert"])
+        summary = self._summary(top_raw, terms, pcts, mm_alarm,
+                                core_alert, float(s["fused"]))
+        return {
+            "method": "native-v1",
+            "drivers": drivers,
+            "fused_terms": fused_terms,
+            "multimodz": {"alarm": mm_alarm, "cluster": c, "top": top},
+            "ood_features": [self.features[int(j)] for j in ood],
+            "feature_attribution": "offline",
+            "summary": summary,
+        }
+
+    def _summary(self, top_raw, terms, pcts, mm_alarm, core_alert, fused):
+        """§5.2 deterministic template; numbers via %.6g over the RAW
+        floats (a non-finite value may print as 'inf' — it is a string,
+        that is fine)."""
+        if mm_alarm:
+            j, val, normal, const = top_raw[0]
+            sent = ("multimodz: %s=%s (normally %s%s in this traffic "
+                    "cluster)"
+                    % (self.features[j], _fmt(val),
+                       "constant " if const else "", _fmt(normal)))
+            if core_alert:
+                sent += "; core fused %s" % _fmt(fused)
+            return sent
+        two = sorted(terms, key=lambda kv: -kv[1])[:2]
+        return ("core detectors: %s %s, %s %s — feature attribution: "
+                "nids.cli explain"
+                % (two[0][0], _fmt(pcts[two[0][0]]),
+                   two[1][0], _fmt(pcts[two[1][0]])))
+
+
+def _fmt(v):
+    return "%.6g" % v

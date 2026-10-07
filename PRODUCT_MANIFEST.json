@@ -131,7 +131,7 @@
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
       "product/v1.9/nids/explain.py": {
-        "sha256": "64c4edb9f96c00181931f2b3e278c54926499ad923f1c298a41320e41a49d61d",
+        "sha256": "4c1df7dc608e9452e2747c85d8d88e729fc5941ce038f0952b18941c899abf69",
         "state": "extracted",
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       }
