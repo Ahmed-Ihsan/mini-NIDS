@@ -1,0 +1,25 @@
+# dnscat2 C2 for the ISOLATED nids docker lab — builds BOTH the Ruby
+# server (the C2) and the C client from source. Built on docker's
+# default bridge (internet available); at RUN time attached ONLY to the
+# --internal labnet, so no external route. One image, two roles:
+#   server -> 172.30.0.12 (dnscat2.rb, domain skynet.test, UDP/53)
+#   client -> 172.30.0.13 (./dnscat beaconing to the server)
+FROM debian:bookworm-slim
+
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        git make gcc libc6-dev ruby ruby-dev build-essential ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+
+WORKDIR /opt
+RUN git clone --depth 1 https://github.com/iagox86/dnscat2.git
+
+# client: compile the C binary -> /opt/dnscat2/client/dnscat
+RUN make -C /opt/dnscat2/client
+
+# server: install the Ruby deps (native gems compiled here)
+RUN gem install bundler --no-document && \
+    cd /opt/dnscat2/server && bundle install
+
+# stay alive so docker exec can drive either role
+CMD ["sleep", "infinity"]

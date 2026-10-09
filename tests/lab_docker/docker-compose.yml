@@ -33,3 +33,23 @@ services:
     networks:
       labnet:
         ipv4_address: 172.30.0.50
+
+  # dnscat2 DNS-tunnel C2 (both roles share Dockerfile.dnscat2).
+  # server = the C2 the operator controls; client = the beaconing victim.
+  dnscat2-server:
+    build:
+      context: .
+      dockerfile: Dockerfile.dnscat2
+    container_name: dnscat2-server
+    networks:
+      labnet:
+        ipv4_address: 172.30.0.12
+
+  dnscat2-client:
+    build:
+      context: .
+      dockerfile: Dockerfile.dnscat2
+    container_name: dnscat2-client
+    networks:
+      labnet:
+        ipv4_address: 172.30.0.13
