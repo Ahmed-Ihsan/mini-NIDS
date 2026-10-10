@@ -89,15 +89,21 @@ gen_unit() {   # laptop user unit -> system unit with this repo's paths
         -e "s#/home/ahmed/anaconda3/bin/python3#$PY#g" \
         -e "s#WantedBy=default.target#WantedBy=multi-user.target#" \
         -e "s#^After=network-online.target#After=network-online.target suricata.service#" \
+        -e "s#systemctl --user #systemctl #" \
         "$REPO/service/$1" > "/etc/systemd/system/$1"
 }
 mkdir -p "$REPO/out/live_runs/service"
 gen_unit nids.service
 units=(nids.service)
-if ((WITH_ENGINE)); then gen_unit engine.service; units+=(engine.service); fi
+if ((WITH_ENGINE)); then
+    gen_unit engine.service; units+=(engine.service)
+    # engine-follow: re-points the engine at each new run (latest.json)
+    gen_unit engine-follow.service; gen_unit engine-follow.path
+fi
 systemctl daemon-reload
 systemctl enable "${units[@]}"
 systemctl restart "${units[@]}"
+if ((WITH_ENGINE)); then systemctl enable --now engine-follow.path; fi
 
 # ---- 5. OpenSearch + Dashboards + Fluent Bit ---------------------------
 if ((WITH_OBS)); then

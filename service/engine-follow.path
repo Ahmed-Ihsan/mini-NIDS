@@ -1,0 +1,13 @@
+[Unit]
+Description=V1.9 NIDS - restart the engine sidecar when the NIDS starts a new run
+
+[Path]
+# nids.service writes latest.json atomically (tmp + rename) once per new
+# run-<id>. engine.cli --follow resolves the pointer ONCE at start (spec
+# Review Focus 5), so a new run needs a new engine process: this unit
+# supplies it. The engine itself is unchanged.
+PathChanged=/home/ahmed/Documents/myProject/product/v1.9/out/live_runs/service/latest.json
+Unit=engine-follow.service
+
+[Install]
+WantedBy=default.target

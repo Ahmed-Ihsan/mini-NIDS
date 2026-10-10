@@ -1,0 +1,8 @@
+[Unit]
+Description=V1.9 NIDS - re-point the engine sidecar at the newest run
+
+[Service]
+Type=oneshot
+# try-restart: restarts engine.service only if it is running — stopping
+# the engine by hand is respected, never overridden by a new run.
+ExecStart=/usr/bin/systemctl --user try-restart engine.service
