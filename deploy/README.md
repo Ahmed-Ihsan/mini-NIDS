@@ -15,7 +15,16 @@ It installs Suricata, `uv` + Python 3.14 with the exact `requirements.txt`
 pins, runs `nids.cli verify`, generates system units `nids.service` /
 `engine.service` from `service/` with this clone's paths, and starts the
 `deploy/observability` stack (loopback-only, see its `NOT_PRODUCT.md`).
-Re-running it is safe.
+Re-running it is safe. With the engine enabled it also installs
+`engine-follow.path`, which restarts the engine whenever the NIDS starts a
+new run (the engine resolves `latest.json` once at start).
+
+OpenSearch indices: `nids-decisions`, `nids-incidents`, `nids-correlation`,
+`nids-engine`, `nids-gate`, `nids-loop-events`, `nids-triage` (Fluent Bit
+tails the JSONL files) and `nids-run-reports`, `nids-engine-reports` (the
+`reports` container PUTs `live_report*.json` / `engine_report.json`, one
+document per run). `engine_state.json` is the engine's internal tail
+offset and is not indexed.
 
 Update: `cd /opt/nids && git pull && sudo deploy/install.sh`
 

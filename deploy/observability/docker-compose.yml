@@ -59,3 +59,25 @@ services:
     depends_on:
       opensearch:
         condition: service_healthy
+
+  reports:
+    # Whole-file JSON reports (live_report*.json, engine_report.json) are
+    # rewritten in place, so Fluent Bit's tail cannot ship them; this
+    # stdlib loop PUTs one document per run (by run id) instead.
+    image: python:3.12-alpine
+    restart: unless-stopped
+    command: ["python", "-u", "/app/report_indexer.py"]
+    environment:
+      - OUT_DIR=/out
+      - OPENSEARCH_URL=http://opensearch:9200
+      - INTERVAL_S=30
+    volumes:
+      - ./report_indexer.py:/app/report_indexer.py:ro
+      # READ-ONLY mount of the NIDS evidence tree, same as the shipper
+      - type: bind
+        source: ${NIDS_OUT_DIR:-../../out}
+        target: /out
+        read_only: true
+    depends_on:
+      opensearch:
+        condition: service_healthy

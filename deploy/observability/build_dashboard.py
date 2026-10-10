@@ -1,26 +1,33 @@
 #!/usr/bin/env python3
-"""Build the "NIDS alarms" dashboard in OpenSearch Dashboards.
+"""Build the NIDS dashboard set in OpenSearch Dashboards.
 
 NOT part of the NIDS V1.9 product (see NOT_PRODUCT.md) — lab tooling only.
 
 What it does, every run (idempotent: fixed saved-object ids, overwrite=true):
   1. refreshes the field lists of the nids-* index patterns, so new fields
      (e.g. explanation.* from `nids.cli live --explain`) become filterable;
-  2. (re)creates every visualization, the latest-incidents saved search and
-     the dashboard itself;
+  2. (re)creates every visualization, saved search and the five linked
+     dashboards: Alarms, Incidents & correlation, Gate review,
+     Engine vs D28, Sensor & runs;
   3. sets two Dashboards advanced settings: dark theme, and
      ignoreFilterIfFieldNotInIndex (the filter bar uses nids-decisions
      field names; incident/correlation panels must not blank out).
 
 Usage:  python3 build_dashboard.py   (needs Dashboards up on :5601)
 Re-run it after the first explained incident closes, so nids-incidents
-learns its explanation.* fields.
+learns its explanation.* fields, and after triage first writes data.
 
-Design: panels follow the triage order — what is alarming, why it alarmed,
-who is involved, is the sensor healthy. Colour is semantic and identical on
-every panel: attack = oxide red (the only loud colour), uncertain = amber,
-normal = slate; GMM detectors share one blue ramp, LOF teal, multimodz plum;
-operational series are neutral grey.
+Design rules, shared by every board:
+  - one job per board; a tab strip on top names the boards, one sentence
+    under it says what this board is for;
+  - red means act now and is used for nothing else (attack decisions,
+    incidents shown to the SOC, scans, ingest errors); review numbers and
+    advisory numbers stay neutral; uncertain = amber, normal = slate;
+    GMM detectors one blue ramp, LOF teal, multimodz plum, operations grey;
+  - guidance lives in each panel's description (the (i) on its title),
+    never in free-standing text panels;
+  - number tiles share one size; panel titles are sentence-case statements
+    of what is measured.
 """
 import json
 import urllib.error
@@ -35,10 +42,21 @@ PATTERNS = {
     "nids-correlation": "0db7d000-bbde-11f1-acbf-8b62145bd1e5",
     "nids-engine": "d27cc750-bbdf-11f1-acbf-8b62145bd1e5",
     "nids-decisions": "e36bccf0-bbdf-11f1-acbf-8b62145bd1e5",
+    "nids-gate": "cc9640c3-6556-4f95-baac-3c7d3f2741af",
+    "nids-loop-events": "16fb7a04-5c35-4de4-95cf-3324082928a1",
+    "nids-triage": "3d2a5710-0d41-4a76-9070-12943cc77eb5",
+    "nids-run-reports": "47e3d5e7-86b3-4707-9fa2-5b0015bc736c",
+    "nids-engine-reports": "bb9e2c68-2f0f-4b4e-bc24-43efddb2dae6",
 }
 DEC = PATTERNS["nids-decisions"]
 INC = PATTERNS["nids-incidents"]
 COR = PATTERNS["nids-correlation"]
+ENG = PATTERNS["nids-engine"]
+GATE = PATTERNS["nids-gate"]
+LOOP = PATTERNS["nids-loop-events"]
+TRI = PATTERNS["nids-triage"]
+RUNREP = PATTERNS["nids-run-reports"]
+ENGREP = PATTERNS["nids-engine-reports"]
 INDEX_REF = "kibanaSavedObjectMeta.searchSourceJSON.index"
 
 # semantic palette --------------------------------------------------------------
@@ -61,6 +79,10 @@ COLORS = {
     "long_persistent": AMBER, "burst_repeat": "#D9735E",
     # single-series bars
     "Attack decisions": ATTACK_RED, "Decisions": "#8A5A9E",
+    # incident visibility
+    "Shown": ATTACK_RED, "Demoted": GREY[1],
+    # gate rules: review items, never alarm-red
+    "mm_floor": SLATE, "mcast": GREY[0],
 }
 
 
@@ -92,6 +114,7 @@ print("nids-incidents: explanation pair lists stored, not indexed")
 
 # 1. refresh field lists -------------------------------------------------------
 meta = "&".join(f"meta_fields={m}" for m in ["_source", "_id", "_type", "_index", "_score"])
+AVAIL = set()   # patterns that have data; panels on a missing one are skipped
 # create-or-replace with fixed ids, so a wiped .kibana index is rebuilt too;
 for title, pid in PATTERNS.items():
     try:
@@ -112,6 +135,7 @@ for title, pid in PATTERNS.items():
         continue
     call("POST", f"/api/saved_objects/index-pattern/{pid}?overwrite=true",
          {"attributes": {"title": title, "timeFieldName": "@timestamp", "fields": json.dumps(fields)}})
+    AVAIL.add(title)
     n_exp = sum(f["name"].startswith("explanation") for f in fields)
     print(f"refreshed {title}: {len(fields)} fields, {n_exp} explanation.*")
 
@@ -154,16 +178,16 @@ def terms(i, field, size, schema="bucket", label=None, order_by="1"):
 def date_hist(i="2", schema="segment"):
     return {"id": i, "enabled": True, "type": "date_histogram", "schema": schema,
             "params": {"field": "@timestamp", "interval": "auto", "min_doc_count": 1,
-                       "extended_bounds": {}, "customLabel": "Time indexed"}}
+                       "extended_bounds": {}, "customLabel": "Time"}}
 
 
 ATTACK = 'verdict.keyword : "attack"'
 EXPLAINED = "explanation.method : *"
-TABLE = {"perPage": 8, "showPartialRows": False, "showMetricsAtAllLevels": False,
+TABLE = {"perPage": 10, "showPartialRows": False, "showMetricsAtAllLevels": False,
          "showTotal": False, "totalFunc": "sum", "percentageCol": ""}
 
 
-def kpi(ranges=None, scheme="Green to Red", size=34):
+def kpi(ranges=None, scheme="Green to Red", size=30):
     """Metric tile. With ranges the number itself takes the range colour."""
     return {"addTooltip": True, "addLegend": False, "type": "metric",
             "metric": {"percentageMode": False, "useRanges": False, "colorSchema": scheme,
@@ -200,22 +224,88 @@ def donut(legend_pos="right"):
             "labels": {"show": False, "values": True, "last_level": True, "truncate": 100}}
 
 
-def section(vid, heading, guidance):
-    md = f"#### {heading}\n{guidance}"
-    vis(vid, heading, None, "markdown", [], "",
+# 3. shared pieces -------------------------------------------------------------
+V, S = "visualization", "search"
+BOARDS = [("nids-alarms", "Alarms"),
+          ("nids-incidents-correlation", "Incidents & correlation"),
+          ("nids-gate-review", "Gate review"),
+          ("nids-engine-compare", "Engine vs D28"),
+          ("nids-sensor-runs", "Sensor & runs")]
+
+ACT = [{"from": 0, "to": 1}, {"from": 1, "to": 10**9}]   # 0 calm, >= 1 red
+LATENCY = [{"from": 0, "to": 20}, {"from": 20, "to": 50}, {"from": 50, "to": 10**9}]
+
+
+def header(board, purpose):
+    """Tab strip naming every board (current one in bold, not a link) and
+    one sentence on what this board is for."""
+    cells = [f"**{t}**" if b == board else f"[{t}](/app/dashboards#/view/{b})"
+             for b, t in BOARDS]
+    md = ("| " + " | ".join(cells) + " |\n|" + ":--|" * len(cells) + "\n\n" + purpose)
+    vid = f"nids-v-head-{board}"
+    vis(vid, "Board header", None, "markdown", [], "",
         {"markdown": md, "fontSize": 12, "openLinksInNewTab": False})
+    return vid
 
 
-# 3. panels --------------------------------------------------------------------
-INTRO = """### NIDS alarms
+def search(sid, title, index_id, columns, query="", desc=""):
+    call("POST", f"/api/saved_objects/search/{sid}?overwrite=true", {
+        "attributes": {
+            "title": title, "columns": columns,
+            "sort": [["@timestamp", "desc"]], "description": desc, "version": 1,
+            "kibanaSavedObjectMeta": {"searchSourceJSON": json.dumps({
+                "query": {"query": query, "language": "kuery"}, "filter": [],
+                "indexRefName": INDEX_REF})}},
+        "references": [{"name": INDEX_REF, "type": "index-pattern", "id": index_id}]})
+    return sid
 
-Live output of the V1.9 detector on this machine. Work top to bottom: **what is alarming**, **why it alarmed**, **who is involved**, then check the sensor is healthy.
 
-Times are when a record reached OpenSearch; the flow's own time is the `ts` field. Explanations describe how the frozen model's score responds to a flow's features — they are evidence, not proof of cause. The D37/D38 gates run in shadow mode and their log is not shipped here.
-"""
-vis("nids-v-header", "About this dashboard", None, "markdown", [], "",
-    {"markdown": INTRO, "fontSize": 12, "openLinksInNewTab": False})
+def tile(vid, title, index_id, label, query="", agg=None, ranges=None):
+    """Number tile. ranges=ACT turns the number red at >= 1 (act-now
+    numbers only); everything else stays neutral."""
+    vis(vid, title, index_id, "metric", [agg or count(label=label)], query, kpi(ranges))
+    return vid
 
+
+def fused_hist(i="2"):
+    return {"id": i, "enabled": True, "type": "histogram", "schema": "segment",
+            "params": {"field": "fused", "interval": 0.05, "min_doc_count": False,
+                       "has_extended_bounds": False, "extended_bounds": {},
+                       "customLabel": "Fused score"}}
+
+
+def dashboard(did, title, desc, purpose, rows, time_from="now-24h"):
+    """rows: (object id, type, x, y, w, h) on the 48-column grid, y counted
+    below the header strip. Panel titles are always shown except on the
+    header itself."""
+    layout = [(header(did, purpose), V, 0, 0, 48, 5, False)] + \
+             [(o, t, x, y + 5, w, h, True) for (o, t, x, y, w, h) in rows]
+    panels, refs = [], []
+    for n, (oid, otype, x, y, w, h, show_title) in enumerate(layout):
+        pid = str(n + 1)
+        panels.append({"version": "2.0.0", "panelIndex": pid,
+                       "embeddableConfig": {} if show_title else {"hidePanelTitles": True},
+                       "gridData": {"x": x, "y": y, "w": w, "h": h, "i": pid},
+                       "panelRefName": f"panel_{n}"})
+        refs.append({"name": f"panel_{n}", "type": otype, "id": oid})
+    call("POST", f"/api/saved_objects/dashboard/{did}?overwrite=true", {
+        "attributes": {
+            "title": title, "description": desc,
+            "panelsJSON": json.dumps(panels),
+            "optionsJSON": json.dumps({"useMargins": True, "hidePanelTitles": False}),
+            "timeRestore": True, "timeFrom": time_from, "timeTo": "now",
+            "refreshInterval": {"pause": False, "value": 60000},
+            "version": 1,
+            "kibanaSavedObjectMeta": {"searchSourceJSON": json.dumps(
+                {"query": {"query": "", "language": "kuery"}, "filter": []})}},
+        "references": refs})
+    print(f"{len(layout):2d} panels -> {OSD}/app/dashboards#/view/{did}  ({title})")
+
+
+ATTACK = 'verdict.keyword : "attack"'
+EXPLAINED = "explanation.method : *"
+
+# 4. Alarms --------------------------------------------------------------------
 CONTROL_FIELDS = [("attrs.dst_ip.keyword", "Destination"),
                   ("attrs.dst_port.keyword", "Port"),
                   ("attrs.src_ip.keyword", "Source host"),
@@ -228,175 +318,333 @@ for n, (field, label) in enumerate(CONTROL_FIELDS):
                      "options": {"type": "terms", "multiselect": True, "dynamicOptions": True,
                                  "size": 15, "order": "desc"}})
     control_refs.append({"name": ref, "type": "index-pattern", "id": DEC})
-vis("nids-v-controls", "Narrow to", None, "input_control_vis", [], "",
+vis("nids-v-controls", "Narrow every panel to", None, "input_control_vis", [], "",
     {"controls": controls, "updateFiltersOnChange": True, "useTimeFilter": True,
-     "pinFilters": False}, refs=control_refs)
+     "pinFilters": False}, refs=control_refs,
+    desc="Pick a destination, port, source or route; every panel on the board follows.")
 
-# KPI strip: attack count is the one loud number; the rest are quiet unless off-normal
-ANY_IS_RED = [{"from": 0, "to": 1}, {"from": 1, "to": 10**9}]
-vis("nids-v-alarms", "Attack decisions", DEC, "metric", [count(label="attack decisions")],
-    ATTACK, kpi(ANY_IS_RED, size=44))
-vis("nids-v-incidents", "Incidents", INC, "metric", [count(label="incidents opened")], "",
-    kpi())
-vis("nids-v-explained", "Explained", DEC, "metric", [count(label="decisions with an explanation")],
-    EXPLAINED, kpi())
-vis("nids-v-corr-count", "Correlation tags", COR, "metric",
-    [count(label="multi-stage tags")], "", kpi())
-vis("nids-v-latency-kpi", "Scoring latency", DEC, "metric",
-    [metric("1", "percentiles", "scoring_latency_ms", "ms", percents=[95])], "",
-    kpi([{"from": 0, "to": 20}, {"from": 20, "to": 50}, {"from": 50, "to": 10**9}]))
-vis("nids-v-degraded", "Degraded decisions", DEC, "metric",
-    [count(label="scored without a full model")], "degraded : true",
-    kpi([{"from": 0, "to": 1}, {"from": 1, "to": 10}, {"from": 10, "to": 10**9}]))
+tile("nids-v-alarms", "Attack decisions", DEC, "scored as attack", ATTACK, ranges=ACT)
+tile("nids-v-incidents", "Incidents", INC, "closed")
+tile("nids-v-explained", "Explained", DEC, "with a reason", EXPLAINED)
+tile("nids-v-degraded", "Degraded", DEC, "scored without Suricata", "degraded : true",
+     ranges=ACT)
 
-# What is alarming
-section("nids-v-sec-what", "What is alarming",
-        "Attack decisions over time, and the destinations producing them. "
-        "Use **Narrow to** above to follow one service through every panel.")
-vis("nids-v-timeline", "Attack decisions by route", DEC, "histogram",
+vis("nids-v-timeline", "Attack decisions over time, by route", DEC, "histogram",
     [count(label="Attack decisions"), date_hist(), terms("3", "route.keyword", 5, "group")],
-    ATTACK, xy(y_title="Attack decisions", legend_pos="top"))
+    ATTACK, xy(y_title="Attack decisions", legend_pos="top"),
+    desc="confident_attack: fused >= 0.99 or multimodz alarm outside the gray zone. "
+         "uncertain: fused 0.95-0.99 or out-of-distribution features.")
+vis("nids-v-services", "Top alarming destinations", DEC, "table",
+    [count(label="Alarms"), terms("2", "attrs.dst_ip.keyword", 15, label="Destination"),
+     terms("3", "attrs.dst_port.keyword", 3, label="Port"),
+     metric("4", "max", "fused", "Highest fused")], ATTACK, TABLE)
 vis("nids-v-heatmap", "When each destination alarmed", DEC, "heatmap",
     [count(label="Attack decisions"), date_hist("2", "segment"),
      terms("3", "attrs.dst_ip.keyword", 12, "group", label="Destination")],
     ATTACK, {"type": "heatmap", "addTooltip": True, "addLegend": True, "enableHover": True,
-             "legendPosition": "right", "times": [], "colorsNumber": 5, "colorSchema": "Yellow to Red",
-             "setColorRange": False, "colorsRange": [], "invertColors": False,
-             "percentageMode": False,
+             "legendPosition": "right", "times": [], "colorsNumber": 5,
+             "colorSchema": "Yellow to Red", "setColorRange": False, "colorsRange": [],
+             "invertColors": False, "percentageMode": False,
              "valueAxes": [{"show": False, "id": "ValueAxis-1", "type": "value",
                             "scale": {"type": "linear", "defaultYExtents": False},
                             "labels": {"show": False, "rotate": 0, "overwriteColor": False,
-                                       "color": "black"}}]})
-vis("nids-v-services", "Top alarming services", DEC, "table",
-    [count(label="Alarms"), terms("2", "attrs.dst_ip.keyword", 15, label="Destination"),
-     terms("3", "attrs.dst_port.keyword", 3, label="Port"),
-     metric("4", "max", "fused", "Highest fused score")], ATTACK, TABLE)
-
-# Why it alarmed
-section("nids-v-sec-why", "Why it alarmed",
-        "From the live `--explain` blocks. Summaries repeat across flows of one pattern; "
-        "a feature that is *normally constant* in its cluster usually points at a model-data "
-        "quirk, not new traffic. For family-level attribution run `nids.cli explain`.")
+                                       "color": "black"}}]},
+    desc="A steady band is a recurring service; a short hot block is a burst worth opening.")
 vis("nids-v-summaries", "Most common explanations", DEC, "table",
     [count(label="Decisions"), terms("2", "explanation.summary.keyword", 20, label="Explanation")],
-    "explanation.summary : *", TABLE)
-vis("nids-v-mmz", "Features multimodz flagged", DEC, "histogram",
+    "explanation.summary : *", TABLE,
+    desc="From live --explain blocks. A feature that is normally constant in its cluster "
+         "usually points at a model-data quirk, not new traffic. Explanations are evidence, "
+         "not proof of cause; for family-level attribution run nids.cli explain.")
+vis("nids-v-mmz", "Features the multimodz specialist flagged", DEC, "histogram",
     [count(label="Decisions"),
      terms("2", "explanation.multimodz.top.feature.keyword", 10, "segment", label="Feature")],
     "explanation.multimodz.alarm : true",
     xy(horizontal=True, legend=False, y_title="Decisions with the feature in its top 3"))
-vis("nids-v-drivers", "Detector percentiles", DEC, "histogram",
+vis("nids-v-drivers", "Detector percentiles on explained decisions", DEC, "histogram",
     [metric(str(i + 1), "avg", f"explanation.drivers.{d}", d)
      for i, d in enumerate(["lof", "gmm_5", "gmm_10", "gmm_50", "multimodz"])],
-    EXPLAINED, xy(mode="normal", y_title="Mean percentile on explained decisions",
-                  legend_pos="right"))
+    EXPLAINED, xy(mode="normal", y_title="Mean percentile", legend_pos="top"))
 vis("nids-v-terms", "What makes up the fused score", DEC, "histogram",
     [metric(str(i + 1), "avg", f"explanation.fused_terms.{d}", d)
      for i, d in enumerate(["lof", "gmm_5", "gmm_10", "gmm_50"])],
-    EXPLAINED, xy(mode="normal", y_title="Mean weighted term", legend_pos="right"))
+    EXPLAINED, xy(mode="normal", y_title="Mean weighted term", legend_pos="top"),
+    desc="Weights: lof 0.35, gmm_5 0.25, gmm_50 0.20, gmm_10 0.20.")
 vis("nids-v-fused-hist", "Fused score of attack decisions", DEC, "histogram",
-    [count(label="Attack decisions"),
-     {"id": "2", "enabled": True, "type": "histogram", "schema": "segment",
-      "params": {"field": "fused", "interval": 0.05, "min_doc_count": False,
-                 "has_extended_bounds": False, "extended_bounds": {},
-                 "customLabel": "Fused score"}}],
-    ATTACK, xy(legend=False, y_title="Attack decisions", x_title="Fused score"))
-
-# Who is involved
-section("nids-v-sec-who", "Who is involved",
-        "Hosts on this network that raised alarms, the incidents they were grouped into, "
-        "and any multi-stage patterns the correlator tagged.")
+    [count(label="Attack decisions"), fused_hist()],
+    ATTACK, xy(legend=False, y_title="Attack decisions", x_title="Fused score"),
+    desc="Bars below 0.99 are multimodz-only alarms; the gate's D37 rule targets those "
+         "under 0.90.")
 vis("nids-v-sources", "Source hosts", DEC, "table",
     [count(label="Alarms"), terms("2", "attrs.src_ip.keyword", 15, label="Source host"),
      {"id": "3", "enabled": True, "type": "cardinality", "schema": "metric",
       "params": {"field": "attrs.dst_ip.keyword", "customLabel": "Destinations"}}],
-    ATTACK, TABLE)
+    ATTACK, TABLE, desc="Many destinations from one source suggests scanning; see sweep "
+                        "events on Incidents & correlation.")
 vis("nids-v-inc-services", "Incidents by destination", INC, "table",
     [count(label="Incidents"), terms("2", "dst_ip.keyword", 15, label="Destination"),
      terms("3", "signature.keyword", 3, label="Signature"),
      metric("4", "sum", "n_decisions", "Decisions"), metric("5", "max", "score.max", "Top score")],
     "", TABLE)
-vis("nids-v-corr-rules", "Correlation rules", COR, "pie",
-    [count(label="Tags"), terms("2", "rule.keyword", 10, "segment", label="Rule")], "",
-    donut("bottom"))
+search("nids-s-incidents", "Latest incidents", INC,
+       ["incident_id", "src_ip", "dst_ip", "signature", "n_decisions", "score.max",
+        "close_reason", "correlation.background_suspect", "explanation.summary"],
+       desc="Newest first. background_suspect true = demoted by the background tagger.")
 
-# Is the sensor healthy
-section("nids-v-sec-health", "Is the sensor healthy",
-        "Scoring should stay well under 50 ms at the 95th percentile, and nearly all "
-        "decisions should land on a confident route. A gap in volume means capture stopped.")
-vis("nids-v-latency", "Scoring latency", DEC, "line",
+dashboard("nids-alarms", "NIDS alarms",
+          "Live NIDS attack decisions, their explanations and the hosts involved.",
+          "Live attack decisions from the frozen D28 detector. Read top to bottom: "
+          "what is alarming, why it alarmed, who is involved.", [
+    ("nids-v-alarms", V, 0, 0, 8, 8), ("nids-v-incidents", V, 8, 0, 8, 8),
+    ("nids-v-explained", V, 16, 0, 8, 8), ("nids-v-degraded", V, 24, 0, 8, 8),
+    ("nids-v-controls", V, 32, 0, 16, 8),
+    ("nids-v-timeline", V, 0, 8, 30, 13), ("nids-v-services", V, 30, 8, 18, 13),
+    ("nids-v-heatmap", V, 0, 21, 48, 13),
+    ("nids-v-summaries", V, 0, 34, 28, 14), ("nids-v-mmz", V, 28, 34, 20, 14),
+    ("nids-v-drivers", V, 0, 48, 16, 12), ("nids-v-terms", V, 16, 48, 16, 12),
+    ("nids-v-fused-hist", V, 32, 48, 16, 12),
+    ("nids-v-sources", V, 0, 60, 18, 14), ("nids-v-inc-services", V, 18, 60, 30, 14),
+    ("nids-s-incidents", S, 0, 74, 48, 13),
+])
+
+# 5. Incidents & correlation ---------------------------------------------------
+SHOWN = "not correlation.background_suspect : true"
+DEMOTED = "correlation.background_suspect : true"
+tile("nids-ic-k-inc", "Incidents", INC, "closed")
+tile("nids-ic-k-shown", "Shown to SOC", INC, "not background", SHOWN, ranges=ACT)
+tile("nids-ic-k-demoted", "Demoted", INC, "tagged background", DEMOTED)
+tile("nids-ic-k-corrob", "Corroborated", INC, "kept by evidence",
+     "correlation.corroborated_by : *")
+tile("nids-ic-k-sweeps", "Scans", COR, "sweep events", 'type.keyword : "sweep_event"',
+     ranges=ACT)
+tile("nids-ic-k-beacons", "Beacon pairs", COR, "experimental", 'type.keyword : "beacon_pair"')
+
+vis("nids-ic-shown-time", "Incidents over time, shown vs demoted", INC, "histogram",
+    [count(label="Incidents"), date_hist(),
+     {"id": "3", "enabled": True, "type": "filters", "schema": "group",
+      "params": {"filters": [{"input": {"query": SHOWN, "language": "kuery"}, "label": "Shown"},
+                             {"input": {"query": DEMOTED, "language": "kuery"},
+                              "label": "Demoted"}]}}],
+    "", xy(y_title="Incidents", legend_pos="top"),
+    desc="Demoted = the background tagger matched burst_repeat (5 closes in 10 min) or "
+         "long_persistent (group alive 30 min). Demoted incidents are never deleted; an "
+         "incident backed by the channel's own sweep, beacon or DNS evidence is never "
+         "demoted.")
+vis("nids-ic-close", "How incidents closed", INC, "pie",
+    [count(label="Incidents"), terms("2", "close_reason.keyword", 5, "segment",
+                                     label="Close reason")], "", donut("bottom"),
+    desc="gap: 60 s without a new attack decision. lifetime: 15 min cap. "
+         "end_of_run: the service stopped.")
+vis("nids-ic-pairs", "Shown incidents by host pair", INC, "table",
+    [count(label="Incidents"), terms("2", "src_ip.keyword", 10, label="Source"),
+     terms("3", "dst_ip.keyword", 5, label="Destination"),
+     metric("4", "max", "score.max", "Top score"), metric("5", "sum", "n_decisions", "Decisions")],
+    SHOWN, TABLE)
+vis("nids-ic-sig", "Incidents over time, by signature", INC, "histogram",
+    [count(label="Incidents"), date_hist(),
+     terms("3", "signature.keyword", 5, "group", label="Signature")],
+    "", xy(y_title="Incidents", legend_pos="top"))
+vis("nids-ic-sweeps", "Scans (sweep events)", COR, "table",
+    [count(label="Events"), terms("2", "src_ip.keyword", 10, label="Scanner"),
+     terms("3", "kind.keyword", 2, label="Kind"),
+     metric("4", "max", "n_distinct_ports", "Ports"), metric("5", "max", "n_distinct_ips", "Hosts"),
+     metric("6", "sum", "verdict_mix.attack", "Attack verdicts")],
+    'type.keyword : "sweep_event"', TABLE,
+    desc="One source touching 50 or more ports (vertical) or hosts (horizontal) within 60 s. "
+         "Attack verdicts can be 0: bare SYN probes often score normal per flow.")
+vis("nids-ic-beacons", "Beacon pairs", COR, "table",
+    [count(label="Fires"), terms("2", "client_ip.keyword", 10, label="Client"),
+     terms("3", "server_ip.keyword", 5, label="Server"),
+     terms("4", "service_port.keyword", 3, label="Port"),
+     metric("5", "avg", "median_fused", "Median fused")],
+    'type.keyword : "beacon_pair"', TABLE,
+    desc="Experimental. A pair whose fused score holds steady at 0.980-0.990, the shape of "
+         "the dnscat2 tunnel. Re-fires at most every 15 min. Never alert on a beacon alone.")
+vis("nids-ic-tags", "Background tags over time, by rule", COR, "histogram",
+    [count(label="Tags"), date_hist(), terms("3", "rule.keyword", 3, "group", label="Rule")],
+    'type.keyword : "background_tag"', xy(y_title="Tags", legend_pos="top"))
+vis("nids-ic-tag-groups", "Most-demoted groups", COR, "table",
+    [count(label="Tags"), terms("2", "group_key.keyword", 12, label="Group")],
+    'type.keyword : "background_tag"', TABLE,
+    desc="Group = source, destination, reason, protocol. A group at the top is recurring "
+         "traffic; check it once, then let the tagger keep it quiet.")
+search("nids-s-corr-events", "Correlation events", COR,
+       ["type", "event_id", "kind", "src_ip", "client_ip", "server_ip", "n_distinct_ports",
+        "n_distinct_ips", "median_fused"], 'not type.keyword : "background_tag"',
+       desc="Sweeps, beacons and unexpected-DNS events, newest first. Tags are excluded.")
+
+dashboard("nids-incidents-correlation", "NIDS incidents & correlation",
+          "Incidents shown vs demoted, scans, beacon pairs and background tags.",
+          "What reaches you: incidents not tagged as background, plus the correlation "
+          "events. Demoted incidents stay searchable here.", [
+    ("nids-ic-k-inc", V, 0, 0, 8, 8), ("nids-ic-k-shown", V, 8, 0, 8, 8),
+    ("nids-ic-k-demoted", V, 16, 0, 8, 8), ("nids-ic-k-corrob", V, 24, 0, 8, 8),
+    ("nids-ic-k-sweeps", V, 32, 0, 8, 8), ("nids-ic-k-beacons", V, 40, 0, 8, 8),
+    ("nids-ic-shown-time", V, 0, 8, 30, 13), ("nids-ic-close", V, 30, 8, 18, 13),
+    ("nids-ic-pairs", V, 0, 21, 24, 14), ("nids-ic-sig", V, 24, 21, 24, 14),
+    ("nids-ic-sweeps", V, 0, 35, 24, 13), ("nids-ic-beacons", V, 24, 35, 24, 13),
+    ("nids-ic-tags", V, 0, 48, 30, 12), ("nids-ic-tag-groups", V, 30, 48, 18, 12),
+    ("nids-s-corr-events", S, 0, 60, 48, 12),
+], time_from="now-7d")
+
+# 6. Gate review ---------------------------------------------------------------
+tile("nids-gr-k-all", "Would drop", GATE, "attack decisions")
+tile("nids-gr-k-mm", "D37 floor", GATE, "multimodz, fused < 0.90",
+     'rule.keyword : "mm_floor"')
+tile("nids-gr-k-mc", "D38 multicast", GATE, "multicast or broadcast", 'rule.keyword : "mcast"')
+tile("nids-gr-k-att", "All attack decisions", DEC, "for comparison", ATTACK)
+vis("nids-gr-time", "Would-drop decisions over time, by rule", GATE, "histogram",
+    [count(label="Decisions"), date_hist(), terms("3", "rule.keyword", 2, "group", label="Rule")],
+    "", xy(y_title="Decisions", legend_pos="top"))
+vis("nids-gr-fused", "Fused score of would-drop decisions", GATE, "histogram",
+    [count(label="Decisions"), fused_hist()],
+    "", xy(legend=False, y_title="Decisions", x_title="Fused score"),
+    desc="D37 only ever drops below 0.90. The tall bar near 0.97+ is D38 multicast traffic.")
+vis("nids-gr-dests", "Would-drop destinations", GATE, "table",
+    [count(label="Decisions"), terms("2", "dst_ip.keyword", 15, label="Destination"),
+     terms("3", "dst_port.keyword", 3, label="Port"), terms("4", "rule.keyword", 2, label="Rule"),
+     metric("5", "max", "fused", "Highest fused")], "", TABLE,
+    desc="Scan this list for anything you would want as an incident. If there is none "
+         "after 7 days, the gate can move to enforce.")
+search("nids-s-gate", "Gate log", GATE, ["ts", "rule", "dst_ip", "dst_port", "fused", "mode", "key"],
+       desc="Every would-drop decision, newest first. mode shadow = nothing was dropped.")
+gate_rows = [
+    ("nids-gr-k-all", V, 0, 0, 12, 8), ("nids-gr-k-mm", V, 12, 0, 12, 8),
+    ("nids-gr-k-mc", V, 24, 0, 12, 8), ("nids-gr-k-att", V, 36, 0, 12, 8),
+    ("nids-gr-time", V, 0, 8, 30, 13), ("nids-gr-fused", V, 30, 8, 18, 13),
+    ("nids-gr-dests", V, 0, 21, 48, 13),
+    ("nids-s-gate", S, 0, 34, 48, 12),
+]
+if "nids-triage" in AVAIL:
+    vis("nids-gr-tri", "Triage changes, by rule", TRI, "table",
+        [count(label="Decisions"), terms("2", "rule_id.keyword", 15, label="Rule"),
+         terms("3", "kind.keyword", 2, label="Kind"),
+         terms("4", "triage_route.keyword", 2, label="New route")], "", TABLE,
+        desc="ALLOW rules move known-benign normal or uncertain decisions to "
+             "confident_normal. IOC rules turn any decision touching a known-bad "
+             "indicator into an incident.")
+    gate_rows.append(("nids-gr-tri", V, 0, 46, 48, 12))
+dashboard("nids-gate-review", "NIDS gate review",
+          "What the D37/D38 incident gate would drop in shadow mode (7-day review).",
+          "The incident gate runs in shadow mode: these attack decisions would be kept out "
+          "of incidents. Nothing is dropped yet. Switch to enforce only after a 7-day review "
+          "finds nothing here you would want as an incident.", gate_rows, time_from="now-7d")
+
+# 7. Engine vs D28 -------------------------------------------------------------
+tile("nids-en-k-scored", "Scored by engine", ENG, "decisions", "scored : true")
+tile("nids-en-k-attack", "Engine attacks", ENG, "both models agree",
+     'ensemble.verdict.keyword : "attack"')
+tile("nids-en-k-both", "Both say attack", ENGREP, "",
+     agg=metric("1", "sum", "agreement.both_attack", "NIDS and engine"))
+tile("nids-en-k-d28", "D28 only", ENGREP, "",
+     agg=metric("1", "sum", "agreement.d28_only", "NIDS alarmed alone"))
+tile("nids-en-k-eng", "Engine only", ENGREP, "",
+     agg=metric("1", "sum", "agreement.engine_only", "engine alarmed alone"))
+vis("nids-en-time", "Engine verdicts over time", ENG, "histogram",
+    [count(label="Decisions"), date_hist(),
+     terms("3", "ensemble.verdict.keyword", 2, "group", label="Verdict")],
+    "", xy(y_title="Decisions", legend_pos="top"))
+vis("nids-en-scores", "Mean model score over time", ENG, "histogram",
+    [metric("1", "avg", "models.knn25_dist.score", "knn25_dist"),
+     metric("3", "avg", "models.hist_gb.score", "hist_gb"), date_hist()],
+    "scored : true", xy(mode="normal", y_title="Score", legend_pos="top"),
+    desc="Each model alarms above its own frozen threshold (knn25_dist 0.614).")
+vis("nids-en-runs", "Agreement per run", ENGREP, "table",
+    [metric("1", "max", "scored", "Scored"),
+     terms("2", "run_id.keyword", 15, label="Run", order_by="_key"),
+     metric("3", "max", "agreement.both_attack", "Both"),
+     metric("4", "max", "agreement.d28_only", "D28 only"),
+     metric("5", "max", "agreement.engine_only", "Engine only"),
+     metric("6", "max", "latency_ms.p99", "p99 ms")], "", TABLE)
+vis("nids-en-alerts", "Flows the engine called attack", ENG, "table",
+    [count(label="Decisions"), terms("2", "key.keyword", 15, label="Flow key"),
+     metric("3", "max", "models.knn25_dist.score", "knn25"),
+     metric("4", "max", "models.hist_gb.score", "hist_gb")],
+    'ensemble.verdict.keyword : "attack"', TABLE,
+    desc="Search the flow key on the Alarms board to see what the NIDS said about it.")
+dashboard("nids-engine-compare", "NIDS engine vs D28",
+          "Advisory engine sidecar verdicts and their agreement with the D28 detector.",
+          "A second opinion from two supervised models that must both agree to say attack. "
+          "Advisory only: it never changes a NIDS verdict.", [
+    ("nids-en-k-scored", V, 0, 0, 10, 8), ("nids-en-k-attack", V, 10, 0, 10, 8),
+    ("nids-en-k-both", V, 20, 0, 9, 8), ("nids-en-k-d28", V, 29, 0, 10, 8),
+    ("nids-en-k-eng", V, 39, 0, 9, 8),
+    ("nids-en-time", V, 0, 8, 24, 13), ("nids-en-scores", V, 24, 8, 24, 13),
+    ("nids-en-runs", V, 0, 21, 24, 14), ("nids-en-alerts", V, 24, 21, 24, 14),
+], time_from="now-7d")
+
+# 8. Sensor & runs -------------------------------------------------------------
+tile("nids-sr-k-runs", "Runs", RUNREP, "",
+     agg={"id": "1", "enabled": True, "type": "cardinality", "schema": "metric",
+          "params": {"field": "run_id.keyword", "customLabel": "service starts"}})
+tile("nids-sr-k-flows", "Flows scored", RUNREP, "",
+     agg=metric("1", "sum", "flows", "across runs"))
+vis("nids-sr-k-lat", "Scoring latency", DEC, "metric",
+    [metric("1", "percentiles", "scoring_latency_ms", "ms", percents=[95])], "",
+    kpi(LATENCY))
+tile("nids-sr-k-err", "Ingest errors", RUNREP, "",
+     agg=metric("1", "sum", "ingest_errors.ingest_errors_total", "should stay 0"), ranges=ACT)
+tile("nids-sr-k-degraded", "Degraded", DEC, "scored without Suricata", "degraded : true",
+     ranges=ACT)
+tile("nids-sr-k-drift", "Drift alarms", LOOP, "PSI over threshold",
+     'type.keyword : "d7_trigger" and fires : true')
+vis("nids-sr-runs", "Runs", RUNREP, "table",
+    [metric("1", "max", "flows", "Flows"),
+     terms("2", "run_id.keyword", 20, label="Run", order_by="_key"),
+     metric("3", "max", "route_counts.confident_attack", "Attack"),
+     metric("4", "max", "route_counts.uncertain", "Uncertain"),
+     metric("5", "max", "aggregation.incidents", "Incidents"),
+     metric("6", "max", "ingest_errors.ingest_errors_total", "Errors"),
+     metric("7", "max", "budgets.scoring_p99_ms", "p99 ms")], "", TABLE,
+    desc="A new run starts at every service restart or network change. Incidents shows - "
+         "while a run is still going; the final report fills it when the run stops.")
+vis("nids-v-latency", "Scoring latency over time", DEC, "line",
     [metric("1", "percentiles", "scoring_latency_ms", "Latency", percents=[50, 95]), date_hist()],
-    "", xy("line", mode="normal", y_title="ms", legend_pos="top"))
-vis("nids-v-volume", "Decisions scored", DEC, "area",
+    "", xy("line", mode="normal", y_title="ms", legend_pos="top"),
+    desc="Should stay well under 50 ms at p95.")
+vis("nids-v-volume", "Decisions scored over time", DEC, "area",
     [count(label="Decisions"), date_hist(), terms("3", "emitter.keyword", 5, "group",
                                                   label="Emitter")],
-    "", xy("area", mode="stacked", y_title="Decisions", legend_pos="top"))
+    "", xy("area", mode="stacked", y_title="Decisions", legend_pos="top"),
+    desc="A gap means capture stopped. sweep = idle-flow timeout, flush = end of run.")
 vis("nids-v-routes", "All decisions by route", DEC, "pie",
     [count(label="Decisions"), terms("2", "route.keyword", 5, "segment", label="Route")], "",
     donut("bottom"))
+vis("nids-sr-psi", "Score drift (PSI) per check", LOOP, "histogram",
+    [metric("1", "max", "psi.psi_fused", "PSI"), metric("3", "max", "psi.threshold", "threshold"),
+     date_hist()], 'type.keyword : "d7_trigger"',
+    xy(mode="normal", y_title="PSI of fused score", legend_pos="top"),
+    desc="Drift is logged only; the model is never retrained (update_denied).")
+vis("nids-sr-ifaces", "Capture interface changes", LOOP, "table",
+    [count(label="Events"), terms("2", "type.keyword", 5, label="Event"),
+     terms("3", "iface.keyword", 5, label="Interface"), terms("4", "to.keyword", 5, label="Moved to")],
+    'type.keyword : "iface_selected" or type.keyword : "iface_changed"', TABLE)
+dashboard("nids-sensor-runs", "NIDS sensor & runs",
+          "Per-run reports, capture interface changes, drift and scoring health.",
+          "Is the sensor capturing and scoring normally? One row per run below; errors and "
+          "degraded scoring should stay at 0.", [
+    ("nids-sr-k-runs", V, 0, 0, 8, 8), ("nids-sr-k-flows", V, 8, 0, 8, 8),
+    ("nids-sr-k-lat", V, 16, 0, 8, 8), ("nids-sr-k-err", V, 24, 0, 8, 8),
+    ("nids-sr-k-degraded", V, 32, 0, 8, 8), ("nids-sr-k-drift", V, 40, 0, 8, 8),
+    ("nids-sr-runs", V, 0, 8, 48, 15),
+    ("nids-v-latency", V, 0, 23, 24, 12), ("nids-v-volume", V, 24, 23, 24, 12),
+    ("nids-v-routes", V, 0, 35, 14, 12), ("nids-sr-psi", V, 14, 35, 18, 12),
+    ("nids-sr-ifaces", V, 32, 35, 16, 12),
+], time_from="now-7d")
 
-# latest incidents (saved search)
-call("POST", "/api/saved_objects/search/nids-s-incidents?overwrite=true", {
-    "attributes": {
-        "title": "Latest incidents",
-        "columns": ["incident_id", "src_ip", "dst_ip", "signature", "n_decisions",
-                    "score.max", "close_reason", "explanation.summary"],
-        "sort": [["@timestamp", "desc"]], "description": "", "version": 1,
-        "kibanaSavedObjectMeta": {"searchSourceJSON": json.dumps({
-            "query": {"query": "", "language": "kuery"}, "filter": [],
-            "indexRefName": INDEX_REF})}},
-    "references": [{"name": INDEX_REF, "type": "index-pattern", "id": INC}]})
+# 9. retire saved objects from earlier layouts (404 = already gone) -----------
+OBSOLETE = ["nids-v-header", "nids-v-sec-what", "nids-v-sec-why", "nids-v-sec-who",
+            "nids-v-sec-health", "nids-v-corr-count", "nids-v-latency-kpi", "nids-v-corr-rules",
+            "nids-ic-intro", "nids-ic-sec-inc", "nids-ic-sec-corr", "nids-gr-intro",
+            "nids-gr-sec-tri", "nids-en-intro", "nids-sr-intro", "nids-sr-k-dup", "nids-sr-loop"] + \
+           [f"nids-v-nav-{b}" for b, _ in BOARDS]
+for oid in OBSOLETE:
+    try:
+        call("DELETE", f"/api/saved_objects/visualization/{oid}")
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
 
-# 4. dashboard -----------------------------------------------------------------
-V, S = "visualization", "search"
-# (id, type, x, y, w, h, show_title) — 48-column grid
-layout = [
-    ("nids-v-header", V, 0, 0, 30, 9, False), ("nids-v-controls", V, 30, 0, 18, 9, True),
-    ("nids-v-alarms", V, 0, 9, 12, 7, True), ("nids-v-incidents", V, 12, 9, 7, 7, True),
-    ("nids-v-explained", V, 19, 9, 7, 7, True), ("nids-v-corr-count", V, 26, 9, 7, 7, True),
-    ("nids-v-latency-kpi", V, 33, 9, 8, 7, True), ("nids-v-degraded", V, 41, 9, 7, 7, True),
-
-    ("nids-v-sec-what", V, 0, 16, 48, 3, False),
-    ("nids-v-timeline", V, 0, 19, 30, 13, True), ("nids-v-services", V, 30, 19, 18, 13, True),
-    ("nids-v-heatmap", V, 0, 32, 48, 14, True),
-
-    ("nids-v-sec-why", V, 0, 46, 48, 4, False),
-    ("nids-v-summaries", V, 0, 50, 28, 14, True), ("nids-v-mmz", V, 28, 50, 20, 14, True),
-    ("nids-v-drivers", V, 0, 64, 16, 12, True), ("nids-v-terms", V, 16, 64, 16, 12, True),
-    ("nids-v-fused-hist", V, 32, 64, 16, 12, True),
-
-    ("nids-v-sec-who", V, 0, 76, 48, 3, False),
-    ("nids-v-sources", V, 0, 79, 16, 14, True), ("nids-v-inc-services", V, 16, 79, 20, 14, True),
-    ("nids-v-corr-rules", V, 36, 79, 12, 14, True),
-    ("nids-s-incidents", S, 0, 93, 48, 12, True),
-
-    ("nids-v-sec-health", V, 0, 105, 48, 3, False),
-    ("nids-v-latency", V, 0, 108, 18, 12, True), ("nids-v-volume", V, 18, 108, 18, 12, True),
-    ("nids-v-routes", V, 36, 108, 12, 12, True),
-]
-panels, refs = [], []
-for n, (oid, otype, x, y, w, h, show_title) in enumerate(layout):
-    pid = str(n + 1)
-    cfg = {} if show_title else {"hidePanelTitles": True}
-    panels.append({"version": "2.0.0", "panelIndex": pid, "embeddableConfig": cfg,
-                   "gridData": {"x": x, "y": y, "w": w, "h": h, "i": pid},
-                   "panelRefName": f"panel_{n}"})
-    refs.append({"name": f"panel_{n}", "type": otype, "id": oid})
-
-call("POST", "/api/saved_objects/dashboard/nids-alarms?overwrite=true", {
-    "attributes": {
-        "title": "NIDS alarms",
-        "description": "Live NIDS alarms, incidents and --explain explanations (lab OpenSearch).",
-        "panelsJSON": json.dumps(panels),
-        "optionsJSON": json.dumps({"useMargins": True, "hidePanelTitles": False}),
-        "timeRestore": True, "timeFrom": "now-24h", "timeTo": "now",
-        "refreshInterval": {"pause": False, "value": 60000},
-        "version": 1,
-        "kibanaSavedObjectMeta": {"searchSourceJSON": json.dumps(
-            {"query": {"query": "", "language": "kuery"}, "filter": []})}},
-    "references": refs})
-
-# 5. advanced settings ---------------------------------------------------------
+# 10. advanced settings ---------------------------------------------------------
 call("POST", "/api/opensearch-dashboards/settings",
      {"changes": {"courier:ignoreFilterIfFieldNotInIndex": True, "theme:darkMode": True}})
-print(f"{len(layout)} panels -> {OSD}/app/dashboards#/view/nids-alarms")
