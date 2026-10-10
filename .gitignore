@@ -6,3 +6,4 @@ out/
 *.csv
 tests/fixtures/lab_attacks/pcaps/
 tests/lab_docker/pcaps/
+.venv/

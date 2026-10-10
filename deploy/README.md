@@ -1,0 +1,33 @@
+# VPS deploy
+
+One-command install on an Ubuntu / Debian VPS (run as root).
+
+```bash
+git clone git@github.com:Ahmed-Ihsan/mini-NIDS.git /opt/nids
+sudo /opt/nids/deploy/install.sh
+```
+
+Options: `--iface IF` (default: interface of the IPv4 default route),
+`--no-engine` (skip the advisory engine sidecar), `--no-observability`
+(skip Docker / OpenSearch / Dashboards / Fluent Bit).
+
+It installs Suricata, `uv` + Python 3.14 with the exact `requirements.txt`
+pins, runs `nids.cli verify`, generates system units `nids.service` /
+`engine.service` from `service/` with this clone's paths, and starts the
+`deploy/observability` stack (loopback-only, see its `NOT_PRODUCT.md`).
+Re-running it is safe.
+
+Update: `cd /opt/nids && git pull && sudo deploy/install.sh`
+
+Dashboard: `ssh -L 5601:127.0.0.1:5601 root@<VPS_IP>` then
+http://localhost:5601. Never expose 9200/5601 publicly — the OpenSearch
+security plugin is disabled.
+
+Needs ≥ 4 GB RAM with observability (on less, the OpenSearch heap is
+shrunk to 512 MB). A VPS only sees its own traffic; the frozen models were
+trained on the lab LAN, so expect false positives — the gate stays in
+shadow mode.
+
+`deploy/observability/` is a vendored copy of the lab observability layer:
+not part of the product, not pinned in `PRODUCT_MANIFEST.json`, no imports
+either way (`deploy/observability/NOT_PRODUCT.md`).

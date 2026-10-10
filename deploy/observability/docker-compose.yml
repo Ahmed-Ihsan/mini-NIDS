@@ -1,0 +1,61 @@
+# nids-observability — NOT part of the NIDS V1.9 product (see NOT_PRODUCT.md)
+# Lab-local observability layer: reads NIDS evidence READ-ONLY, indexes it
+# into OpenSearch. If this stack is down, the NIDS is unaffected.
+name: nids-observability
+
+services:
+  opensearch:
+    image: opensearchproject/opensearch:2
+    restart: unless-stopped
+    environment:
+      - discovery.type=single-node
+      - DISABLE_SECURITY_PLUGIN=true
+      - bootstrap.memory_lock=true
+      - OPENSEARCH_JAVA_OPTS=-Xms1g -Xmx1g
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    ports:
+      # lab-only: bound to loopback; never expose 9200 with security disabled
+      - "127.0.0.1:9200:9200"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:9200 >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  dashboards:
+    image: opensearchproject/opensearch-dashboards:2
+    restart: unless-stopped
+    environment:
+      - OPENSEARCH_HOSTS=["http://opensearch:9200"]
+      - DISABLE_SECURITY_DASHBOARDS_PLUGIN=true
+    ports:
+      # lab-only: bound to loopback; never expose 5601 with security disabled
+      - "127.0.0.1:5601:5601"
+    depends_on:
+      opensearch:
+        condition: service_healthy
+
+  shipper:
+    # filebeat-oss 7.17 is INCOMPATIBLE with OpenSearch (its /_license probe
+    # is rejected with 400). Fluent Bit ships the official `opensearch` output.
+    image: fluent/fluent-bit:3.2
+    restart: unless-stopped
+    command: ["-c", "/fluent-bit/etc/fluent-bit.conf"]
+    user: root
+    volumes:
+      - ./fluent-bit.conf:/fluent-bit/etc/fluent-bit.conf:ro
+      - ./nids-parsers.conf:/fluent-bit/etc/nids-parsers.conf:ro
+      # persistent sqlite offset DB: guarantees no re-index after restart
+      - ./state:/state
+      # READ-ONLY mount of the NIDS evidence tree — the only bridge to the product
+      - type: bind
+        source: ${NIDS_OUT_DIR:-../../out}
+        target: /out
+        read_only: true
+    depends_on:
+      opensearch:
+        condition: service_healthy
