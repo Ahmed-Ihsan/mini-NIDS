@@ -96,7 +96,7 @@
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
       "product/v1.9/nids/correlation.py": {
-        "sha256": "9a3d305a77a7a55e06771e8d7ba1c6f41df9f65dcf233ce0e784ed0f761b5f00",
+        "sha256": "6de68073df04aca32a69bdf90657abe2dabba2df9795ac983a907a0834658faa",
         "state": "extracted",
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },

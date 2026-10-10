@@ -197,6 +197,59 @@ class SweepVertical(unittest.TestCase):
         self.assertEqual(e["n_distinct_ports"], 60)
         self.assertEqual(e["n_decisions"], 60)
 
+    def test_continuing_scan_is_not_emitted_before_its_quiet(self):
+        # 2026-10-10 fix: the due-heap entry is computed at ARMING
+        # (last_ts + QUIET_S); a scan that keeps going must NOT be
+        # emitted when that stale due passes — quiet is proven only by
+        # QUIET_S of event time after the key's CURRENT last_ts. Pre-fix
+        # this emitted at 1014.8 with 75/200 ports and lost the rest.
+        c = SweepCorrelator()
+        events = []
+        for i in range(200):          # 1 new port / 0.2 s, never quiet
+            ts = 1000.0 + i * 0.2
+            c.submit(_sweep_rec(ts, i + 1), events.append)
+            c.submit(_sweep_rec(ts + 0.01, 443, src="8.8.8.8",
+                                dst="10.0.0.7"), events.append)
+        self.assertEqual(events, [])  # still scanning at 1039.8
+        # foreign decision proving QUIET_S after the scan's last decision
+        c.submit(_sweep_rec(1045.0, 443, src="8.8.8.8", dst="10.0.0.7"),
+                 events.append)
+        self.assertEqual(len(events), 1)
+        e = events[0]
+        self.assertEqual(e["n_distinct_ports"], 200)
+        self.assertEqual(e["n_decisions"], 200)
+        self.assertEqual(e["first_ts"], 1000.0)
+        self.assertEqual(e["last_ts"], 1000.0 + 199 * 0.2)
+
+    def test_continuing_scan_alone_drains_complete(self):
+        # same shape with no foreign traffic: the scan's OWN decisions
+        # must not pop its stale due entry either; drain emits it whole
+        c = SweepCorrelator()
+        events = []
+        for i in range(200):
+            c.submit(_sweep_rec(1000.0 + i * 0.2, i + 1), events.append)
+        self.assertEqual(events, [])
+        c.drain(events.append)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["n_distinct_ports"], 200)
+        self.assertEqual(events[0]["n_decisions"], 200)
+
+    def test_scan_longer_than_period_still_emits_at_period(self):
+        # the period law is unchanged: a never-quiet scan emits once its
+        # emission period (T_V from arming) expires, via the heap
+        c = SweepCorrelator()
+        events = []
+        i = 0
+        while not events and i < 2000:   # 1 port / 0.5 s; arms at 1024.5
+            c.submit(_sweep_rec(1000.0 + i * 0.5, i + 1), events.append)
+            i += 1
+        self.assertEqual(len(events), 1)
+        e = events[0]
+        # emitted by the first decision at ts >= armed (1024.5) + 60
+        self.assertEqual(1000.0 + (i - 1) * 0.5, 1084.5)
+        self.assertEqual(e["first_ts"], 1000.0)
+        self.assertGreaterEqual(e["n_distinct_ports"], 50)
+
     def test_future_stamped_stray_cannot_distort_episode_truth(self):
         # A same-key decision stamped in the future of the burst must
         # not erase the burst's span: first_ts/last_ts are the EPISODE
@@ -516,7 +569,10 @@ class PipelineCorrelation(unittest.TestCase):
                                     dport=10000 + i), "gc")
             p.handle_flow(_flow(1005.0, 0.95), "gc")    # attack
             p.handle_flow(_flow(1005.5, 0.95), "gc")    # attack
-            p.handle_flow(_flow(1008.0, 0.10), "gc")    # quiet driver
+            # quiet driver: >= QUIET_S after the last sweep decision
+            # (1005.5). Was 1008.0 (only 2.5 s) — it "passed" only via
+            # the stale arming-time due, the 2026-10-10 bug.
+            p.handle_flow(_flow(1011.0, 0.10), "gc")
             rep = p.run_common_tail({"packets": 0})
             self.assertEqual(rep["correlation"]["sweep_events"], 1)
             self.assertEqual(rep["correlation"]["background_tags"], 0)
@@ -525,7 +581,7 @@ class PipelineCorrelation(unittest.TestCase):
                      (Path(td) / "correlation.jsonl").read_text()
                      .splitlines()]
             self.assertEqual(lines[0]["type"], "sweep_event")
-            # the 1008 driver PROVES quiet and emits the episode BEFORE
+            # the 1011 driver PROVES quiet and emits the episode BEFORE
             # joining it: evidence = 60 sweep + 2 attack decisions
             self.assertEqual(lines[0]["n_distinct_ports"], 61)
             self.assertEqual(lines[0]["n_decisions"], 62)
@@ -535,7 +591,7 @@ class PipelineCorrelation(unittest.TestCase):
                     (Path(td) / "incidents.jsonl").read_text()
                     .splitlines()]
             self.assertEqual(len(incs), 1)   # closed end_of_run
-            # the sweep event emitted MID-RUN (quiet proven at 1008), so
+            # the sweep event emitted MID-RUN (quiet proven at 1011), so
             # the incident — closed later — back-joins its id
             self.assertEqual(incs[0]["correlation"]["sweep_event_ids"],
                              ["COR-000001"])

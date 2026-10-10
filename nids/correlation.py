@@ -87,6 +87,14 @@ Provenance
 #           events are now retained for the join, pruned on the same
 #           GC beat as the other join lists).
 #           Spec: docs/superpowers/specs/2026-09-19-temporal-correlation-design.md
+#           2026-10-10 fix (sweep quiet law): _emit_due re-schedules an
+#           armed key whose last_ts advanced past its arming-time due
+#           instead of emitting it — a continuing scan was emitted
+#           mid-scan (measured: 75/200 ports) and its remaining
+#           decisions fell into the cooldown, joining no event. Quiet is
+#           now proven against the key's CURRENT last_ts, as the D29
+#           docstring always stated; the period bound and every spec
+#           section 8 parameter are unchanged.
 """
 import heapq
 import ipaddress
@@ -383,6 +391,16 @@ class SweepCorrelator:
             table = self._vert if kind == "sweep_vertical" else self._horiz
             sk = table.get(keyid)
             if sk is None or sk.armed_since != since:
+                continue
+            # The due was computed from last_ts AT ARMING; a key that
+            # kept receiving decisions has not proven its quiet yet
+            # (2026-10-10 fix: a continuing scan was emitted early and
+            # its remaining decisions fell into the cooldown, joined no
+            # event). Re-schedule at the key's CURRENT due; the period
+            # bound (armed_since + window) is unchanged.
+            due = min(sk.last_ts + QUIET_S, sk.armed_since + sk.window)
+            if due > ts:
+                heapq.heappush(self._due, (due, kind, keyid, since))
                 continue
             sk.touch(ts)               # an emit is activity (GC stamp)
             emit(self._record(sk, kind))
