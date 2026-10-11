@@ -139,6 +139,11 @@
         "sha256": "172dfd47cea28510a459574a798795080a27793a720bb512da4d25c0efc1d8ca",
         "state": "extracted",
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
+      },
+      "product/v1.9/nids/logsetup.py": {
+        "sha256": "005761cc4a034798a45a1fab0fe976d0c2578644b449d7b063531aaa63a6ca69",
+        "state": "extracted",
+        "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       }
     },
     "baseline_commit": "66b3228addabecccf828e79f4517cdbd06252aac"
