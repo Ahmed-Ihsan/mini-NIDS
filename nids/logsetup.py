@@ -24,8 +24,10 @@ Provenance
 #             file (one ERROR on the console) while console logging and
 #             the pipeline continue;
 #           - resolve_options(): flag > env (NIDS_LOG_*) > default;
-#           - shutdown(): bounded drain, the `logsetup.shutdown` record
-#             with the dropped total, handlers closed, hooks restored.
+#           - shutdown(): bounded drain, the `logsetup.shutdown`
+#             record (only once a run dir is attached — it closes the
+#             run's file/journald story) with the dropped total,
+#             handlers closed, hooks restored.
 #           Logs go to stderr only — stdout is never touched. Spec:
 #           docs/superpowers/specs/2026-10-11-application-logging-design.md
 """
@@ -497,7 +499,9 @@ def shutdown(timeout_s: float = SHUTDOWN_TIMEOUT_S) -> None:
     """Flush and stop the listener (bounded by timeout_s), close the
     handlers, remove the queue handler and restore the excepthooks.
     Idempotent. After the drain it writes the `logsetup.shutdown`
-    record carrying the dropped() total — the file's last line."""
+    record carrying the dropped() total — the file's last line — but
+    only when a run dir was attached (a run-less command has no file
+    and no journald story to close)."""
     global _router, _listener, _queue_handler
     listener, router = _listener, _router
     queue_handler, app = _queue_handler, _CTX["app"]
@@ -524,7 +528,13 @@ def shutdown(timeout_s: float = SHUTDOWN_TIMEOUT_S) -> None:
 def _emit_shutdown_record(router: "_Router", app: str) -> None:
     """The `logsetup.shutdown` record goes straight to the router after
     the listener has drained — never through the queue it might have
-    overflowed, so the dropped total is always reported, always last."""
+    overflowed, so the dropped total is always reported, always last.
+    Written ONLY when a run dir is attached: it closes the run's
+    app.jsonl/journald story; a command that never started a run
+    (status, verify, the sims) has nothing to close and must stay
+    quiet on the operator's terminal at the default level."""
+    if _CTX["run_id"] is None:
+        return
     record = logging.LogRecord(app + ".logsetup", logging.INFO,
                                __file__, 0, "%s", ("app log shutdown",), None)
     record.app = app

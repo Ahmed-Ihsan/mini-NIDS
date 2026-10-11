@@ -650,7 +650,11 @@ class CorrSim(unittest.TestCase):
                 with contextlib.redirect_stderr(err):
                     rc = cli.main(["corr-sim", "--runs", str(td)] + extra)
                 self.assertEqual(rc, 2, extra)
-                self.assertTrue(err.getvalue().startswith("nids:"),
+                # V1.11: app-log console lines share stderr (async) —
+                # a refusal print is present (log lines are timestamp-
+                # prefixed, never "nids:"), it is just not first
+                self.assertTrue(any(l.startswith("nids:") for l
+                                    in err.getvalue().splitlines()),
                                 extra)
             self.assertEqual(_snapshot(td), before)
 

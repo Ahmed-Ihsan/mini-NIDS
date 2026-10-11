@@ -268,7 +268,10 @@ class ExplainCLITest(unittest.TestCase):
                 expect_scorer=False)
             self.assertEqual(rc, 2)
             self.assertIn("--record-features", err)
-            self.assertTrue(err.startswith("nids: explain: "))
+            # V1.11: app-log console lines share stderr (async) — the
+            # refusal print itself is unchanged, so it is asserted
+            # present, not first
+            self.assertIn("nids: explain: ", err)
 
     def test_refuse_recorded_null_x_raw(self):
         with tempfile.TemporaryDirectory() as td:

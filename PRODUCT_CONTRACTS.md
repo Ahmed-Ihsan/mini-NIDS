@@ -899,3 +899,74 @@ model; every emitted JSON number is finite (non-finite serializes as
     printed first); 2 refusal.
   - **Read-only:** nothing is ever written under `--run`/`--runs`;
     all seeds pinned — identical input gives byte-identical output.
+
+## 10. Application log (V1.11)
+
+Every `nids` subcommand emits leveled, module-named application logging
+(stdlib `logging`; spec:
+`docs/superpowers/specs/2026-10-11-application-logging-design.md`).
+**App logs never alter a score, verdict, route or any other run file.**
+
+- **stdout/stderr split:** records go to **stderr** as one console
+  line per record (`HH:MM:SS.mmm LEVEL logger event msg k=v` —
+  journald under systemd) and, once a run dir exists, to the JSON
+  file below. stdout of every command is unchanged. Contract refusal
+  prints (`nids: invalid --…: <reason>`, exit 2) stay verbatim
+  stderr `print()`s — they are program output, not log records.
+- **File & rotation:** `<run_dir>/app.jsonl` — one JSON object per
+  line, UTF-8, `sort_keys=True` — rotated at `--log-file-max-mb`
+  (default 50 MB) with up to `--log-file-backups` kept
+  (`app.jsonl.1` … `app.jsonl.5`). Commands that never get a run dir
+  (`status`, `doctor`, `verify`, `iface`, the sims, `explain`,
+  `evaluate`, `queue`) log to stderr only. Records emitted before the
+  attach are buffered (capped at 10 000) and flushed into the file,
+  so it contains the full startup story; with `--no-log-file` no file
+  is ever created. The last line of every run is a `logsetup.shutdown`
+  record carrying the `dropped` total (records lost to queue
+  overflow — callers never block).
+
+### 10.1 Record schema (v1)
+
+| Field | Type | Always | Meaning |
+|---|---|---|---|
+| `ts` | string | ✓ | ISO-8601 UTC with ms, `2026-10-11T04:29:00.123Z` |
+| `level` | string | ✓ | `DEBUG` `INFO` `WARNING` `ERROR` `CRITICAL` |
+| `logger` | string | ✓ | Dotted module name, e.g. `nids.capture` |
+| `msg` | string | ✓ | Human-readable message (already %-formatted) |
+| `event` | string | ✓ | Stable machine key, e.g. `capture.started`; defaults to `logger` + `.log` when not given |
+| `app` | string | ✓ | `nids` or `engine` |
+| `run_id` | string\|null | ✓ | Run id once attached, else `null` |
+| `mode` | string\|null | ✓ | `live` / `replay` / `engine` |
+| `pid`, `thread` | int, string | ✓ | Process id, thread name |
+| `schema` | int | ✓ | `1` |
+| `exc` | object | on error | `{type, message, traceback}` |
+| *extra* | any | optional | Structured fields, e.g. `iface`, `pps`, `queue_depth`, `elapsed_ms`, `flow_key` |
+
+Non-JSON-serializable extras are rendered with `repr()`; the formatter
+never raises (a formatting failure produces a minimal fallback record).
+
+### 10.2 Level semantics
+
+- **CRITICAL** — the process is about to exit abnormally.
+- **ERROR** — an operation failed and data/visibility was lost (with traceback).
+- **WARNING** — degraded but continuing (fallback used, drop, retry, slow).
+- **INFO** — lifecycle and low-rate state changes (≤ ~1 record/10 s steady state).
+- **DEBUG** — internal steps, decisions, timings, periodic detail.
+- **TRACE** (logger `nids.flow.trace`, off unless `--log-trace`) —
+  one record per flow/decision.
+
+### 10.3 Flags (every subcommand, via a shared argparse parent)
+
+| Flag | Env fallback | Default | Effect |
+|---|---|---|---|
+| `--log-level LEVEL` | `NIDS_LOG_LEVEL` | `INFO` | Level for all `nids.*` loggers |
+| `--log-debug a,b,c` | `NIDS_LOG_DEBUG` | — | Force listed loggers (prefix match) to DEBUG |
+| `--log-trace` | `NIDS_LOG_TRACE=1` | off | Enable per-flow `nids.flow.trace` records |
+| `--log-file-max-mb N` | — | `50` | Rotation size |
+| `--log-file-backups N` | — | `5` | Rotated files kept (`app.jsonl.1` … `.5`) |
+| `--no-log-file` | — | off | stderr only |
+
+Precedence: CLI flag > env var > default. An invalid level is a
+startup refusal (`nids: invalid --log-level: <reason>`, exit 2)
+before anything starts. The service unit pins `--log-level INFO`
+explicitly (§8.3 ExecStart) — one place to flip to DEBUG.

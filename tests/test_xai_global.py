@@ -252,7 +252,10 @@ class ExplainGlobalTest(unittest.TestCase):
                 rc, out, err = self.run_cli(argv, expect_scorer=False)
                 self.assertEqual(rc, 2, (argv, err))
                 self.assertEqual(out, "", argv)
-                self.assertTrue(err.startswith("nids: explain: "), argv)
+                # V1.11: app-log console lines share stderr (async) —
+                # the refusal print itself is unchanged, so it is
+                # asserted present, not first
+                self.assertIn("nids: explain: ", err, argv)
                 self.assertIn(needle, err, argv)
 
     # -- read-only ---------------------------------------------------------

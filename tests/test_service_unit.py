@@ -94,6 +94,13 @@ class ServiceUnitWiring(unittest.TestCase):
         self.assertNotIn("wlp0s20f3", argv,
                          "the unit must not pin a concrete interface")
 
+    def test_log_level_info_explicit(self):
+        """V1.11: the unit passes --log-level INFO explicitly — the
+        default documented in one place to flip to DEBUG (logging
+        spec §7), never an implicit default."""
+        argv = _exec_start_argv(_unit())
+        self.assertEqual(argv[argv.index("--log-level") + 1], "INFO")
+
     def test_unit_restart_policy_preserved(self):
         cp = _unit()
         self.assertEqual(cp["Service"].get("Restart"), "on-failure")

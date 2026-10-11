@@ -220,7 +220,23 @@ Provenance
 #               skipped and never read — the sims' law). Exit 0
 #               success, 1 additivity failure (report printed first),
 #               2 refusal; read-only, nothing is ever written under
-#               --runs (spec §6.5).
+#               --runs (spec §6.5);
+#           (23) V1.11 application logging (2026-10-11): EVERY
+#               subcommand gains the shared log flags (--log-level
+#               [--log-debug/--log-trace/--log-file-max-mb/
+#               --log-file-backups/--no-log-file], one argparse
+#               parent); main() configures the app log (flag > env
+#               NIDS_LOG_* > default INFO; an unknown level is the
+#               contract refusal `nids: invalid --log-level: …`,
+#               exit 2, before anything starts), logs cli.start/
+#               cli.exit, and shutdown()s the log in finally;
+#               replay/live attach the rotating <run_dir>/app.jsonl
+#               the moment the run dir exists (refusals still start
+#               NOTHING — P0-1). Logs go to stderr only; stdout of
+#               every command is unchanged, and no score, verdict,
+#               route or run file is affected (contract §10; spec
+#               docs/superpowers/specs/2026-10-11-application-
+#               logging-design.md).
 
 Usage:
   python3 -m nids.cli replay PCAP [PCAP...] [--eve PATH] [--out DIR]
@@ -262,7 +278,9 @@ import argparse
 import contextlib
 import ipaddress
 import json
+import logging
 import math
+import os
 import sys
 import tempfile
 from datetime import datetime, timezone
@@ -271,6 +289,21 @@ from pathlib import Path
 PRODUCT = Path(__file__).resolve().parent.parent
 MODELS = PRODUCT / "models"
 DEFAULT_OUT = PRODUCT / "out" / "live_runs"    # runs root (P0-1)
+
+log = logging.getLogger(__name__)
+
+# V1.11: subcommands that START A RUN — the only ones whose lifecycle
+# (cli.start/cli.exit) narrates at INFO. Every other subcommand is an
+# interactive operator call: its lifecycle records exist for DEBUG
+# sessions, never on the default terminal.
+RUN_COMMANDS = ("live", "replay")
+
+
+def _lifecycle_level(cmd):
+    """INFO for the run commands, DEBUG for every other subcommand —
+    `nids status`/`verify`/the sims must not print log lines to the
+    operator's terminal at the default level (review fix 2026-10-11)."""
+    return logging.INFO if cmd in RUN_COMMANDS else logging.DEBUG
 
 
 def _scorer():
@@ -391,6 +424,75 @@ def _gate_or_exit(args, required=False):
         return 2
 
 
+def _log_parent():
+    """V1.11 (delta 23, spec §7): the shared log-flag argparse parent,
+    passed via parents=[...] to EVERY sub.add_parser — every nids
+    subcommand accepts the same six flags. --log-level defaults to
+    None (never INFO) so the NIDS_LOG_LEVEL env fallback can apply:
+    precedence is flag > env > default."""
+    p = argparse.ArgumentParser(add_help=False)
+    p.add_argument("--log-level", default=None, metavar="LEVEL",
+                   help="app log level for every nids.* logger (env: "
+                        "NIDS_LOG_LEVEL; default INFO); an unknown "
+                        "level refuses to start")
+    p.add_argument("--log-debug", default=None, metavar="A,B,C",
+                   help="comma-separated loggers (prefix match, e.g. "
+                        "nids.capture) forced to DEBUG (env: "
+                        "NIDS_LOG_DEBUG)")
+    p.add_argument("--log-trace", action="store_true",
+                   help="enable per-flow nids.flow.trace records "
+                        "(env: NIDS_LOG_TRACE=1)")
+    p.add_argument("--log-file-max-mb", type=int, default=50,
+                   help="app.jsonl rotation size in MB (default 50)")
+    p.add_argument("--log-file-backups", type=int, default=5,
+                   help="rotated app.jsonl.N files kept (default 5)")
+    p.add_argument("--no-log-file", action="store_true",
+                   help="log to stderr only; no app.jsonl in the "
+                        "run dir")
+    return p
+
+
+def _json_safe_args(args):
+    """vars(args) minus non-JSON values — the cli.start `args` field
+    records the effective configuration and must stay schema-clean
+    (logsetup would repr()-fall back anyway; only real values belong)."""
+    safe = (bool, int, float, str, type(None), list)
+    return {k: v for k, v in vars(args).items() if isinstance(v, safe)}
+
+
+def _configure_logging(args):
+    """V1.11: resolve flag > env (NIDS_LOG_*) > default and install
+    the app logging tree BEFORE the dispatch (spec §4.1, §7). An
+    invalid level is the contract refusal — `nids: invalid
+    --log-level: …` on stderr, exit 2 — and happens before any run
+    dir or log file exists (P0-1). Returns 2 on refusal, else None."""
+    from . import logsetup
+    try:
+        level, debug_modules, trace = logsetup.resolve_options(
+            args.log_level, args.log_debug, args.log_trace, os.environ)
+        logsetup.configure("nids", level=level,
+                           debug_modules=debug_modules, trace=trace,
+                           file_enabled=not args.no_log_file,
+                           max_mb=args.log_file_max_mb,
+                           backups=args.log_file_backups)
+    except ValueError as e:
+        print("nids: invalid --log-level: %s" % e, file=sys.stderr)
+        return 2
+    return None
+
+
+def _attach_run_dir(run_dir, mode):
+    """V1.11: attach the rotating app.jsonl the moment the run dir is
+    known and log run.attached — records from here on carry
+    run_id/mode; everything before this point starts NO file (P0-1:
+    refusals leave no litter)."""
+    from . import logsetup
+    run_dir = Path(run_dir)
+    logsetup.attach_run_dir(run_dir, run_dir.name, mode)
+    log.info("run dir attached", extra=logsetup.ev(
+        "run.attached", run_dir=str(run_dir)))
+
+
 def cmd_replay(args):
     # B3/B4/B6 + D37/D38 (deltas 12/13/16/17): validation FIRST — an
     # invalid list, triage file, syslog socket or gate config must
@@ -412,6 +514,7 @@ def cmd_replay(args):
     from .runtime import allocate_run_dir, run_replay
     teacher = LiveTeacher(args.eve) if args.eve else None
     out_dir = args.out or str(allocate_run_dir(DEFAULT_OUT, "replay"))
+    _attach_run_dir(out_dir, "replay")
     run_replay(args.pcaps, out_dir, _scorer(), teacher=teacher,
                known_resolvers=resolvers, triage=triage, syslog=syslog,
                gate=gate,
@@ -461,6 +564,7 @@ def cmd_live(args):
         follow_s = DEFAULT_FOLLOW_S if iface_auto else 0.0
     import signal
     import threading
+    from . import logsetup
     from .alerts import LiveTeacher
     from .runtime import allocate_run_dir, run_live_mode
     teacher = LiveTeacher(args.eve)
@@ -479,6 +583,8 @@ def cmd_live(args):
     scorer = _scorer()                    # load (~30s) happens FIRST...
     if stop.is_set():
         print("live: stop requested during scorer load — clean exit")
+        log.info("stop requested during scorer load — clean exit",
+                 extra=logsetup.ev("live.stop_during_load"))
         if syslog is not None:
             syslog.stop()      # sink thread/socket opened at validation
         return 0
@@ -500,6 +606,7 @@ def cmd_live(args):
     # ...THEN the run dir + pointer are allocated: a refused/failed
     # load litters neither a run-<id> dir nor latest.json (P0-1)
     run_dir = allocate_run_dir(args.out, "live")
+    _attach_run_dir(run_dir, "live")
     report = run_live_mode(iface, args.pcap_stream, str(run_dir),
                            scorer, eve_path=args.eve, teacher=teacher,
                            record_features=args.record_features,
@@ -1612,7 +1719,8 @@ def main(argv=None):
         prog="nids", description="V1.9 product CLI (D28 weighted fusion)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    rp = sub.add_parser("replay", help="deterministic replay over PCAPs")
+    rp = sub.add_parser("replay", parents=[_log_parent()],
+                        help="deterministic replay over PCAPs")
     rp.add_argument("pcaps", nargs="+", metavar="PCAP")
     rp.add_argument("--eve", default=None,
                     help="eve.json to tail for teacher metadata (optional; "
@@ -1658,7 +1766,8 @@ def main(argv=None):
                          "explanation block to attack decisions and "
                          "incidents (off = byte-identical outputs)")
 
-    lv = sub.add_parser("live", help="live mode on an interface")
+    lv = sub.add_parser("live", parents=[_log_parent()],
+                        help="live mode on an interface")
     lv.add_argument(
         "-i", "--iface", required=True,
         help="capture interface NAME, or 'auto' (V1.10) to follow the "
@@ -1725,22 +1834,26 @@ def main(argv=None):
                          "explanation block to attack decisions and "
                          "incidents (off = byte-identical outputs)")
 
-    st = sub.add_parser("status", help="last run summary")
+    st = sub.add_parser("status", parents=[_log_parent()],
+                        help="last run summary")
     st.add_argument("--out", default=str(DEFAULT_OUT))
 
-    dr = sub.add_parser("doctor", help="health report (CONTRACTS §2)")
+    dr = sub.add_parser("doctor", parents=[_log_parent()],
+                        help="health report (CONTRACTS §2)")
     dr.add_argument("--out", default=str(DEFAULT_OUT))
     dr.add_argument("--eve", default=None)
 
-    vf = sub.add_parser("verify", help="product integrity verification (P1-P8)")
+    vf = sub.add_parser("verify", parents=[_log_parent()],
+                        help="product integrity verification (P1-P8)")
 
     ifc = sub.add_parser(
-        "iface",
+        "iface", parents=[_log_parent()],
         help="V1.10: print the interface carrying the IPv4 default "
              "route (exit 1 when none resolves)")
 
     ev = sub.add_parser(
-        "evaluate", help="score aggregation vs D27 truth (S1-S3)")
+        "evaluate", parents=[_log_parent()],
+        help="score aggregation vs D27 truth (S1-S3)")
     ev.add_argument("--fixtures", required=True,
                     help="v19-injection-benchmark/out directory")
     ev.add_argument("--scenarios", nargs="+", default=["S1", "S2", "S3"])
@@ -1748,11 +1861,11 @@ def main(argv=None):
     ev.add_argument("--tol", type=float, default=0.05)
 
     rf = sub.add_parser(
-        "refresh-manifest",
+        "refresh-manifest", parents=[_log_parent()],
         help="re-pin runtime source SHAs (loud, existing entries only)")
 
     ar = sub.add_parser(
-        "archive",
+        "archive", parents=[_log_parent()],
         help="gzip the JSONL evidence of finished, old runs (A4: "
              "archive, never delete unverified data)")
     ar.add_argument("--out", default=str(DEFAULT_OUT),
@@ -1766,7 +1879,7 @@ def main(argv=None):
                          "remove nothing")
 
     ts = sub.add_parser(
-        "triage-sim",
+        "triage-sim", parents=[_log_parent()],
         help="B4: offline read-only simulation of a triage file over "
              "recorded runs (never writes anything)")
     ts.add_argument("--triage", required=True,
@@ -1781,7 +1894,7 @@ def main(argv=None):
                          "of text")
 
     gs = sub.add_parser(
-        "gate-sim",
+        "gate-sim", parents=[_log_parent()],
         help="D37/D38: offline read-only incident-gate simulation "
              "over recorded runs (never writes anything)")
     gs.add_argument("--runs", required=True,
@@ -1803,7 +1916,7 @@ def main(argv=None):
                          "of text")
 
     cs = sub.add_parser(
-        "corr-sim",
+        "corr-sim", parents=[_log_parent()],
         help="D30 amendment (2026-10-06): offline read-only replay of "
              "recorded runs through the correlation channel + tagger "
              "(never writes anything)")
@@ -1837,7 +1950,7 @@ def main(argv=None):
                          "of text")
 
     q = sub.add_parser(
-        "queue",
+        "queue", parents=[_log_parent()],
         help="B5: ranked, annotated list of a run's route-uncertain "
              "service endpoints (READ-ONLY, writes nothing)")
     q.add_argument("--run", default=None,
@@ -1857,7 +1970,7 @@ def main(argv=None):
                    help="print the report as a JSON object instead "
                         "of text")
 
-    lab = sub.add_parser("lab-eval",
+    lab = sub.add_parser("lab-eval", parents=[_log_parent()],
         help="score a lab attack-matrix (pcaps + attacker-IP/window labels) — "
              "detection rate, time-to-detect, false positives; audit tooling, "
              "detector untouched")
@@ -1874,7 +1987,7 @@ def main(argv=None):
                           "of the table")
 
     ex = sub.add_parser(
-        "explain",
+        "explain", parents=[_log_parent()],
         help="XAI (2026-10-07): grouped-Shapley family attribution "
              "for ONE recorded decision or incident (READ-ONLY, "
              "writes nothing)")
@@ -1915,17 +2028,35 @@ def main(argv=None):
                          "of text")
 
     args = ap.parse_args(argv)
-    return {"replay": cmd_replay, "live": cmd_live, "status": cmd_status,
-            "doctor": cmd_doctor, "verify": cmd_verify, "iface": cmd_iface,
-            "evaluate": cmd_evaluate,
-            "refresh-manifest": cmd_refresh_manifest,
-            "archive": cmd_archive,
-            "triage-sim": cmd_triage_sim,
-            "gate-sim": cmd_gate_sim,
-            "corr-sim": cmd_corr_sim,
-            "queue": cmd_queue,
-            "lab-eval": cmd_lab_eval,
-            "explain": cmd_explain}[args.cmd](args)
+    # V1.11 (delta 23): the app log is configured FIRST — an invalid
+    # level refuses (exit 2) before any dispatch or file exists, and
+    # every command below runs with logging armed. The listener is
+    # stopped in finally, so even a crashing command flushes and
+    # closes the log (spec §9).
+    if _configure_logging(args) == 2:
+        return 2
+    from . import logsetup
+    lifecycle = _lifecycle_level(args.cmd)
+    log.log(lifecycle, "command start", extra=logsetup.ev(
+        "cli.start", cmd=args.cmd, args=_json_safe_args(args)))
+    rc = None
+    try:
+        rc = {"replay": cmd_replay, "live": cmd_live, "status": cmd_status,
+              "doctor": cmd_doctor, "verify": cmd_verify, "iface": cmd_iface,
+              "evaluate": cmd_evaluate,
+              "refresh-manifest": cmd_refresh_manifest,
+              "archive": cmd_archive,
+              "triage-sim": cmd_triage_sim,
+              "gate-sim": cmd_gate_sim,
+              "corr-sim": cmd_corr_sim,
+              "queue": cmd_queue,
+              "lab-eval": cmd_lab_eval,
+              "explain": cmd_explain}[args.cmd](args)
+        return rc
+    finally:
+        log.log(lifecycle, "command exit",
+                extra=logsetup.ev("cli.exit", rc=rc))
+        logsetup.shutdown()
 
 
 if __name__ == "__main__":

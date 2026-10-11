@@ -163,7 +163,7 @@ Level rules applied everywhere:
 
 | Module | INFO | DEBUG | WARNING / ERROR |
 |---|---|---|---|
-| `cli` | command + effective config (all args), product version, manifest verdict, exit code | resolved paths, env | refusals stay the contract `print()` to stderr only (they exit before any run dir exists, so no file record) |
+| `cli` | command + effective config (all args), exit code — at INFO for `live`/`replay` only; DEBUG for interactive commands so `status`, sims, `explain` stay quiet (review 2026-10-11) | resolved paths, env | refusals stay the contract `print()` to stderr only (they exit before any run dir exists, so no file record) |
 | `runtime` | run dir allocated, pipeline started/stopped, checkpoint written, final summary | per-stage counters every 10 s (flows in/out, queue depths, route counts, latency p50/p99) | partial-report failure, ingest-error handler failure, degraded teacher |
 | `capture` | backend chosen, iface, started/stopped, dumpcap PID | packets/s, file rotation, tail offsets | dumpcap stderr lines, restarts; every currently swallowed `except` → WARNING + traceback |
 | `flow` | — | sweep cycle stats (active, expired, swept) | unreadable flow dropped (replaces `print`) |
