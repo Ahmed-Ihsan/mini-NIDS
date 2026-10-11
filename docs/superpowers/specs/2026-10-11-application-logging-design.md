@@ -1,7 +1,7 @@
 # Application Logging — High-Level Design
 
 - **Date:** 2026-10-11
-- **Status:** Draft — awaiting review
+- **Status:** Approved 2026-10-11 (D1 allow, D2 INFO)
 - **Scope:** `nids/`, `engine/`, `service/`, `deploy/observability/`
 - **Approach:** A — stdlib `logging`, dual sink (journald + per-run JSON file → OpenSearch)
 
@@ -183,7 +183,7 @@ disabled cost to a single attribute check.
 
 ## 7. Configuration
 
-| Flag (both CLIs, before subcommand) | Env fallback | Default | Effect |
+| Flag (every subcommand of both CLIs, via a shared argparse parent) | Env fallback | Default | Effect |
 |---|---|---|---|
 | `--log-level LEVEL` | `NIDS_LOG_LEVEL` | `INFO` | Level for all `nids.*` / `engine.*` loggers |
 | `--log-debug a,b,c` | `NIDS_LOG_DEBUG` | — | Force listed loggers (prefix match, e.g. `nids.capture`) to DEBUG |
@@ -284,9 +284,9 @@ Each step is independently shippable and keeps `verify` + parity green.
 | Two `logsetup` copies drift apart | Schema parity test across both modules. |
 | Manifest drift blocks service start | `refresh-manifest` + `verify` part of every step's definition of done. |
 
-## 15. Open decisions (need owner sign-off)
+## 15. Decisions (owner sign-off 2026-10-11)
 
-| # | Decision | Recommendation |
+| # | Decision | Outcome |
 |---|---|---|
-| D1 | Allow the engine sidecar a 4th run-dir file, `engine_app.jsonl` (amends engine write-isolation). Alternative: engine logs to journald only. | Allow — without it engine logs never reach OpenSearch. |
-| D2 | Default service level `INFO` (DEBUG via one flag edit). Alternative: run the service at `DEBUG` permanently. | `INFO` — DEBUG continuously costs ≈ 0.5–1.5 GB/day. |
+| D1 | Allow the engine sidecar a 4th run-dir file, `engine_app.jsonl` (amends engine write-isolation). Alternative: engine logs to journald only. | **Approved: allow.** |
+| D2 | Default service level `INFO` (DEBUG via one flag edit). Alternative: run the service at `DEBUG` permanently. | **Approved: INFO.** |
