@@ -15,7 +15,15 @@ Provenance
 #           flow outside the lock, deletes it, then emits, so a sweep
 #           racing the flush emitted the same flow twice (emitters
 #           "sweep" + "flush" -> duplicate decision line).
+# delta:    leveled logging (2026-10-11, application logging spec):
+#           capture.started/capture.stopped INFO (backend, iface,
+#           dumpcap pid when one runs); every previously swallowed
+#           `except Exception: pass` (producer cleanup, sweeper pass,
+#           tail/err-log/src closes) now logs WARNING/DEBUG with the
+#           traceback instead of staying silent — stop/flush order,
+#           control flow and every return value unchanged.
 """
+import logging
 import os
 import struct
 import subprocess
@@ -24,7 +32,10 @@ import time
 
 from scapy.all import PcapReader
 
+from . import logsetup
 from .flow import make_session
+
+log = logging.getLogger(__name__)
 
 
 class DumpcapTail:
@@ -106,7 +117,7 @@ class PcapTailFile:
         try:
             self._f.close()
         except Exception:
-            pass
+            log.debug("pcap tail close failed", exc_info=True)
 
 
 class DumpcapFileTail:
@@ -149,7 +160,7 @@ class DumpcapFileTail:
                 except subprocess.TimeoutExpired:
                     self.proc.kill()
             except Exception:
-                pass
+                log.warning("dumpcap cleanup failed", exc_info=True)
             self._close_err_h()
             raise
 
@@ -160,7 +171,7 @@ class DumpcapFileTail:
             try:
                 self._err_h.close()
             except Exception:
-                pass
+                log.debug("err log close failed", exc_info=True)
             self._err_h = subprocess.DEVNULL
 
     def stop(self):
@@ -175,6 +186,8 @@ class DumpcapFileTail:
 
 def run_replay_pcaps(pcaps, on_flow) -> dict:
     """V0.1 code path exactly: per-pcap session, PcapReader loop, EOF flush."""
+    log.info("capture started",
+             extra=logsetup.ev("capture.started", backend="pcap-file"))
     packets = 0
     for pcap in pcaps:
         session = make_session(on_flow)
@@ -184,6 +197,9 @@ def run_replay_pcaps(pcaps, on_flow) -> dict:
                 packets += 1
         session.output_writer.emitter = "flush"
         session.flush_flows()
+    log.info("capture stopped",
+             extra=logsetup.ev("capture.stopped", backend="pcap-file",
+                               packets=packets))
     return {"packets": packets}
 
 
@@ -203,6 +219,13 @@ def run_live(iface, pcap_stream, on_flow, stop_event,
         dumpcap = DumpcapTail(iface)
         src = dumpcap.stream()
     sweeper_stop = threading.Event()
+    backend = ("fifo" if pcap_stream
+               else "dumpcap-file" if capture_file else "dumpcap")
+    cap_started = {"backend": backend, "iface": iface}
+    if dumpcap is not None:
+        cap_started["pid"] = dumpcap.proc.pid
+    log.info("capture started",
+             extra=logsetup.ev("capture.started", **cap_started))
 
     def sweeper():
         while not sweeper_stop.wait(1.0):
@@ -210,7 +233,7 @@ def run_live(iface, pcap_stream, on_flow, stop_event,
                 from .flow import sweep
                 sweep(session, time.time(), on_flow)
             except Exception:
-                pass
+                log.warning("sweep pass failed", exc_info=True)
 
     sweeper_thread = threading.Thread(target=sweeper, daemon=True)
     sweeper_thread.start()
@@ -228,7 +251,7 @@ def run_live(iface, pcap_stream, on_flow, stop_event,
         try:
             src.close()
         except Exception:
-            pass
+            log.debug("capture src close failed", exc_info=True)
 
     threading.Thread(target=watchdog, daemon=True).start()
     packets = 0
@@ -266,6 +289,9 @@ def run_live(iface, pcap_stream, on_flow, stop_event,
         try:
             src.close()       # pcap_stream mode: only the watchdog closed
         except Exception:     # this before — close here too (idempotent)
-            pass
+            log.debug("capture src close failed", exc_info=True)
+    log.info("capture stopped",
+             extra=logsetup.ev("capture.stopped", backend=backend,
+                               iface=iface, packets=packets))
     return {"packets": packets, "interrupted": interrupted,
             "producer_exited": producer_exited}

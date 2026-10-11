@@ -89,16 +89,15 @@ class SweepIsolation(unittest.TestCase):
             "bad": _PoisonedFlow(),
             "good": _GoodIdleFlow(),
         })
-        buf = io.StringIO()
-        with contextlib.redirect_stderr(buf):
+        with self.assertLogs("nids.flow", "WARNING") as cm:
             n = sweep(s, now=1000.0, on_flow=lambda d, e: emitted.append(d))
         self.assertEqual(n, 1)                    # the good one emitted
         self.assertEqual(emitted, [{"key": "good"}])
         self.assertNotIn("bad", s.flows)          # poison removed...
         self.assertNotIn("good", s.flows)         # ...good swept as usual
-        self.assertIn("sweep dropped unreadable flow bad", buf.getvalue())
-        self.assertIn("RuntimeError('unreadable flow state')",
-                      buf.getvalue())
+        logged = "\n".join(cm.output)
+        self.assertIn("sweep dropped unreadable flow bad", logged)
+        self.assertIn("RuntimeError('unreadable flow state')", logged)
 
     def test_later_sweeps_survive_after_drop(self):
         """The regression itself: pass 1 drops the poison, pass 2 must

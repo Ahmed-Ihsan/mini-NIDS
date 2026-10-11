@@ -27,7 +27,10 @@ Provenance
 #           - shutdown(): bounded drain, the `logsetup.shutdown`
 #             record (only once a run dir is attached — it closes the
 #             run's file/journald story) with the dropped total,
-#             handlers closed, hooks restored.
+#             handlers closed, hooks restored, the app logger's
+#             propagation restored to True (review 2026-10-12: a
+#             configure()/shutdown() cycle in one process must not
+#             leave nids records silently swallowed).
 #           Logs go to stderr only — stdout is never touched. Spec:
 #           docs/superpowers/specs/2026-10-11-application-logging-design.md
 """
@@ -497,11 +500,11 @@ def dropped() -> int:
 
 def shutdown(timeout_s: float = SHUTDOWN_TIMEOUT_S) -> None:
     """Flush and stop the listener (bounded by timeout_s), close the
-    handlers, remove the queue handler and restore the excepthooks.
-    Idempotent. After the drain it writes the `logsetup.shutdown`
-    record carrying the dropped() total — the file's last line — but
-    only when a run dir was attached (a run-less command has no file
-    and no journald story to close)."""
+    handlers, remove the queue handler, restore the app logger's
+    propagation and the excepthooks. Idempotent. After the drain it
+    writes the `logsetup.shutdown` record carrying the dropped() total
+    — the file's last line — but only when a run dir was attached (a
+    run-less command has no file and no journald story to close)."""
     global _router, _listener, _queue_handler
     listener, router = _listener, _router
     queue_handler, app = _queue_handler, _CTX["app"]
@@ -514,6 +517,7 @@ def shutdown(timeout_s: float = SHUTDOWN_TIMEOUT_S) -> None:
     root = logging.getLogger(app)
     root.removeHandler(queue_handler)
     root.setLevel(logging.NOTSET)
+    root.propagate = True
     # reset every level configure() forced, so a later configure()
     # without those modules is not silently stuck at DEBUG
     global _debug_modules

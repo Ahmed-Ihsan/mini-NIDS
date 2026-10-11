@@ -285,6 +285,13 @@ def test_shutdown_resets_debug_modules():
     assert "leaked debug" not in second.getvalue()
 
 
+def test_shutdown_restores_propagation():
+    logsetup.configure("nids", level="INFO", stream=_stream())
+    assert logging.getLogger("nids").propagate is False
+    logsetup.shutdown()
+    assert logging.getLogger("nids").propagate is True
+
+
 # ----------------------------------------------- robustness / lifecycle
 
 

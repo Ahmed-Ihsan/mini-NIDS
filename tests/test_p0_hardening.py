@@ -1104,15 +1104,15 @@ class A2PartialReportCheckpoint(unittest.TestCase):
             p.write_partial(_time.time())
             path = td / "live_report.partial.json"
             good = path.read_text()
-            err = io.StringIO()
-            with contextlib.redirect_stderr(err):
+            with self.assertLogs("nids.runtime", "ERROR") as cm:
                 with mock.patch.object(Path, "write_text",
                                        side_effect=OSError("disk full")):
                     p.write_partial(_time.time())      # must NOT raise
             self.assertEqual(path.read_text(), good)
             self.assertFalse(
                 (td / "live_report.partial.json.tmp").exists())
-            self.assertIn("NIDS: partial report failed", err.getvalue())
+            self.assertIn("NIDS: partial report failed",
+                          "\n".join(cm.output))
 
     def test_checkpoint_thread_writes_on_interval_and_stops_cleanly(self):
         import time as _time

@@ -16,11 +16,17 @@ Provenance
 #           get_data() — a flow still in session.flows while get_data()
 #           runs could be emitted by cicflowmeter's own GC in that window
 #           (measured: 484 duplicate keys / 4 h live run, 483 gc+sweep).
+# delta:    leveled logging (2026-10-11, application logging spec): the
+#           dropped-flow stderr print becomes a WARNING record on the
+#           module logger (nids.flow), same text — sweep behaviour and
+#           every emission unchanged.
 """
+import logging
 import os
-import sys
 
 from cicflowmeter.flow_session import FlowSession
+
+log = logging.getLogger(__name__)
 
 ACTIVE_TIMEOUT_S = 30.0   # D9 flow timeout
 
@@ -74,6 +80,5 @@ def sweep(session, now: float, on_flow,
             with session._lock:
                 if k in session.flows:
                     del session.flows[k]
-            print(f"NIDS: sweep dropped unreadable flow {k}: {e!r}",
-                  file=sys.stderr)
+            log.warning("NIDS: sweep dropped unreadable flow %s: %r", k, e)
     return n

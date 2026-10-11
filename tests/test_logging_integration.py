@@ -17,6 +17,11 @@ handler outlives a test.
 import contextlib
 import io
 import json
+import logging
+import os
+import struct
+import threading
+import time
 from unittest import mock
 
 import pytest
@@ -132,3 +137,91 @@ def test_interactive_command_is_quiet_at_info(tmp_path):
     # replay lifecycle test above)
     for e in ("cli.start", "cli.exit", "logsetup.shutdown"):
         assert e not in err.getvalue()
+
+
+# ------------------------------------------------- Task 3: run-path events
+
+
+def test_replay_logs_run_and_capture_events(tmp_path):
+    """run.started → capture.started → capture.stopped → run.stopped,
+    in order, on one DEBUG replay."""
+    rc, _ = _replay(tmp_path, "run", ["--log-level", "DEBUG"])
+    assert rc == 0
+    events = _events(tmp_path / "run")
+    for e in ("run.started", "capture.started", "capture.stopped",
+              "run.stopped"):
+        assert e in events
+    assert (events.index("run.started") < events.index("capture.started")
+            < events.index("capture.stopped")
+            < events.index("run.stopped"))
+
+
+def test_trace_logs_one_record_per_decision(tmp_path):
+    """--log-trace: exactly one flow.decision trace record per
+    decisions.jsonl line."""
+    rc, _ = _replay(tmp_path, "run",
+                    ["--log-level", "DEBUG", "--log-trace"])
+    assert rc == 0
+    out = tmp_path / "run"
+    n = len((out / "decisions.jsonl").read_text().splitlines())
+    assert n > 0
+    assert _events(out).count("flow.decision") == n
+
+
+def test_no_trace_by_default(tmp_path):
+    """DEBUG without --log-trace: the trace logger stays off — not one
+    flow.decision record (hot path pays nothing)."""
+    rc, _ = _replay(tmp_path, "run", ["--log-level", "DEBUG"])
+    assert rc == 0
+    assert "flow.decision" not in _events(tmp_path / "run")
+
+
+def test_sweeper_exception_is_logged(tmp_path, caplog):
+    """Spec §6 capture row: the sweeper loop's swallowed exception is a
+    WARNING with the traceback, and the capture still shuts down
+    cleanly. A FIFO keeps run_live's read loop parked while the sweeper
+    thread fires."""
+    from nids import capture
+
+    fifo = tmp_path / "stream.pcap"
+    os.mkfifo(str(fifo))
+    entered = threading.Event()
+
+    def _boom(session, now, on_flow):
+        entered.set()
+        raise RuntimeError("sweep boom")
+
+    # classic-pcap global header (LE): the read loop starts, then parks
+    # on the first packet header until the writer side closes
+    pcap_header = b"\xd4\xc3\xb2\xa1" + struct.pack(
+        "<HHiIII", 2, 4, 0, 0, 262144, 1)
+    result = {}
+
+    def _run():
+        result["stats"] = capture.run_live(
+            "eth0", str(fifo), lambda d, e: None, threading.Event())
+
+    with mock.patch("nids.flow.sweep", _boom), \
+            caplog.at_level(logging.WARNING, logger="nids.capture"):
+        t = threading.Thread(target=_run, daemon=True)
+        t.start()
+        wfd = None                  # unblocks run_live's open(fifo)
+        for _ in range(200):
+            try:
+                wfd = os.open(str(fifo), os.O_WRONLY | os.O_NONBLOCK)
+                break
+            except OSError:
+                time.sleep(0.05)
+        assert wfd is not None, "run_live never opened the FIFO"
+        os.write(wfd, pcap_header)
+        assert entered.wait(timeout=10.0), "sweeper never fired"
+        os.close(wfd)               # EOF ends the read loop
+        t.join(timeout=30.0)
+    assert not t.is_alive()
+    assert result["stats"]["packets"] == 0
+    warnings = [r for r in caplog.records
+                if r.name == "nids.capture"
+                and r.levelno == logging.WARNING
+                and r.exc_info is not None
+                and r.exc_info[0] is RuntimeError]
+    assert warnings, "sweep failure not logged as a WARNING with exc_info"

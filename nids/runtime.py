@@ -208,13 +208,27 @@ Provenance
 #                keeps every output byte-identical (spec
 #                docs/superpowers/specs/2026-10-07-xai-design.md §5,
 #                §9 criteria 1-2);
+#           (23) V1.11 application logging (2026-10-11, spec
+#                docs/superpowers/specs/2026-10-11-application-logging-
+#                design.md): leveled records on the module logger
+#                (nids.runtime) — run.started/run.stopped INFO,
+#                checkpoint.written DEBUG, pipeline.stats DEBUG every
+#                10 s (StatsThread, started ONLY at DEBUG level),
+#                teacher.degraded WARNING; the last-resort stderr prints
+#                for the ingest-error handler and a failed partial
+#                report become log.error records with traceback.
+#                Observability only — no score, verdict, route,
+#                decision line or report byte changes; the per-decision
+#                flow.decision trace (nids.flow.trace) is guarded by a
+#                boolean cached once in Pipeline.__init__ (spec §8
+#                hot-path rule).
 """
 import array
 import json
+import logging
 import os
 import queue as queue_mod
 import secrets
-import sys
 import threading
 import time
 from collections import OrderedDict, deque
@@ -223,11 +237,16 @@ from pathlib import Path
 
 import numpy as np
 
+from . import logsetup
 from .aggregation import AlertAggregator
 from .correlation import CorrelationChannel
 from .alerts import canon
 from .explain import LiveExplainer
 from .features import build_vector
+
+log = logging.getLogger(__name__)
+# TRACE level: one record per decision (off unless --log-trace, spec §6)
+trace = logging.getLogger("nids.flow.trace")
 
 TRIGGER_POOL = 50     # D7 (audit signal only — never executed)
 PSI_THRESHOLD = 0.2   # D7 (audit signal only)
@@ -590,6 +609,10 @@ class Pipeline:
         self._recent_keys = OrderedDict()
         self.duplicates_suppressed = 0
         self._lock = threading.Lock()
+        # V1.11 (delta 23): trace-enabled is cached ONCE — the hot path
+        # pays a boolean check, never a logger lookup (spec §8 hot-path
+        # rule); logging is configured before any Pipeline is built
+        self._trace_on = trace.isEnabledFor(logging.DEBUG)
         self.correlation = CorrelationChannel(
             self.out_dir / "correlation.jsonl",
             runtime_version=RUNTIME_VERSION,
@@ -695,6 +718,13 @@ class Pipeline:
             self._count_decision(rec)
         self.fused_sample.append(s["fused"])
         jappend(self.decisions_path, rec)
+        # V1.11 (delta 23): one trace record per decision — pure
+        # observability AFTER the decision line is on disk; the cached
+        # flag keeps the disabled cost to one boolean check
+        if self._trace_on:
+            trace.debug("decision", extra=logsetup.ev(
+                "flow.decision", key=rec["key"], verdict=rec["verdict"],
+                route=rec["route"], fused=rec["fused"]))
         # Post-detection triage (B4, delta 16) — phase 1: evaluate the
         # SAME already-emitted record and write triage's own additive
         # evidence (triage.jsonl / loop events). It runs BEFORE the
@@ -862,8 +892,8 @@ class Pipeline:
                            if isinstance(data, dict) else None,
                            "runtime_version": RUNTIME_VERSION})
             except Exception:
-                print(f"NIDS: ingest-error handler failed: {e2!r}; "
-                      f"original error: {exc!r}", file=sys.stderr)
+                log.error("NIDS: ingest-error handler failed: %r; "
+                          "original error: %r", e2, exc, exc_info=True)
 
     def _ingest_error_inner(self, data, emitter, exc, t0):
         err_class = ("nan_feature" if isinstance(exc, _NanFeatureError)
@@ -1047,8 +1077,10 @@ class Pipeline:
             tmp = self.out_dir / "live_report.partial.json.tmp"
             tmp.write_text(json.dumps(snap, indent=2))
             tmp.replace(self.partial_report_path)
+            log.debug("checkpoint written", extra=logsetup.ev(
+                "checkpoint.written", path=str(self.partial_report_path)))
         except Exception as e:
-            print(f"NIDS: partial report failed: {e!r}", file=sys.stderr)
+            log.error("NIDS: partial report failed: %r", e)
 
     def run_common_tail(self, stats):
         # F2 (live validation 2026-09-20): drain the correlation channel
@@ -1176,6 +1208,51 @@ class CheckpointThread(threading.Thread):
             self.pipeline.write_partial(self.started_wall)
 
 
+class StatsThread(threading.Thread):
+    """V1.11 (delta 23): DEBUG pipeline.stats tick every interval_s —
+    a small flat set of counters from the bounded aggregates
+    (Pipeline.partial_snapshot) plus the logsetup drop total. Daemon,
+    mirroring CheckpointThread; started only when the runtime logger is
+    at DEBUG, so an INFO run carries neither the thread nor any
+    per-tick cost (spec §6/§8). An interval of 0 (or less) disables
+    ticking entirely: wait(None) blocks until stop() instead of
+    busy-looping."""
+
+    def __init__(self, pipeline, started_wall, interval_s=10.0):
+        super().__init__(daemon=True)
+        self.pipeline = pipeline
+        self.started_wall = started_wall
+        self.interval_s = interval_s
+        self._stop = threading.Event()
+
+    def stop(self):
+        self._stop.set()
+
+    def run(self):
+        interval = self.interval_s if self.interval_s > 0 else None
+        while not self._stop.wait(interval):
+            try:
+                self._tick()
+            except Exception:
+                # one bad tick must not kill the thread through the
+                # excepthook — log and keep the run's stats alive
+                log.warning("stats tick failed", exc_info=True)
+
+    def _tick(self):
+        snap = self.pipeline.partial_snapshot(self.started_wall)
+        counters = {
+            "flows": snap["flows"],
+            "duplicates_suppressed": snap["duplicates_suppressed"],
+            "queue_n_cases": snap["queue"]["n_cases"],
+            **snap["ingest_errors"],
+            **{f"route_{k}": v
+               for k, v in snap["route_counts"].items()},
+        }
+        counters["log_dropped"] = logsetup.dropped()
+        log.debug("stats", extra=logsetup.ev("pipeline.stats",
+                                             **counters))
+
+
 def run_replay(pcaps, out_dir, scorer, teacher=None, known_resolvers=None,
                triage=None, syslog=None, gate=None, explain=False):
     """Replay assembly (v13 run_replay; scorer/teacher injected). B3
@@ -1201,13 +1278,26 @@ def run_replay(pcaps, out_dir, scorer, teacher=None, known_resolvers=None,
     p.worker.attach_drift(scorer.ref_fused, p.fused_sample)
     p.worker.start()
     p.teacher.start()
+    started = time.time()
+    log.info("run started", extra=logsetup.ev(
+        "run.started", mode="replay", out_dir=str(p.out_dir)))
+    stats_thread = None
+    if log.isEnabledFor(logging.DEBUG):   # V1.11 (delta 23): DEBUG only
+        stats_thread = StatsThread(p, started)
+        stats_thread.start()
     stats = run_replay_pcaps(pcaps, p.handle_flow)
+    if stats_thread is not None:
+        stats_thread.stop()
+        stats_thread.join(timeout=5.0)
     p.teacher.stop()
     if hasattr(p.teacher, "join"):
         p.teacher.join(timeout=60)
     report = p.run_common_tail(stats)
     report["replay"] = {"pcaps": [str(x) for x in pcaps]}
     report["run_dir"] = str(p.out_dir)
+    log.info("run stopped", extra=logsetup.ev(
+        "run.stopped", mode="replay", flows=report["flows"],
+        elapsed_s=round(time.time() - started, 3)))
     # P0-1: each run owns its directory — the report is written fresh,
     # never merged with a previous run's report
     p.report_path.write_text(json.dumps(report, indent=2))
@@ -1259,6 +1349,8 @@ def run_live_mode(iface, pcap_stream, out_dir, scorer, eve_path,
     if p.teacher.degraded:
         p.sink({"type": "teacher_warning", "warning": p.teacher.warning})
         print(f"WARNING: {p.teacher.warning}")
+        log.warning("degraded teacher: %s", p.teacher.warning,
+                    extra=logsetup.ev("teacher.degraded"))
     p.teacher.start()
     p.worker = AuditWorker(p.sink, p.out_dir)
     p.worker.attach_drift(scorer.ref_fused, p.fused_sample)
@@ -1268,6 +1360,10 @@ def run_live_mode(iface, pcap_stream, out_dir, scorer, eve_path,
     if checkpoint_s > 0:          # A2 (delta 14): 0 disables
         ckpt = CheckpointThread(p, started, checkpoint_s)
         ckpt.start()
+    stats_thread = None
+    if log.isEnabledFor(logging.DEBUG):   # V1.11 (delta 23): DEBUG only
+        stats_thread = StatsThread(p, started)
+        stats_thread.start()
     stop = stop_event if stop_event is not None else threading.Event()
     # V1.10 (delta 21): capture-interface evidence + the -i auto
     # follow watcher. The iface_selected loop event is written at run
@@ -1298,6 +1394,8 @@ def run_live_mode(iface, pcap_stream, out_dir, scorer, eve_path,
     print(f"live on {iface} via "
           f"{'FIFO ' + str(pcap_stream) if pcap_stream else 'dumpcap'} — "
           f"Ctrl-C to stop")
+    log.info("run started", extra=logsetup.ev(
+        "run.started", mode="live", iface=iface, out_dir=str(p.out_dir)))
     stats = run_live(iface, pcap_stream, p.handle_flow, stop,
                      capture_file=capture_file,
                      err_log=capture_err_log)
@@ -1307,9 +1405,15 @@ def run_live_mode(iface, pcap_stream, out_dir, scorer, eve_path,
     if ckpt is not None:          # A2: stop BEFORE the tail — the final
         ckpt.stop()               # report must never race a partial write
         ckpt.join(timeout=5.0)
+    if stats_thread is not None:  # V1.11: same bounded stop as the ckpt
+        stats_thread.stop()
+        stats_thread.join(timeout=5.0)
     p.teacher.stop()
     report = p.run_common_tail(stats)
     report["run_dir"] = str(p.out_dir)
+    log.info("run stopped", extra=logsetup.ev(
+        "run.stopped", mode="live", flows=report["flows"],
+        elapsed_s=round(time.time() - started, 3)))
     # V1.10 (delta 21): the `capture` block exists ONLY for -i auto
     # runs — an explicit -i keeps the report byte-identical (the same
     # law as `triage`/`alert_sink`/`incident_gate`).
