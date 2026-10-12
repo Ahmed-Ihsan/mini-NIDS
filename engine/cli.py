@@ -42,7 +42,9 @@ from . import ENGINE_VERSION, logsetup
 from .engine import EngineArtifactError, EnsembleEngine
 from .tail import RunTail
 
-log = logging.getLogger(__name__)
+# explicit name: under `python -m engine.cli` __name__ is "__main__",
+# which sits outside the app logger tree and would be dropped
+log = logging.getLogger("engine.cli")
 
 
 def _resolve_follow(runs_root):

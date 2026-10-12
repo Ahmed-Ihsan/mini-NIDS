@@ -290,7 +290,9 @@ PRODUCT = Path(__file__).resolve().parent.parent
 MODELS = PRODUCT / "models"
 DEFAULT_OUT = PRODUCT / "out" / "live_runs"    # runs root (P0-1)
 
-log = logging.getLogger(__name__)
+# explicit name: under `python -m nids.cli` __name__ is "__main__",
+# which sits outside the app logger tree and would be dropped
+log = logging.getLogger("nids.cli")
 
 # V1.11: subcommands that START A RUN — the only ones whose lifecycle
 # (cli.start/cli.exit) narrates at INFO. Every other subcommand is an

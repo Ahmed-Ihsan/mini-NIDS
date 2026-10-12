@@ -20,8 +20,11 @@ import json
 import logging
 import os
 import struct
+import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -225,3 +228,14 @@ def test_sweeper_exception_is_logged(tmp_path, caplog):
                 and r.exc_info is not None
                 and r.exc_info[0] is RuntimeError]
     assert warnings, "sweep failure not logged as a WARNING with exc_info"
+
+
+def test_module_entrypoint_logs_under_nids(tmp_path):
+    # `python -m nids.cli` runs cli.py as __main__: its records must still
+    # land in the nids logger tree (the systemd unit starts it this way)
+    root = Path(__file__).resolve().parent.parent
+    out = subprocess.run(
+        [sys.executable, "-m", "nids.cli", "status", "--out", str(tmp_path),
+         "--log-level", "DEBUG"],
+        capture_output=True, text=True, cwd=root)
+    assert "nids.cli" in out.stderr and "cli.start" in out.stderr

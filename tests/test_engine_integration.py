@@ -237,3 +237,14 @@ class TestEngineLogging:
                              capture_output=True, text=True,
                              cwd=Path(__file__).resolve().parent.parent)
         assert out.stdout.strip() == "[]"
+
+
+def test_engine_module_entrypoint_writes_app_log(run_dir):
+    # `python -m engine.cli` (the systemd form) runs cli.py as __main__
+    root = Path(__file__).resolve().parent.parent
+    subprocess.run([sys.executable, "-m", "engine.cli", "run", "--run-dir",
+                    str(run_dir), "--once"], check=True, capture_output=True,
+                   cwd=root)
+    events = [json.loads(l)["event"] for l in
+              (run_dir / "engine_app.jsonl").read_text().splitlines()]
+    assert "engine.started" in events and "engine.stopped" in events
