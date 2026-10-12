@@ -38,3 +38,25 @@ flows) into a scratch directory, real D28 scorer, same machine, back to back.
 - Not measured: live capture at lab pps (replay is CPU-bound on scoring, not
   on packet ingest). The 2026-09-20 live harness is a peer web server, not a
   benchmark; a live pps test needs the docker lab.
+
+## Live lab test (2026-10-12, tests/lab_docker, isolated labnet)
+
+A second `nids live --log-level DEBUG` (same flags as the service, empty eve
+file — no Suricata on the lab bridge) captured `br-7a56787818dd` while the
+lab attacks ran from 172.30.0.50: nmap `-sS -sV -p-`, sqlmap (resumed session,
+then `--flush-session`), nikto, hydra SSH. Output in `out/lab-live-test/`
+(outside `out/live_runs`, not shipped). Existing lab pcaps/labels untouched.
+
+- Logging: clean start → stop sequence, rc 0, 34,436 packets, 8,379 flows,
+  47 `pipeline.stats` ticks, 7 checkpoints, 0 WARNING/ERROR, **0 dropped**.
+  Engine `--once` over the run wrote `engine_app.jsonl`
+  (artifact_loaded → started → stopped).
+- Detection (unchanged frozen detector): incidents for nmap (8,196
+  decisions), both sqlmap runs, nikto (2) — all src 172.30.0.50; all 8,309
+  attack decisions involve the attacker (no other-host false positives).
+  hydra: 5 SSH flows fused 0.964–0.977, verdict normal — the known
+  per-flow limit. Gate (shadow): no matches, as in the 2026-10-06 validation.
+- Finding fixed: `gate.evaluated` logged every evaluated attack decision —
+  8,309 DEBUG records, i.e. per-flow volume during a scan. It now logs rule
+  matches only (non-matches are counted in the gate summary); test
+  `test_gate_logs_matches_only`.

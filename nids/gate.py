@@ -43,9 +43,10 @@ Provenance
 #           docs/superpowers/specs/2026-10-06-incident-gate-proposals.md §3-§5.
 #           Contract: PRODUCT_CONTRACTS.md section 8.2.
 #           V1.11 logging (2026-10-11, application logging spec):
-#           gate.config at construction and gate.evaluated per
-#           evaluated attack decision, both DEBUG (gate-sim reuses the
-#           gate and stays quiet at INFO). evaluate() returns exactly
+#           gate.config at construction and gate.evaluated for each
+#           attack decision a rule matches, both DEBUG (gate-sim reuses
+#           the gate and stays quiet at INFO; non-matches are counted in
+#           summary(), so logging them would make DEBUG per-flow). evaluate() returns exactly
 #           what it returned before; the rule logic moved verbatim
 #           into _match() so the result is logged in one place.
 """
@@ -122,14 +123,13 @@ class IncidentGate:
             "gate.config", mode=mode, mm_floor=floor, mcast=self.mcast))
 
     def evaluate(self, rec, known_bad=False):
-        """One decision record -> match dict | None (see _match). The
-        outcome of every attack decision is logged at DEBUG."""
+        """One decision record -> match dict | None (see _match). A
+        match is logged at DEBUG."""
         res = self._match(rec, known_bad)
-        if rec.get("verdict") == "attack" and log.isEnabledFor(logging.DEBUG):
-            log.debug("gate evaluated", extra=logsetup.ev(
-                "gate.evaluated", key=rec.get("key"),
-                outcome="match" if res else "none",
-                rule=res["rule"] if res else None))
+        if res is not None:
+            log.debug("gate matched", extra=logsetup.ev(
+                "gate.evaluated", key=rec.get("key"), outcome="match",
+                rule=res["rule"]))
         return res
 
     def _match(self, rec, known_bad):

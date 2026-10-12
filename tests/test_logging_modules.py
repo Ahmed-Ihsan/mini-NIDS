@@ -166,3 +166,14 @@ def test_gate_sim_events_visible_at_debug(tmp_path):
     err = _gate_sim(tmp_path, "--log-level", "DEBUG")
     for needle in ("gate.config", "gate.evaluated", "incident.opened"):
         assert needle in err
+
+
+def test_gate_logs_matches_only(caplog):
+    # one record per evaluated attack decision would make DEBUG per-flow
+    # during a scan (8,309 records in the 2026-10-12 lab run); non-matches
+    # are already counted in the gate summary
+    from nids.gate import IncidentGate
+    gate = IncidentGate(mm_floor=0.9, mcast=True)
+    with caplog.at_level(logging.DEBUG, logger="nids.gate"):
+        assert gate.evaluate(_attack(1.0)) is None          # no rule fires
+    assert "gate.evaluated" not in _events(caplog)

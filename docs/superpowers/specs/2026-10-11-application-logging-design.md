@@ -170,7 +170,7 @@ Level rules applied everywhere:
 | `features`, `scoring`, `fusion` | model/artifact loaded (path, sha256, feature count) | per-batch timing, NaN-feature counts | NaN feature rejection, score fallback |
 | `alerts` (teacher/eve) | eve path opened, iface consistency | eve lag, lines read | eve stale / unreadable |
 | `aggregation`, `correlation` | incident opened/closed (id, type) | window state sizes, GC sweeps, quiet-law checks | swallowed exceptions → WARNING |
-| `gate`, `triage` | config loaded, mode (shadow/enforce) | per-incident rule evaluation outcome | config fallback |
+| `gate`, `triage` | config loaded, mode (shadow/enforce) | each rule match (non-matches are only counted — logging them made DEBUG per-flow in the 2026-10-12 lab run) | config fallback |
 | `sink` | started/stopped, sent/failed totals at stop | queue depth | (existing counted-error behaviour unchanged) |
 | `health`, `integrity` | doctor/verify verdicts | each check result | failed checks |
 | `explain`, `xai` | explainer loaded | per-explanation timing | additivity error |
