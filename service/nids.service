@@ -25,13 +25,13 @@ Type=simple
 # XAI --explain ON (owner decision 2026-10-08): attack decisions and
 # incidents gain an "explanation" block, live_report.json an
 # "explain" block; scores/verdicts unchanged (contract §8.4).
-# V1.11: --log-level INFO is EXPLICIT — the default documented in one
-# place to flip to DEBUG (contract §10; edit + daemon-reload +
-# restart; app log: journald + <run_dir>/app.jsonl).
+# V1.11: --log-level is EXPLICIT. DEBUG (owner decision 2026-10-12):
+# 10 s pipeline stats, gate matches, incident/model/GC events in
+# journald + <run_dir>/app.jsonl; INFO is the quieter alternative.
 WorkingDirectory=/home/ahmed/Documents/myProject/product/v1.9
 Environment="PYTHONPATH=/home/ahmed/Documents/myProject/product/v1.9"
 ExecStartPre=/home/ahmed/anaconda3/bin/python3 -m nids.cli verify
-ExecStart=/home/ahmed/anaconda3/bin/python3 -m nids.cli live --log-level INFO -i auto --eve /var/log/suricata/eve.json --record-features --gate-mm-floor 0.90 --gate-mcast --gate-mode shadow --explain --out "/home/ahmed/Documents/myProject/product/v1.9/out/live_runs/service"
+ExecStart=/home/ahmed/anaconda3/bin/python3 -m nids.cli live --log-level DEBUG -i auto --eve /var/log/suricata/eve.json --record-features --gate-mm-floor 0.90 --gate-mcast --gate-mode shadow --explain --out "/home/ahmed/Documents/myProject/product/v1.9/out/live_runs/service"
 Restart=on-failure
 RestartSec=5
 
