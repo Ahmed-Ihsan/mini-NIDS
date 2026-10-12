@@ -48,7 +48,7 @@ class SuricataPolicy(unittest.TestCase):
                                     cls="attempted information leak"))
 
     def test_dnscat2_local_rules_pass(self):
-        for sid in (9000001, 9000002, 9000003):
+        for sid in (9000001, 9000002):
             self.assertIsNone(self._why(
                 sid=sid, sev=1, msg="LOCAL DNS tunnel - x",
                 cls="a network trojan was detected"))

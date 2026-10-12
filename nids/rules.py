@@ -13,7 +13,7 @@ Provenance
 #             2034636), its signature is not an ET INFO / ET POLICY /
 #             engine (SURICATA ...) event and its category is not the
 #             policy-violation class. The dnscat2 local SIDs 9000001-
-#             9000003 (item 4) are severity 1 and pass on the same law.
+#             9000002 (item 4) are severity 1 and pass on the same law.
 #           - Zeek (item 5): a notice.log (JSON) record passes when its
 #             note is in ZEEK_NOTES (scan + ssh/ftp brute force).
 #           - D28 (item 2) is advisory when the Pipeline runs with

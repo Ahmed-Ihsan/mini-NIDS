@@ -915,7 +915,8 @@ every output is byte-identical to the previous release.
   (.to TLD), 2034636 (SimpleHTTP banner)}, signature not `ET INFO` /
   `ET POLICY` / `SURICATA …`, category not *Potential Corporate Privacy
   Violation* (`nids/rules.py` constants). The dnscat2 local rules
-  (SIDs 9000001-9000003, `deploy/suricata/local-nids.rules`) are
+  (SIDs 9000001-9000002, `deploy/suricata/local-nids.rules`; the
+  lab-only skynet.test IOC 9000003 is not deployed) are
   installed into Suricata by `deploy/suricata/install-rules.sh` (root,
   once), with `deploy/suricata/disable.conf` removing the INFO/POLICY
   groups at the source.

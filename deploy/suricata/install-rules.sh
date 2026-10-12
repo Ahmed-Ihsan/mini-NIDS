@@ -4,7 +4,7 @@
 #
 #   sudo sh deploy/suricata/install-rules.sh
 #
-# 1. /etc/suricata/rules/local-nids.rules  (dnscat2 SIDs 9000001-9000003;
+# 1. /etc/suricata/rules/local-nids.rules  (dnscat2 SIDs 9000001-9000002;
 #    the default suricata-update config merges /etc/suricata/rules/*.rules)
 # 2. /etc/suricata/disable.conf            (INFO/policy groups, .to TLD,
 #    SimpleHTTP banner)
@@ -28,8 +28,8 @@ fi
 install -m 0640 -o root -g suricata "$HERE/disable.conf" "$ETC/disable.conf"
 
 suricata-update --offline --no-reload
-grep -c 'sid:900000[123];' /var/lib/suricata/rules/suricata.rules \
-    | xargs printf 'local dnscat2 rules in suricata.rules: %s (expect 3)\n'
+grep -c 'sid:900000[12];' /var/lib/suricata/rules/suricata.rules \
+    | xargs printf 'local dnscat2 rules in suricata.rules: %s (expect 2)\n'
 
 if command -v suricatasc >/dev/null 2>&1 && suricatasc -c reload-rules; then
     echo "suricata rules reloaded"

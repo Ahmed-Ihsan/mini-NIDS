@@ -67,7 +67,7 @@ come from Suricata and Zeek; D28 only ranks them.
    sudo sh deploy/suricata/install-rules.sh
    ```
 
-   Installs the dnscat2 rules (SIDs 9000001-9000003) and a
+   Installs the dnscat2 rules (SIDs 9000001-9000002) and a
    `disable.conf` (INFO/POLICY groups, .to TLD, SimpleHTTP), rebuilds
    `suricata.rules` from the cached ET Open (`--offline`) and reloads
    Suricata. The product filters the same policy on its side, so it is

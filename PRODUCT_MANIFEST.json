@@ -152,7 +152,7 @@
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
       "product/v1.9/nids/rules.py": {
-        "sha256": "22d0ff9603ba60296886dcdf7f8f10f88a91eb29e8ca04c3eef5628435e41478",
+        "sha256": "9428340bf774d195e27fdc5120db051eb275e1c0764739369d84e3cbe27f8de3",
         "state": "extracted",
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       }
