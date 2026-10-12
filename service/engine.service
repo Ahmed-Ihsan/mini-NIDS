@@ -12,7 +12,7 @@ Type=simple
 # honest no_x_raw skips.
 WorkingDirectory=/home/ahmed/Documents/myProject/product/v1.9
 Environment="PYTHONPATH=/home/ahmed/Documents/myProject/product/v1.9"
-ExecStart=/home/ahmed/anaconda3/bin/python3 -m engine.cli run --log-level INFO --follow "/home/ahmed/Documents/myProject/product/v1.9/out/live_runs/service" --poll-s 2.0
+ExecStart=/home/ahmed/anaconda3/bin/python3 -m engine.cli run --log-level DEBUG --follow "/home/ahmed/Documents/myProject/product/v1.9/out/live_runs/service" --poll-s 2.0
 Restart=on-failure
 RestartSec=5
 

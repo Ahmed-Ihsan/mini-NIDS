@@ -100,12 +100,13 @@ class ServiceUnitWiring(unittest.TestCase):
         argv = _exec_start_argv(_unit())
         self.assertEqual(argv[argv.index("--log-level") + 1], "DEBUG")
 
-    def test_engine_log_level_info_explicit(self):
-        """V1.11: engine.service passes --log-level INFO explicitly too."""
+    def test_engine_log_level_explicit(self):
+        """V1.11: engine.service passes --log-level explicitly too
+        (owner decision 2026-10-12: DEBUG)."""
         cp = configparser.ConfigParser(interpolation=None)
         cp.read_string((PRODUCT / "service" / "engine.service").read_text())
         argv = _exec_start_argv(cp)
-        self.assertEqual(argv[argv.index("--log-level") + 1], "INFO")
+        self.assertEqual(argv[argv.index("--log-level") + 1], "DEBUG")
 
     def test_unit_restart_policy_preserved(self):
         cp = _unit()
