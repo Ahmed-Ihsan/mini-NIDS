@@ -19,15 +19,20 @@ Provenance
 #           (default 300, 0 = off); a periodic failure prints one
 #           stderr line and the loop continues — the stop report
 #           stays final:true.
+#           (2026-10-11, application logging) a failed periodic report
+#           is logged at ERROR with its traceback (engine.report_failed)
+#           instead of printed; the tail still never stops on it.
 """
 import array
 import json
+import logging
 import math
-import sys
 import time
 from pathlib import Path
 
-from . import ENGINE_VERSION
+from . import ENGINE_VERSION, logsetup
+
+log = logging.getLogger(__name__)
 
 
 def classify_line(rec, n_features):
@@ -273,8 +278,9 @@ class RunTail:
                 try:                             # a failure never stops
                     build_report(self, final=False)   # the tail (§8)
                 except Exception as e:
-                    print(f"engine: periodic report failed: {e}",
-                          file=sys.stderr)
+                    log.error("engine: periodic report failed: %s", e,
+                              exc_info=True, extra=logsetup.ev(
+                                  "engine.report_failed"))
             if stop_event is not None and stop_event.is_set():
                 break
             time.sleep(self.poll_s)

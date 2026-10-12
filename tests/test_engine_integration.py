@@ -7,6 +7,8 @@ Provenance
 """
 import hashlib
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -197,3 +199,41 @@ class TestReportScope:
                      if k != "unpaired")
         assert paired <= 1
         assert report["scope"] == "session"
+
+
+ENGINE_OWNED = {"engine_decisions.jsonl", "engine_report.json",
+                "engine_state.json", "engine_app.jsonl"}
+
+
+class TestEngineLogging:
+    def test_once_writes_engine_app_log(self, run_dir):
+        before = _snapshot(_product_files(run_dir))
+        rc = main(["run", "--run-dir", str(run_dir), "--once",
+                   "--log-level", "DEBUG"])
+        assert rc == 0
+        assert _snapshot(_product_files(run_dir)) == before
+        created = {p.name for p in run_dir.iterdir()} - {"decisions.jsonl"}
+        assert created <= ENGINE_OWNED              # write isolation
+        recs = [json.loads(l) for l in
+                (run_dir / "engine_app.jsonl").read_text().splitlines()]
+        events = [r["event"] for r in recs]
+        assert events.index("engine.started") < events.index("engine.stopped")
+        assert {r["app"] for r in recs} == {"engine"}
+        assert {r["run_id"] for r in recs if r["event"] == "engine.stopped"} \
+            == {run_dir.name}
+
+    def test_invalid_log_level_refuses(self, run_dir, capsys):
+        rc = main(["run", "--run-dir", str(run_dir), "--once",
+                   "--log-level", "LOUD"])
+        assert rc == 2
+        assert "engine: invalid --log-level: unknown level: LOUD" in \
+            capsys.readouterr().err
+        assert not (run_dir / "engine_decisions.jsonl").exists()
+
+    def test_engine_does_not_import_nids(self):
+        code = ("import sys, engine.cli; print([m for m in sys.modules "
+                "if m == 'nids' or m.startswith('nids.')])")
+        out = subprocess.run([sys.executable, "-c", code], check=True,
+                             capture_output=True, text=True,
+                             cwd=Path(__file__).resolve().parent.parent)
+        assert out.stdout.strip() == "[]"

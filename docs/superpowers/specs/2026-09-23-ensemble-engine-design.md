@@ -160,6 +160,9 @@ A refused startup is explicit on stderr and never degrades to
 - Write isolation: the engine creates ONLY `engine_decisions.jsonl`,
   `engine_report.json`, `engine_state.json` in the run dir. Existing
   product files are opened read-only or not at all.
+  *Amended 2026-10-11 (application logging spec, decision D1):* a 4th
+  engine-owned file, `engine_app.jsonl` (+ rotated `.1`–`.5`), holds the
+  engine's application log. Product files remain read-only.
 
 ## 7. Output schemas
 

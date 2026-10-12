@@ -42,6 +42,7 @@ class TestInfToMedianShim:
 
 
 import hashlib
+import logging
 import json
 import pickle
 import threading
@@ -621,7 +622,7 @@ class TestPeriodicReport:
         assert (rd / "engine_report.json").is_file()
 
     def test_periodic_failure_does_not_stop_tail(self, tmp_path,
-                                                 monkeypatch, capsys):
+                                                 monkeypatch, caplog):
         calls = self._spy(monkeypatch, fail_first_periodic=True)
         rd = tmp_path / "run"
         rd.mkdir()
@@ -640,7 +641,9 @@ class TestPeriodicReport:
         assert not th.is_alive(), "periodic failure must not stop the tail"
         assert calls.count(False) >= 2  # the loop continued after it
         assert calls[-1] is True
-        assert "engine: periodic report failed: boom" in \
-            capsys.readouterr().err
+        failures = [r for r in caplog.records
+                    if r.name == "engine.tail" and r.levelno == logging.ERROR]
+        assert any("engine: periodic report failed: boom" in r.getMessage()
+                   for r in failures)
         final = json.loads((rd / "engine_report.json").read_text())
         assert final["final"] is True

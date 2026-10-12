@@ -21,6 +21,7 @@ import re
 import sys
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -391,3 +392,11 @@ def test_sink_logger_untouched():
         assert sink_logger.handlers == [own]
     finally:
         sink_logger.removeHandler(own)
+
+
+def test_engine_copy_byte_identical():
+    # the engine sidecar keeps its own copy so it never imports nids;
+    # the two must stay one implementation
+    root = Path(__file__).resolve().parent.parent
+    assert (root / "nids" / "logsetup.py").read_bytes() == \
+        (root / "engine" / "logsetup.py").read_bytes()

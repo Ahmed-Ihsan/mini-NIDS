@@ -9,17 +9,22 @@ Provenance
 #           pipeline_scores() below (Task 3)
 # delta:    refuse-to-run gates per spec §4; production feature contract
 #           is READ-ONLY input; nids/ and models/ are never written.
+#           (2026-10-11, application logging) load() logs
+#           engine.artifact_loaded at DEBUG once all five gates pass.
 """
 import hashlib
 import json
+import logging
 import pickle
 import sys
 from pathlib import Path
 
 import numpy as np
 
-from . import ENGINE_VERSION
+from . import ENGINE_VERSION, logsetup
 from .shim import bakeoff_lib as _shim_bakeoff
+
+log = logging.getLogger(__name__)
 
 # Spec §4 gate 5: make the pickle's InfToMedian importable WITHOUT the
 # research tree. setdefault: a real bakeoff_lib already imported is
@@ -161,6 +166,9 @@ class EnsembleEngine:
         self.features = list(payload["features"])
         self.contract_hash = prod_hash
         self.versions = dict(rec)
+        log.debug("artifact loaded", extra=logsetup.ev(
+            "engine.artifact_loaded", sha256=self.payload_sha256,
+            contract_hash=self.contract_hash))
         return {"engine_version": ENGINE_VERSION,
                 "payload_sha256": self.payload_sha256,
                 "contract_hash": self.contract_hash,
