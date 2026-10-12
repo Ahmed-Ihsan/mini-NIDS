@@ -16,7 +16,13 @@
       "research_path": "v20-weighted-fusion/out/d28_fusion.json",
       "expected_sha256_research": "0553b3fae1968bc919acffeb47c0a27565b397814f54238051ea5bfb58204873",
       "promoted_path": "product/v1.9/models/d28_fusion.json",
-      "promoted_sha256": "0553b3fae1968bc919acffeb47c0a27565b397814f54238051ea5bfb58204873"
+      "promoted_sha256": "ea5c0d22d86467fdb19bafcfbfc174a5844faa0e998cdcc5fed61388bdcabb0e",
+      "amendment": {
+        "date": "2026-10-13",
+        "item": "product change list item 1",
+        "change": "specialists.multimodz.status pinned -> disabled (+ disabled_by note); weights, taus and every other field unchanged",
+        "research_sha256": "0553b3fae1968bc919acffeb47c0a27565b397814f54238051ea5bfb58204873"
+      }
     },
     "feature_contract.json": {
       "state": "defined",
@@ -31,7 +37,7 @@
     "rule": "see PRODUCT_CONTRACTS.md \u00a74 (provenance headers; SHAs recorded at extraction, verified release-blocking)",
     "files": {
       "product/v1.9/nids/fusion.py": {
-        "sha256": "a2f41dc53d8f9b409a9d022515dd1b6645b24c3172bad2a74c7aeb2743c9b4fb",
+        "sha256": "eb44110357714ba90ab501f89a1ae0f164f227587b5d7e9dbe0954d895d00448",
         "state": "extracted",
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
@@ -41,7 +47,7 @@
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
       "product/v1.9/nids/scoring.py": {
-        "sha256": "5e99355c7093fc2505e86b791c4c51b6785026fa3bb9847d6f93d820e2aa25dd",
+        "sha256": "4fe686ce77760c9697d860f1bfbc13908f0ca9df1e1ad1924bffcd456fd7c58e",
         "state": "extracted",
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
@@ -66,7 +72,7 @@
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
       "product/v1.9/nids/integrity.py": {
-        "sha256": "22575579ad1878c2fb446a15954232aa71b9e2c1ab09906e2b06cc05fe977d1f",
+        "sha256": "54f5209b696a6bcb9ac9eeed11c514c7ade47cf83f2ad984f0510ca47d227338",
         "state": "extracted",
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },

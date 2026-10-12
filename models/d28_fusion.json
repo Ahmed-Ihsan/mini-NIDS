@@ -14,7 +14,8 @@
   "dispersion": "reported, not gated (the D18 disp threshold was calibrated for the 5-pool scale; re-pin deferred)",
   "specialists": {
     "multimodz": {
-      "status": "pinned",
+      "status": "disabled",
+      "disabled_by": "product change list item 1 (2026-10-13): caused 129/166 false alarms in v49 and 76% of real-network attack verdicts; the OR-gate is off, the model is still fit and its percentile is still reported as context",
       "target_class": "SqlInjection",
       "tau": 0.9920124251164855,
       "tau_rule": "ceil(n_fit*(1-0.008))/n_fit = ceil(4507*0.992)/4507",

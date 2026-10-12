@@ -95,14 +95,24 @@ def check_p2_payload_v18_record(root, repo, m, report):
 def check_p3_fusion_artifact(root, repo, m, report):
     e = m["immutable_artifacts"]["d28_fusion.json"]
     got = sha256(repo / e["promoted_path"])
-    sha_ok = got == e["promoted_sha256"] == e["expected_sha256_research"]
+    # 2026-10-13: a promoted artifact may differ from the research record
+    # only through a documented manifest `amendment` (change list item 1
+    # disabled the multimodz specialist; weights/thresholds untouched —
+    # P3 weights and P4 still pin them).
+    sha_ok = got == e["promoted_sha256"] and (
+        e["promoted_sha256"] == e["expected_sha256_research"]
+        or bool(e.get("amendment")))
     art = json.loads((repo / e["promoted_path"]).read_text())
     w_ok = {k: float(v) for k, v in art["weights"].items()} == D28_WEIGHTS
-    spec_ok = (art["specialists"]["multimodz"]["status"] == "pinned"
+    spec_ok = (art["specialists"]["multimodz"]["status"]
+               in ("pinned", "disabled")
                and art["specialists"]["rrcf_native"]["status"] == "disabled")
-    report.append(("P3 fusion artifact sha == research == record", sha_ok, got[:16] + "…"))
+    report.append(("P3 fusion artifact sha == record (== research, or amended)",
+                   sha_ok, got[:16] + "…"
+                   + (" amended" if e.get("amendment") else "")))
     report.append(("P3 weights == pinned D28", w_ok, str(art["weights"])))
-    report.append(("P3 specialists: multimodz pinned / rrcf_native disabled", spec_ok, ""))
+    report.append(("P3 specialists: multimodz pinned|disabled / rrcf_native disabled",
+                   spec_ok, "multimodz " + art["specialists"]["multimodz"]["status"]))
     return sha_ok and w_ok and spec_ok
 
 

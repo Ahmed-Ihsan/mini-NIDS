@@ -1,4 +1,4 @@
-"""V1.9 scoring — the D28 detector (core-4 + pinned multimodz specialist).
+"""V1.9 scoring — the D28 detector (core-4 + optional multimodz specialist).
 
 Provenance
 # origin:   v20-weighted-fusion/scripts/d28.py (D28Scorer, percentile math)
@@ -25,6 +25,11 @@ Provenance
 #           (2026-10-11, application logging) load() logs model.loaded
 #               at DEBUG (payload sha256, n_fit, load time). Scores,
 #               thresholds and load behaviour are unchanged.
+#           (2026-10-13, change list item 1) the multimodz OR-gate follows
+#               the artifact status (fusion.SPEC_ENABLED). Disabled: the
+#               model is still fit and pcts["multimodz"] is still reported
+#               (explain/xai context), but spec_alarms["multimodz"] is
+#               always False and never makes fusion_pred true.
 """
 import json
 import logging
@@ -139,7 +144,7 @@ def fuse(core_pcts):
 
 class D28Scorer:
     """The V1.9 detector: core-4 weighted ECDF-percentile fusion with the
-    pinned multimodz specialist OR-gate. Duck-types the validated V1.8
+    multimodz specialist OR-gate (when the artifact pins it). Duck-types the validated V1.8
     scorer interface (features/score_row/model_set/load_info/tau/ref_fused).
     """
 
@@ -216,6 +221,7 @@ class D28Scorer:
             "d28_fusion.json", self.artifact_path)
         fusion.load_fusion_artifact(self.artifact_path)
         self.tau = dict(fusion.TAU)
+        self.spec_enabled = dict(fusion.SPEC_ENABLED)
         manifest_verified = payload_verified and artifact_verified
 
         Xf = np.asarray(payload["fit_X"], dtype=np.float64)
@@ -243,7 +249,10 @@ class D28Scorer:
                       "(lof .35 / gmm_5 .25 / gmm_50 .20 / gmm_10 .20)",
             "payload_sha256": hashlib_sha256(payload_path),
             "artifact": str(self.artifact_path),
-            "specialists": {"multimodz": "pinned", "rrcf_native": "absent"},
+            "specialists": {
+                "multimodz": ("pinned" if self.spec_enabled["multimodz"]
+                              else "disabled"),
+                "rrcf_native": "absent"},
             "manifest_verified": manifest_verified,
         }
         self.load_info = {
@@ -285,7 +294,8 @@ class D28Scorer:
                             / self.n_fit)
         fused = float(fuse(pcts))
         core_alert = fused >= self.tau["att"]
-        mm_alarm = pcts["multimodz"] >= self.tau["spec_multimodz"]
+        mm_alarm = (self.spec_enabled["multimodz"]
+                    and pcts["multimodz"] >= self.tau["spec_multimodz"])
         pred = bool(core_alert or mm_alarm)          # D28 OR-gate
         disp = float(np.std([pcts[n] for n in
                              ("lof", "gmm_5", "gmm_50", "gmm_10")], ddof=0))

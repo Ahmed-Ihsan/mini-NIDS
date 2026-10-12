@@ -10,7 +10,11 @@ Provenance
 #            (2) spec_tau() derivation removed (build-time concern, already
 #               pinned inside the artifact);
 #            (3) scorer class moved to nids.scoring; benchmark/gate helpers
-#               (metrics/legs) not carried into the product.
+#               (metrics/legs) not carried into the product;
+#            (4) 2026-10-13 (change list item 1): the multimodz specialist
+#               status may be "pinned" or "disabled"; SPEC_ENABLED tells
+#               the scorer whether its OR-gate is live. Core-4 weights and
+#               thresholds are unchanged.
 """
 import json
 from pathlib import Path
@@ -18,6 +22,8 @@ from pathlib import Path
 CORE_ORDER = ("lof", "gmm_5", "gmm_50", "gmm_10")
 WEIGHTS = None      # loaded from the promoted artifact — never a literal
 TAU = None          # {'att','norm','ood','spec_multimodz'} — same rule
+SPEC_ENABLED = None  # {'multimodz': bool} — from the artifact status
+SPEC_STATUSES = ("pinned", "disabled")
 
 
 class ArtifactError(SystemExit):
@@ -31,7 +37,7 @@ def load_fusion_artifact(path):
     accepted from anywhere else (contracts: config can never alter
     detection behavior).
     """
-    global WEIGHTS, TAU
+    global WEIGHTS, TAU, SPEC_ENABLED
     p = Path(path)
     if not p.is_file():
         raise ArtifactError(f"ERROR: fusion artifact missing: {p}")
@@ -49,8 +55,9 @@ def load_fusion_artifact(path):
             "spec_multimodz": float(art["specialists"]["multimodz"]["tau"]),
         }
         spec_status = art["specialists"]["multimodz"]["status"]
-        if spec_status != "pinned":
-            raise KeyError("multimodz specialist not pinned in artifact")
+        if spec_status not in SPEC_STATUSES:
+            raise KeyError("multimodz specialist status must be one of "
+                           f"{SPEC_STATUSES}, got {spec_status!r}")
         rrcf = art["specialists"]["rrcf_native"]
         if rrcf.get("status") != "disabled":
             raise KeyError("rrcf_native must be disabled in V1.9")
@@ -58,6 +65,7 @@ def load_fusion_artifact(path):
         raise ArtifactError(f"ERROR: malformed fusion artifact {p}: {e}")
     WEIGHTS = {k: float(weights[k]) for k in CORE_ORDER}
     TAU = tau
+    SPEC_ENABLED = {"multimodz": spec_status == "pinned"}
     return art
 
 
