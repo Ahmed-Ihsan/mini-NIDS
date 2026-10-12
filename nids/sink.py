@@ -39,6 +39,11 @@ Provenance
 #           Spec:
 #           docs/superpowers/specs/2026-09-28-v110-hardening-and-triage-design.md §5 B6.
 #           Contract: PRODUCT_CONTRACTS.md section 8.1.
+#           2026-10-11 (application logging): the module logger
+#           nids.sink (NOT the per-instance syslog logger, which stays
+#           isolated with propagate=False) logs sink.started and
+#           sink.stopped (sent/dropped/send_errors) at DEBUG, and a
+#           failed handler close at DEBUG. Egress behaviour unchanged.
 """
 import json
 import logging
@@ -46,6 +51,10 @@ import logging.handlers
 import socket
 import threading
 from collections import deque
+
+from . import logsetup
+
+log = logging.getLogger(__name__)
 
 QUEUE_CAP = 1000                 # drop-oldest bound — the only state
                                  # that grows, and it does not grow
@@ -142,6 +151,8 @@ class IncidentSyslogSink:
         self._thread = threading.Thread(
             target=self._run, name="nids-incident-syslog", daemon=True)
         self._thread.start()
+        log.debug("sink started", extra=logsetup.ev(
+            "sink.started", target=self.target, queue_cap=self.queue_cap))
 
     # -- submit (hot path: aggregator lock is held) --------------------
     def submit(self, record):
@@ -201,7 +212,12 @@ class IncidentSyslogSink:
         try:
             self._handler.close()
         except Exception:
-            pass
+            log.debug("syslog handler close failed", exc_info=True)
+        s = self.summary()
+        log.debug("sink stopped", extra=logsetup.ev(
+            "sink.stopped", sent=s["sent"], dropped=s["dropped"],
+            send_errors=s["send_errors"],
+            pending_at_stop=s["pending_at_stop"]))
 
     def summary(self):
         """live_report.json `alert_sink` block (present only when the

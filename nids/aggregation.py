@@ -37,14 +37,23 @@ Provenance
 #           adds. Error blocks are never rolled up. Decisions without an
 #           explanation roll up nothing: the record — and every byte of
 #           incidents.jsonl — is identical to the pre-XAI law.
+#           V1.11 logging (2026-10-11, application logging spec):
+#           incident.opened / incident.closed at DEBUG (sims reuse
+#           this aggregator and stay quiet at INFO); a failing on_close
+#           sink is still swallowed but now logged at WARNING with its
+#           traceback. Records and incidents.jsonl are unchanged.
 """
 import json
+import logging
 import math
 import threading
 from datetime import datetime
 from pathlib import Path
 
+from . import logsetup
 from .explain import IncidentRollup
+
+log = logging.getLogger(__name__)
 
 INACTIVITY_GAP_S = 60.0      # operational sessionization parameter —
 MAX_LIFETIME_S = 900.0       # NOT a detection threshold, not a frozen artifact
@@ -164,6 +173,9 @@ class AlertAggregator:
                     "degraded": False,
                 }
                 self._open[gk] = inc
+                log.debug("incident opened", extra=logsetup.ev(
+                    "incident.opened", incident_id=inc["incident_id"],
+                    signature=inc["signature"]))
             self._add_locked(inc, rec, ts)
             self._sweep_locked()
 
@@ -267,6 +279,9 @@ class AlertAggregator:
         self._n_incidents += 1
         sig = inc["signature"]
         self._by_signature[sig] = self._by_signature.get(sig, 0) + 1
+        log.debug("incident closed", extra=logsetup.ev(
+            "incident.closed", incident_id=inc["incident_id"],
+            signature=sig, reason=reason, n_decisions=inc["n"]))
         # B6 (2026-10-03): the line above is already on disk; the sink
         # gets the SAME record. The aggregator must never fail because
         # of the sink: any exception is swallowed here. With on_close
@@ -275,7 +290,9 @@ class AlertAggregator:
             try:
                 self.on_close(out)
             except Exception:
-                pass
+                log.warning("on_close failed", exc_info=True,
+                            extra=logsetup.ev("aggregation.on_close_failed",
+                                              incident_id=out["incident_id"]))
 
     # -- shutdown / metrics -------------------------------------------
     def stop_flush(self):

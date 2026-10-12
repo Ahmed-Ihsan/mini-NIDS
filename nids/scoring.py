@@ -22,16 +22,22 @@ Provenance
 #               (unpickle happens only after a PASS; mismatch/missing
 #               pin/missing manifest refuses startup). Verification only:
 #               weights/thresholds/artifacts themselves are untouched.
+#           (2026-10-11, application logging) load() logs model.loaded
+#               at DEBUG (payload sha256, n_fit, load time). Scores,
+#               thresholds and load behaviour are unchanged.
 """
 import json
+import logging
 import pickle
 import time
 from pathlib import Path
 
 import numpy as np
 
-from . import fusion
+from . import fusion, logsetup
 from .features import FeatureContractMismatch, clip_scale
+
+log = logging.getLogger(__name__)
 
 
 class ArtifactIntegrityError(SystemExit):
@@ -248,6 +254,11 @@ class D28Scorer:
             "note": "states rebuilt from the promoted payload + D16 seeds; "
                     "fit_sorted ECDFs frozen (no recalibration)",
         }
+        log.debug("model loaded", extra=logsetup.ev(
+            "model.loaded", payload_sha256=self.model_set["payload_sha256"],
+            artifact=self.model_set["artifact"], n_fit=self.load_info["n_fit"],
+            load_s=self.load_info["load_s"],
+            manifest_verified=manifest_verified))
         return dict(self.load_info)
 
     def _percentiles(self, raw):

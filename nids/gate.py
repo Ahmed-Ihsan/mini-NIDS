@@ -42,9 +42,20 @@ Provenance
 #           aggregator ONLY. Spec:
 #           docs/superpowers/specs/2026-10-06-incident-gate-proposals.md §3-§5.
 #           Contract: PRODUCT_CONTRACTS.md section 8.2.
+#           V1.11 logging (2026-10-11, application logging spec):
+#           gate.config at construction and gate.evaluated per
+#           evaluated attack decision, both DEBUG (gate-sim reuses the
+#           gate and stays quiet at INFO). evaluate() returns exactly
+#           what it returned before; the rule logic moved verbatim
+#           into _match() so the result is logged in one place.
 """
 import ipaddress
+import logging
 import math
+
+from . import logsetup
+
+log = logging.getLogger(__name__)
 
 MM_FLOOR_CEILING = 0.97   # spec §3 hard ceiling — the floor never
                           # goes above this (Slowloris S1 W12 at
@@ -107,8 +118,21 @@ class IncidentGate:
         self.mode = mode
         self.hits = {"mm_floor": 0, "mcast": 0}
         self.evaluated_attacks = 0
+        log.debug("gate config", extra=logsetup.ev(
+            "gate.config", mode=mode, mm_floor=floor, mcast=self.mcast))
 
     def evaluate(self, rec, known_bad=False):
+        """One decision record -> match dict | None (see _match). The
+        outcome of every attack decision is logged at DEBUG."""
+        res = self._match(rec, known_bad)
+        if rec.get("verdict") == "attack" and log.isEnabledFor(logging.DEBUG):
+            log.debug("gate evaluated", extra=logsetup.ev(
+                "gate.evaluated", key=rec.get("key"),
+                outcome="match" if res else "none",
+                rule=res["rule"] if res else None))
+        return res
+
+    def _match(self, rec, known_bad):
         """One decision record -> match dict | None. Applies ONLY to
         verdict=="attack"; known-bad ALWAYS bypasses: a triage IOC
         copy (reason "ioc_match") and any decision the caller reports

@@ -18,12 +18,21 @@ Provenance
 #               size (no duplicate re-read), truncation/rotation restarts
 #               at 0 (ingestion never stalls permanently) and a malformed
 #               record is isolated instead of killing the daemon thread
-#               (load_suricata gets the same per-record robustness).
+#               (load_suricata gets the same per-record robustness);
+#            (5) application logging (2026-10-11): teacher.eve_opened and
+#               teacher.eve_rotated at DEBUG; the degraded warning itself
+#               is logged by the runtime (teacher.degraded). Correlation,
+#               tail position logic and degraded mode are unchanged.
 """
 import json
+import logging
 import threading
 from datetime import datetime
 from pathlib import Path
+
+from . import logsetup
+
+log = logging.getLogger(__name__)
 
 PROTO_NUM = {"tcp": 6, "udp": 17, "icmp": 1}
 UNCLASSIFIED = {"", "none", "unknown"}  # D14: not a competing class
@@ -131,6 +140,9 @@ class LiveTeacher:
             self.warning = (f"Suricata eve.json unavailable ({e}); degraded "
                             "mode: every flow escalated, never silently "
                             "normal (D20)")
+        else:
+            log.debug("eve opened", extra=logsetup.ev(
+                "teacher.eve_opened", path=str(self.eve)))
 
     def start(self):
         self._thread.start()
@@ -172,6 +184,9 @@ class LiveTeacher:
         except OSError:
             return pos
         if size < pos:                  # truncated/rotated log
+            log.debug("eve truncated or rotated", extra=logsetup.ev(
+                "teacher.eve_rotated", path=str(self.eve), size=size,
+                pos=pos))
             pos = 0
         if size <= pos:                 # nothing new to read
             return pos

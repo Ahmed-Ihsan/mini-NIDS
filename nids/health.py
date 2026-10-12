@@ -16,16 +16,25 @@ Provenance
 #           observed interfaces and the age are reported). Report-only:
 #           no existing item, the degraded_reasons and
 #           runtime_readiness are unchanged; a run without the event
-#           (pre-V1.10) or an unreadable eve adds NO item.
+#           (pre-V1.10) or an unreadable eve adds NO item;
+#           2026-10-11 (application logging): health_report logs the
+#           resulting state as health.report at DEBUG, or at WARNING
+#           with the degraded reasons when the state is not healthy.
+#           The returned report and doctor output are unchanged.
 
 Health is a REPORT only. Validated performance budgets appear strictly as
 recorded evidence from PRODUCT_MANIFEST.evidence — never as runtime
 configuration, never as automatic limits.
 """
 import json
+import logging
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+
+from . import logsetup
+
+log = logging.getLogger(__name__)
 
 # V1.10 teacher/interface consistency item: bounded eve tail + staleness.
 EVE_TAIL_LINES = 2000       # last ~2,000 records decide the dominant iface
@@ -243,6 +252,11 @@ def health_report(product_root=None, out_dir=None, eve_path=None) -> dict:
     report["state"] = ("failed" if report["runtime_readiness"] == "not_ready"
                        else "degraded" if report["degraded_reasons"]
                        else "healthy")
+    level = logging.DEBUG if report["state"] == "healthy" else logging.WARNING
+    log.log(level, "health %s", report["state"], extra=logsetup.ev(
+        "health.report", state=report["state"],
+        readiness=report["runtime_readiness"],
+        degraded_reasons=report["degraded_reasons"]))
     return report
 
 

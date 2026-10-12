@@ -9,6 +9,9 @@ Provenance
 #           os.replace (2026-09-27) — a crash mid bare write_text could
 #           truncate the manifest and then EVERY gate refuses startup.
 #           Output bytes unchanged.
+# delta:    2026-10-11 (application logging): verify() logs each
+#           failing check at WARNING and the verdict as
+#           integrity.verdict at DEBUG; the printed report is unchanged.
 
 This module is the VERIFICATION layer. Its pinned expected values (V1.8
 record shas, D28 thresholds/weights) are verification constants — they are
@@ -20,9 +23,14 @@ Usage:  python3 -m nids.integrity [product_root]   (exit 0 = PASS)
 import ast
 import hashlib
 import json
+import logging
 import os
 import sys
 from pathlib import Path
+
+from . import logsetup
+
+log = logging.getLogger(__name__)
 
 # Verification constants — pinned by the owner-approved Phase 1 design.
 V18_PAYLOAD_SHA = "ea10661acbc6718b6b65cdf6f313caef1bbb5e45e5d1fdc0334ab33e59c9140d"
@@ -310,6 +318,12 @@ def verify(root=None):
         print(f"  {'PASS' if ok else 'FAIL'}  {name}" + (f" ({detail})" if detail else ""))
     verdict = "PASS" if all(ok for _, ok, _ in report) else "FAIL"
     print(f"INTEGRITY: {verdict} ({len(report)} checks)")
+    for name, ok, detail in report:
+        if not ok:
+            log.warning("integrity check failed", extra=logsetup.ev(
+                "integrity.check_failed", check=name, detail=detail))
+    log.debug("integrity verdict", extra=logsetup.ev(
+        "integrity.verdict", verdict=verdict, checks=len(report)))
     return {"verdict": verdict, "checks": [
         {"check": n, "pass": ok, "detail": d} for n, ok, d in report]}
 

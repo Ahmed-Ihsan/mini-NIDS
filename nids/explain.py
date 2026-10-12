@@ -42,15 +42,20 @@ Provenance
 #           characters only, trailing "…"), "truncated": true iff any
 #           step ran. Strictly additive: the roll-up consumes emitted
 #           explanation blocks and never touches a decision.
+#           2026-10-11 (application logging): LiveExplainer logs
+#           explain.loaded at DEBUG once built; explanations unchanged.
 """
 import json
+import logging
 import math
 from pathlib import Path
 
 import numpy as np
 
-from . import fusion
+from . import fusion, logsetup
 from .features import clip_scale
+
+log = logging.getLogger(__name__)
 
 
 class XaiDataError(ValueError):
@@ -239,6 +244,8 @@ class LiveExplainer:
         self.mn = np.asarray(scorer.mn, dtype=np.float64)
         self.span = np.asarray(scorer.span, dtype=np.float64)
         self.mm = scorer.states["multimodz"]      # gm / med / mad
+        log.debug("live explainer built", extra=logsetup.ev(
+            "explain.loaded", features=len(self.features)))
 
     def explain(self, x_raw, s):
         """The §5.2 block for one attack decision.

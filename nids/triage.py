@@ -41,14 +41,21 @@ Provenance
 #           one int per entry). Spec:
 #           docs/superpowers/specs/2026-09-28-v110-hardening-and-triage-design.md §5 B4.
 #           Contract: PRODUCT_CONTRACTS.md section 8.
+#           2026-10-11 (application logging): load_triage logs
+#           triage.rules_loaded at DEBUG (path, allow/ioc counts);
+#           parsing, refusals and matching are unchanged.
 """
 import ipaddress
 import json
+import logging
 from datetime import date, datetime, timezone
 from pathlib import Path
 
+from . import logsetup
 from .aggregation import canonical_token
 from .correlation import _pair_identity
+
+log = logging.getLogger(__name__)
 
 MAX_ALLOW_ENTRIES = 200          # precision tool, not a volume reducer
 PROTO_TOKENS = {"tcp": "6", "udp": "17"}
@@ -238,6 +245,9 @@ def load_triage(path, today=None):
         raise TriageConfigError(
             "too many allow entries: %d (cap %d)" % (n_allow,
                                                      MAX_ALLOW_ENTRIES))
+    log.debug("triage rules loaded", extra=logsetup.ev(
+        "triage.rules_loaded", path=str(path), allow=n_allow,
+        ioc=len(entries) - n_allow))
     return TriageRules(tuple(entries), today)
 
 

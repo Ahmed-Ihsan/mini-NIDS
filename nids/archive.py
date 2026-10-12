@@ -39,13 +39,22 @@ Provenance
 # delta:    2026-10-06 (D37/D38): gate.jsonl added to ARCHIVE_FILES —
 #           the incident gate's evidence file (nids/gate.py, nids/
 #           runtime.py delta 20).
+# delta:    2026-10-11 (application logging): a file whose archiving
+#           fails logs archive.skip at WARNING with the traceback (it
+#           was already reported in report["errors"]); a failed .gz.tmp
+#           cleanup logs at DEBUG instead of passing silently.
 """
 import gzip
 import hashlib
 import json
+import logging
 import os
 import time
 from pathlib import Path
+
+from . import logsetup
+
+log = logging.getLogger(__name__)
 
 CHUNK = 1 << 20    # 1 MiB streaming chunks — constant memory
 
@@ -235,11 +244,13 @@ def _archive_file(run_dir, name, dry_run, report):
         report["bytes_before"] += before
         report["bytes_after"] += after
     except Exception as exc:                       # noqa: BLE001
+        log.warning("archive failed, plain file kept", exc_info=True,
+                    extra=logsetup.ev("archive.skip", path=str(plain)))
         try:
             if tmp.exists():
                 tmp.unlink()
         except OSError:
-            pass
+            log.debug("tmp cleanup failed", exc_info=True)
         report["errors"].append({"run": run, "file": name,
                                  "error": "%s: %s" % (type(exc).__name__,
                                                       exc)})

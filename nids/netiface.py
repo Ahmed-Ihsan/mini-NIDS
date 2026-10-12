@@ -26,10 +26,20 @@ Provenance
 #           path and cmd_live returns exit 75 for the systemd restart
 #           on the new interface. None (no route) never switches.
 #           Contract: PRODUCT_CONTRACTS.md section 8.3.
+#           2026-10-11 (application logging): resolve_default_iface
+#           logs iface.resolved at DEBUG; the watcher logs a confirmed
+#           switch as iface.switched at INFO (live-only, rare) and the
+#           previously silent probe / evidence-sink failures at
+#           WARNING. Resolution, debounce and exit law are unchanged.
 """
 import fnmatch
+import logging
 import threading
 from pathlib import Path
+
+from . import logsetup
+
+log = logging.getLogger(__name__)
 
 ROUTE_PATH = "/proc/net/route"
 RTF_UP = 0x1
@@ -99,8 +109,14 @@ def resolve_default_iface(route_path=ROUTE_PATH):
     try:
         text = Path(route_path).read_text()
     except (OSError, ValueError, UnicodeDecodeError):
+        log.debug("route table unreadable", exc_info=True,
+                  extra=logsetup.ev("iface.route_unreadable",
+                                    path=str(route_path)))
         return None
-    return pick_iface(parse_default_routes(text))
+    iface = pick_iface(parse_default_routes(text))
+    log.debug("default-route iface", extra=logsetup.ev(
+        "iface.resolved", iface=iface))
+    return iface
 
 
 class IfaceFollowWatcher(threading.Thread):
@@ -133,6 +149,7 @@ class IfaceFollowWatcher(threading.Thread):
         try:
             return self.resolve()
         except Exception:
+            log.warning("iface probe failed", exc_info=True)
             return None            # a failing probe never kills the run
 
     def check_once(self):
@@ -151,8 +168,11 @@ class IfaceFollowWatcher(threading.Thread):
                            "from": self.current_iface,
                            "to": iface,
                            "runtime_version": self.runtime_version})
-            except Exception:
-                pass                   # evidence is best effort; switch on
+            except Exception:          # evidence is best effort; switch on
+                log.warning("iface_changed event not written", exc_info=True)
+            log.info("capture interface moved", extra=logsetup.ev(
+                "iface.switched", from_iface=self.current_iface,
+                to_iface=iface))
             self.run_stop.set()
             return
         self._candidate = iface        # first sighting: wait for confirm

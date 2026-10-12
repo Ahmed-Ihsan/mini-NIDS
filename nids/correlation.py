@@ -95,16 +95,23 @@ Provenance
 #           now proven against the key's CURRENT last_ts, as the D29
 #           docstring always stated; the period bound and every spec
 #           section 8 parameter are unchanged.
+#           2026-10-11 (application logging): each GC beat logs
+#           correlation.gc at DEBUG with the channel's table sizes;
+#           emission, windows and every parameter are unchanged.
 """
 import heapq
 import ipaddress
 import json
+import logging
 import statistics
 import threading
 from collections import OrderedDict, deque
 from pathlib import Path
 
+from . import logsetup
 from .aggregation import canonical_token, parse_ts
+
+log = logging.getLogger(__name__)
 
 T_V_S = 60.0               # vertical sweep window (spec section 8)
 T_H_S = 60.0               # horizontal sweep window
@@ -343,6 +350,9 @@ class SweepCorrelator:
                          or sk.cooldown_until < horizon)]
             for keyid in dead:
                 del table[keyid]
+        log.debug("sweep gc", extra=logsetup.ev(
+            "correlation.gc", channel="sweep", vert=len(self._vert),
+            horiz=len(self._horiz)))
 
     def _feed(self, emit, table, kind, keyid, window_s, threshold, ts,
               val, rec, meta):
@@ -585,6 +595,9 @@ class BeaconCorrelator:
                 if bp.last_ts is not None and bp.last_ts < horizon]
         for pid in dead:
             del self._pairs[pid]
+        log.debug("beacon gc", extra=logsetup.ev(
+            "correlation.gc", channel="beacon", collected=len(dead),
+            pairs=len(self._pairs)))
 
     def _record(self, bp, med):
         self._seq += 1
@@ -751,6 +764,9 @@ class DnsServerCorrelator:
                 and dp.last_flow_ts < horizon]
         for pid in dead:
             self._flush(self._pairs.pop(pid), emit)
+        log.debug("dns gc", extra=logsetup.ev(
+            "correlation.gc", channel="dns", collected=len(dead),
+            pairs=len(self._pairs)))
 
     def _flush(self, dp, emit):
         """Emit a pair's PENDING (unemitted) window, if any, and clear
