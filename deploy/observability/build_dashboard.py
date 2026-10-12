@@ -47,6 +47,7 @@ PATTERNS = {
     "nids-triage": "3d2a5710-0d41-4a76-9070-12943cc77eb5",
     "nids-run-reports": "47e3d5e7-86b3-4707-9fa2-5b0015bc736c",
     "nids-engine-reports": "bb9e2c68-2f0f-4b4e-bc24-43efddb2dae6",
+    "nids-app": "b49c9b4b-b703-4606-b628-23fc2453537a",
 }
 DEC = PATTERNS["nids-decisions"]
 INC = PATTERNS["nids-incidents"]
@@ -57,6 +58,7 @@ LOOP = PATTERNS["nids-loop-events"]
 TRI = PATTERNS["nids-triage"]
 RUNREP = PATTERNS["nids-run-reports"]
 ENGREP = PATTERNS["nids-engine-reports"]
+APP = PATTERNS["nids-app"]
 INDEX_REF = "kibanaSavedObjectMeta.searchSourceJSON.index"
 
 # semantic palette --------------------------------------------------------------
@@ -231,6 +233,8 @@ BOARDS = [("nids-alarms", "Alarms"),
           ("nids-gate-review", "Gate review"),
           ("nids-engine-compare", "Engine vs D28"),
           ("nids-sensor-runs", "Sensor & runs")]
+if "nids-app" in AVAIL:       # the Logs tab appears once app logs arrive
+    BOARDS.append(("nids-logs", "Logs"))
 
 ACT = [{"from": 0, "to": 1}, {"from": 1, "to": 10**9}]   # 0 calm, >= 1 red
 LATENCY = [{"from": 0, "to": 20}, {"from": 20, "to": 50}, {"from": 50, "to": 10**9}]
@@ -632,7 +636,39 @@ dashboard("nids-sensor-runs", "NIDS sensor & runs",
     ("nids-sr-ifaces", V, 32, 35, 16, 12),
 ], time_from="now-7d")
 
-# 9. retire saved objects from earlier layouts (404 = already gone) -----------
+# 9. Logs -----------------------------------------------------------------------
+PROBLEMS = 'level.keyword : "ERROR" or level.keyword : "CRITICAL"'
+if "nids-app" in AVAIL:
+    tile("nids-lg-k-errors", "Errors", APP, "ERROR or CRITICAL", PROBLEMS, ranges=ACT)
+    tile("nids-lg-k-warn", "Warnings", APP, "WARNING", 'level.keyword : "WARNING"')
+    tile("nids-lg-k-all", "Log records", APP, "all levels")
+    vis("nids-lg-levels", "Log records over time, by level", APP, "histogram",
+        [count(label="Records"), date_hist(), terms("3", "level.keyword", 5, "group",
+                                                    label="Level")],
+        "", xy(y_title="Records", legend_pos="top"),
+        desc="A spike of WARNING or ERROR is where to start reading the records below.")
+    vis("nids-lg-loggers", "Busiest modules", APP, "table",
+        [count(label="Records"), terms("2", "logger.keyword", 15, label="Module"),
+         terms("3", "level.keyword", 5, label="Level")], "", TABLE,
+        desc="nids.* is the sensor, engine.* the advisory engine sidecar.")
+    search("nids-lg-s-errors", "Latest problems", APP,
+           ["level", "logger", "event", "msg", "exc.type", "run_id"], PROBLEMS,
+           desc="Every ERROR and CRITICAL record, newest first; exc.traceback has the "
+                "full stack.")
+    search("nids-lg-s-all", "All records", APP, ["level", "logger", "event", "msg", "run_id"],
+           desc="Filter by run_id, level, logger or event to follow one run or module.")
+    dashboard("nids-logs", "NIDS logs",
+              "Application log of the sensor and the engine sidecar (app.jsonl).",
+              "What the software did: lifecycle, warnings and errors with tracebacks. "
+              "Errors should stay at 0; filter by run_id, logger or event.", [
+        ("nids-lg-k-errors", V, 0, 0, 16, 8), ("nids-lg-k-warn", V, 16, 0, 16, 8),
+        ("nids-lg-k-all", V, 32, 0, 16, 8),
+        ("nids-lg-levels", V, 0, 8, 30, 13), ("nids-lg-loggers", V, 30, 8, 18, 13),
+        ("nids-lg-s-errors", S, 0, 21, 48, 12),
+        ("nids-lg-s-all", S, 0, 33, 48, 14),
+    ])
+
+# 10. retire saved objects from earlier layouts (404 = already gone) -----------
 OBSOLETE = ["nids-v-header", "nids-v-sec-what", "nids-v-sec-why", "nids-v-sec-who",
             "nids-v-sec-health", "nids-v-corr-count", "nids-v-latency-kpi", "nids-v-corr-rules",
             "nids-ic-intro", "nids-ic-sec-inc", "nids-ic-sec-corr", "nids-gr-intro",
@@ -645,6 +681,6 @@ for oid in OBSOLETE:
         if e.code != 404:
             raise
 
-# 10. advanced settings ---------------------------------------------------------
+# 11. advanced settings ---------------------------------------------------------
 call("POST", "/api/opensearch-dashboards/settings",
      {"changes": {"courier:ignoreFilterIfFieldNotInIndex": True, "theme:darkMode": True}})

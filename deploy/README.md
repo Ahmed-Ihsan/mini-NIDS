@@ -26,6 +26,13 @@ tails the JSONL files) and `nids-run-reports`, `nids-engine-reports` (the
 document per run). `engine_state.json` is the engine's internal tail
 offset and is not indexed.
 
+Application log: both services also write what the software did to
+journald (`journalctl -u nids -f`) and to `<run_dir>/app.jsonl` /
+`engine_app.jsonl` (rotated at 50 MB, 5 kept). Fluent Bit ships these to
+the `nids-app` index, read on the "Logs" dashboard (it appears once the
+first records arrive). The units run at `--log-level INFO`; change it to
+`DEBUG` in the unit, then `daemon-reload` and restart, for full detail.
+
 Update: `cd /opt/nids && git pull && sudo deploy/install.sh`
 
 Dashboard: `ssh -L 5601:127.0.0.1:5601 root@<VPS_IP>` then

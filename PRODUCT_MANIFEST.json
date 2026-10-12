@@ -51,7 +51,7 @@
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },
       "product/v1.9/nids/capture.py": {
-        "sha256": "0f92bb690e98cdb258a137e3f09341934abf282ee5c1d48797977ef847b3b816",
+        "sha256": "45b9e604a65e3559bf902dd29f81154b77c4a73199376fb87b2ce91e4fb6ef16",
         "state": "extracted",
         "provenance": "header in file (PRODUCT_CONTRACTS.md \u00a74)"
       },

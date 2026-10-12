@@ -223,7 +223,7 @@ def run_live(iface, pcap_stream, on_flow, stop_event,
                else "dumpcap-file" if capture_file else "dumpcap")
     cap_started = {"backend": backend, "iface": iface}
     if dumpcap is not None:
-        cap_started["pid"] = dumpcap.proc.pid
+        cap_started["dumpcap_pid"] = dumpcap.proc.pid
     log.info("capture started",
              extra=logsetup.ev("capture.started", **cap_started))
 
