@@ -900,6 +900,57 @@ model; every emitted JSON number is finite (non-finite serializes as
   - **Read-only:** nothing is ever written under `--run`/`--runs`;
     all seeds pinned — identical input gives byte-identical output.
 
+### 8.5 Rule channel and advisory D28 (delta 24, 2026-10-13)
+
+Product change list items 1-5. Opt-in per run (`--rules`); without it
+every output is byte-identical to the previous release.
+
+- **multimodz (item 1).** `models/d28_fusion.json` sets
+  `specialists.multimodz.status = "disabled"` (manifest `amendment`;
+  weights/taus unchanged). The model is still fit and
+  `detector_context.multimodz` still reported; `specialist_alarms.
+  multimodz` is always false and never makes `verdict` attack.
+- **Suricata (items 3-4).** Every eve alert the teacher tails is offered
+  to the channel. It passes when severity <= 2, sid not in {2027757
+  (.to TLD), 2034636 (SimpleHTTP banner)}, signature not `ET INFO` /
+  `ET POLICY` / `SURICATA …`, category not *Potential Corporate Privacy
+  Violation* (`nids/rules.py` constants). The dnscat2 local rules
+  (SIDs 9000001-9000003, `deploy/suricata/local-nids.rules`) are
+  installed into Suricata by `deploy/suricata/install-rules.sh` (root,
+  once), with `deploy/suricata/disable.conf` removing the INFO/POLICY
+  groups at the source.
+- **Zeek (item 5).** `--zeek-notice PATH` tails a Zeek JSON notice.log
+  (`service/zeek-notice.service`: dumpcap | zeek with
+  `deploy/zeek/nids-notice.zeek`, notice.log only, flushed per notice,
+  separate from the zeek-recorder). Notes passed: `Scan::Address_Scan`,
+  `Scan::Port_Scan`, `SSH::Password_Guessing`, `FTP::Bruteforcing`.
+  Outbound web (80/443/8080/8443 from a local scanner to external hosts)
+  is not an address scan.
+- **Stale alerts.** Live runs drop alerts older than run start − 300 s
+  (the eve.json backlog never re-opens incidents); replay accepts all.
+- **Evidence.** `rule_alerts.jsonl` — one line per ACCEPTED alert
+  (`type: rule_alert`, `reason` `suricata:<sid>` | `zeek:<note>`,
+  `attrs`, `rule {engine,id,msg,severity,category}`). Rejections are
+  counted only. Report block `rules`: per engine `seen` / `accepted` /
+  `rejected{…}`, `d28_role`, `zeek_notice`, `zeek_tail_errors`, `policy`.
+- **Incidents.** Accepted alerts enter the §5 aggregator as attack
+  records (group key src, dst — `*` for an address scan —, reason,
+  protocol; `score` is null). Rule incidents gain `rule` (last seen rule
+  identity) and `d28_advisory {role, priority, max_fused, n_scored,
+  lookup}`: the max fused of D28 decisions (fused >= tau_norm) for the
+  same pair (or scanner host) within ±120 s of the incident; priority
+  `high` (>= tau_deployed) | `medium` (>= tau_norm) | `none`.
+- **`--d28-role advisory` (item 2).** D28 attack decisions are still
+  scored, explained and written to `decisions.jsonl` (verdicts
+  unchanged) but are never submitted to the aggregator: no incident is
+  opened by D28 alone. `alerting` (default) keeps D28 incidents and adds
+  rule incidents beside them. advisory without `--rules`, or
+  `--zeek-notice` without `--rules`, refuses to start (exit 2).
+- **Known limit.** In replay with `--d28-role alerting`, rule alerts are
+  submitted after the decisions (the eve tail), behind the aggregator's
+  event-time watermark, so a rule group may split into several
+  incidents. advisory replays and live runs are not affected.
+
 ## 10. Application log (V1.11)
 
 Every `nids` subcommand emits leveled, module-named application logging

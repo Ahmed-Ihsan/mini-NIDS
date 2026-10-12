@@ -1,0 +1,19 @@
+[Unit]
+Description=V1.9 NIDS - live Zeek notice channel (scan / brute-force rules, user service)
+# Change list item 5: Zeek misc/scan + ssh/ftp detect-bruteforcing on
+# the NIDS capture interface, notice.log only. Separate capture from
+# the zeek-recorder (nothing is written to its tree). Bound to the
+# NIDS: it starts with nids.service and stops/restarts with it (an
+# interface move restarts both on the new interface).
+After=nids.service
+BindsTo=nids.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/ahmed/Documents/myProject/product/v1.9
+ExecStart=/home/ahmed/Documents/myProject/product/v1.9/service/zeek-notice.sh
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=nids.service

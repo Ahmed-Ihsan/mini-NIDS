@@ -237,20 +237,32 @@ Provenance
 #               route or run file is affected (contract §10; spec
 #               docs/superpowers/specs/2026-10-11-application-
 #               logging-design.md).
+#           (24) rule channel (2026-10-13, product change list items
+#               2-5): replay/live gain --rules (Suricata eve alerts
+#               that pass the product policy + optional Zeek notices
+#               become incidents; nids.rules), --zeek-notice PATH (a
+#               Zeek JSON notice.log to tail; requires --rules) and
+#               --d28-role {alerting,advisory} (advisory requires
+#               --rules: D28 still scores and writes decisions but
+#               never opens an incident; it ranks rule incidents).
+#               Refusals exit 2 before the scorer load. Without
+#               --rules every output is byte-identical.
 
 Usage:
   python3 -m nids.cli replay PCAP [PCAP...] [--eve PATH] [--out DIR]
                         [--known-resolvers IP[,IP...]] [--triage FILE]
                         [--syslog PATH] [--gate-mm-floor X]
                         [--gate-mcast] [--gate-mode {shadow,enforce}]
-                        [--explain]
+                        [--explain] [--rules [--zeek-notice PATH]
+                        [--d28-role {alerting,advisory}]]
   python3 -m nids.cli live -i IFACE|auto [--pcap-stream FIFO]
                         [--eve PATH] [--out DIR] [--record-features]
                         [--checkpoint-s S] [--iface-follow-s S]
                         [--known-resolvers IP[,IP...]] [--triage FILE]
                         [--syslog PATH] [--gate-mm-floor X]
                         [--gate-mcast] [--gate-mode {shadow,enforce}]
-                        [--explain]
+                        [--explain] [--rules [--zeek-notice PATH]
+                        [--d28-role {alerting,advisory}]]
   python3 -m nids.cli status  [--out DIR]
   python3 -m nids.cli doctor  [--out DIR] [--eve PATH]
   python3 -m nids.cli verify
@@ -495,6 +507,47 @@ def _attach_run_dir(run_dir, mode):
         "run.attached", run_dir=str(run_dir)))
 
 
+def _rules_opts_or_exit(args):
+    """Delta 24: validate the rule-channel flags BEFORE the scorer load.
+    Returns None (channel disabled), 2 (refused; message on stderr) or
+    the options dict for _rule_channel()."""
+    from .rules import D28_ROLES
+    enabled = bool(getattr(args, "rules", False))
+    role = getattr(args, "d28_role", None) or "alerting"
+    notice = getattr(args, "zeek_notice", None)
+    if role not in D28_ROLES:
+        print("nids: invalid --d28-role: %r (alerting|advisory)" % role,
+              file=sys.stderr)
+        return 2
+    if not enabled:
+        if role != "alerting":
+            print("nids: invalid --d28-role advisory: requires --rules "
+                  "(nothing else would open an incident)",
+                  file=sys.stderr)
+            return 2
+        if notice:
+            print("nids: invalid --zeek-notice: requires --rules",
+                  file=sys.stderr)
+            return 2
+        return None
+    return {"d28_role": role, "zeek_notice": notice}
+
+
+def _rule_channel(opts, scorer, live):
+    """Build the RuleChannel once the scorer (its taus) is loaded. Live
+    channels drop alerts that predate the run (the eve.json backlog);
+    replay accepts every alert and reads notice.log from its start."""
+    if opts is None:
+        return None
+    from .rules import RuleChannel, live_min_ts
+    return RuleChannel(zeek_notice=opts["zeek_notice"],
+                       d28_role=opts["d28_role"],
+                       min_ts=live_min_ts() if live else None,
+                       tau_att=scorer.tau["att"],
+                       tau_norm=scorer.tau["norm"],
+                       notice_from_start=not live)
+
+
 def cmd_replay(args):
     # B3/B4/B6 + D37/D38 (deltas 12/13/16/17): validation FIRST — an
     # invalid list, triage file, syslog socket or gate config must
@@ -512,14 +565,19 @@ def cmd_replay(args):
     gate = _gate_or_exit(args)
     if gate == 2:
         return 2
+    rules_opts = _rules_opts_or_exit(args)
+    if rules_opts == 2:
+        return 2
     from .alerts import LiveTeacher
     from .runtime import allocate_run_dir, run_replay
     teacher = LiveTeacher(args.eve) if args.eve else None
     out_dir = args.out or str(allocate_run_dir(DEFAULT_OUT, "replay"))
     _attach_run_dir(out_dir, "replay")
-    run_replay(args.pcaps, out_dir, _scorer(), teacher=teacher,
+    scorer = _scorer()
+    run_replay(args.pcaps, out_dir, scorer, teacher=teacher,
                known_resolvers=resolvers, triage=triage, syslog=syslog,
                gate=gate,
+               rules=_rule_channel(rules_opts, scorer, live=False),
                # getattr: argparse store_true defaults to False; the
                # fallback keeps Namespace callers predating --explain
                # working (same law as --iface-follow-s)
@@ -542,6 +600,9 @@ def cmd_live(args):
         return 2
     gate = _gate_or_exit(args)
     if gate == 2:
+        return 2
+    rules_opts = _rules_opts_or_exit(args)
+    if rules_opts == 2:
         return 2
     # V1.10 (delta 18): --iface-follow-s is an -i auto-only flag —
     # refused (exit 2, BEFORE the scorer load) otherwise; default 30 s
@@ -619,6 +680,8 @@ def cmd_live(args):
                            known_resolvers=resolvers, triage=triage,
                            syslog=syslog, gate=gate,
                            explain=getattr(args, "explain", False),
+                           rules=_rule_channel(rules_opts, scorer,
+                                               live=True),
                            iface_meta={"iface": iface,
                                        "mode": "auto" if iface_auto
                                        else "explicit",
@@ -1767,6 +1830,19 @@ def main(argv=None):
                     help="XAI (spec 2026-10-07): add an exact live "
                          "explanation block to attack decisions and "
                          "incidents (off = byte-identical outputs)")
+    rp.add_argument("--rules", action="store_true",
+                    help="delta 24: Suricata alerts (eve, product "
+                         "policy: severity <= 2, no INFO/POLICY) and "
+                         "--zeek-notice notices become incidents "
+                         "(nids.rules); off = byte-identical outputs")
+    rp.add_argument("--zeek-notice", default=None, metavar="PATH",
+                    help="delta 24: Zeek JSON notice.log to tail "
+                         "(scan / brute-force notes); requires --rules")
+    rp.add_argument("--d28-role", default="alerting",
+                    choices=("alerting", "advisory"),
+                    help="delta 24: alerting (default) = D28 attack "
+                         "decisions open incidents; advisory (requires "
+                         "--rules) = D28 only ranks rule incidents")
 
     lv = sub.add_parser("live", parents=[_log_parent()],
                         help="live mode on an interface")
@@ -1835,6 +1911,19 @@ def main(argv=None):
                     help="XAI (spec 2026-10-07): add an exact live "
                          "explanation block to attack decisions and "
                          "incidents (off = byte-identical outputs)")
+    lv.add_argument("--rules", action="store_true",
+                    help="delta 24: Suricata alerts (eve, product "
+                         "policy: severity <= 2, no INFO/POLICY) and "
+                         "--zeek-notice notices become incidents "
+                         "(nids.rules); off = byte-identical outputs")
+    lv.add_argument("--zeek-notice", default=None, metavar="PATH",
+                    help="delta 24: Zeek JSON notice.log to tail "
+                         "(scan / brute-force notes); requires --rules")
+    lv.add_argument("--d28-role", default="alerting",
+                    choices=("alerting", "advisory"),
+                    help="delta 24: alerting (default) = D28 attack "
+                         "decisions open incidents; advisory (requires "
+                         "--rules) = D28 only ranks rule incidents")
 
     st = sub.add_parser("status", parents=[_log_parent()],
                         help="last run summary")

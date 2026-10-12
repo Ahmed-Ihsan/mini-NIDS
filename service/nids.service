@@ -28,10 +28,18 @@ Type=simple
 # V1.11: --log-level is EXPLICIT. DEBUG (owner decision 2026-10-12):
 # 10 s pipeline stats, gate matches, incident/model/GC events in
 # journald + <run_dir>/app.jsonl; INFO is the quieter alternative.
+# Rules first (product change list items 2-5, 2026-10-13): --rules
+# turns Suricata alerts (product policy: severity <= 2, no INFO/POLICY,
+# .to TLD off; dnscat2 local SIDs via deploy/suricata/install-rules.sh)
+# and the live Zeek notice channel (zeek-notice.service -> out/zeek_live/
+# current/notice.log) into incidents. --d28-role advisory: D28 still
+# scores and writes decisions.jsonl, but never opens an incident; it
+# ranks rule incidents (d28_advisory.priority). The multimodz specialist
+# is disabled in the promoted artifact (item 1).
 WorkingDirectory=/home/ahmed/Documents/myProject/product/v1.9
 Environment="PYTHONPATH=/home/ahmed/Documents/myProject/product/v1.9"
 ExecStartPre=/home/ahmed/anaconda3/bin/python3 -m nids.cli verify
-ExecStart=/home/ahmed/anaconda3/bin/python3 -m nids.cli live --log-level DEBUG -i auto --eve /var/log/suricata/eve.json --record-features --gate-mm-floor 0.90 --gate-mcast --gate-mode shadow --explain --out "/home/ahmed/Documents/myProject/product/v1.9/out/live_runs/service"
+ExecStart=/home/ahmed/anaconda3/bin/python3 -m nids.cli live --log-level DEBUG -i auto --eve /var/log/suricata/eve.json --record-features --gate-mm-floor 0.90 --gate-mcast --gate-mode shadow --explain --rules --zeek-notice "/home/ahmed/Documents/myProject/product/v1.9/out/zeek_live/current/notice.log" --d28-role advisory --out "/home/ahmed/Documents/myProject/product/v1.9/out/live_runs/service"
 Restart=on-failure
 RestartSec=5
 

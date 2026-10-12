@@ -23,6 +23,11 @@ Provenance
 #               teacher.eve_rotated at DEBUG; the degraded warning itself
 #               is logged by the runtime (teacher.degraded). Correlation,
 #               tail position logic and degraded mode are unchanged.
+#            (6) rule channel (2026-10-13, change list items 2-4): an
+#               optional on_alert callback receives every parsed alert
+#               dict as it is tailed (nids.rules.RuleChannel filters it
+#               into incidents). None (default) changes nothing; a
+#               failing callback is logged and never stops the tail.
 """
 import json
 import logging
@@ -130,6 +135,8 @@ class LiveTeacher:
         self.degraded = False
         self.warning = None
         self.alerts = []
+        self.on_alert = None        # rule channel hook (delta 6)
+        self._pos = 0
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
         try:
@@ -206,12 +213,23 @@ class LiveTeacher:
                 continue                # one bad record never kills
             if a:                       # the metadata tail
                 self.alerts.append(a)
+                if self.on_alert is not None:
+                    try:
+                        self.on_alert(a)
+                    except Exception:
+                        log.warning("on_alert failed", exc_info=True,
+                                    extra=logsetup.ev(
+                                        "teacher.on_alert_failed"))
         return pos + cut + 1
 
     def _run(self):
-        pos = 0
         while not self._stop.wait(1.0):
-            pos = self._poll_once(pos)
+            self._pos = self._poll_once(self._pos)
+
+    def drain(self):
+        """One last poll after stop() (delta 6): a replay can end before
+        the tail's first 1 s tick. Call only once the thread is joined."""
+        self._pos = self._poll_once(self._pos)
 
     def correlate(self, flows):
         if self.degraded:

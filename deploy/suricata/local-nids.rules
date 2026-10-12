@@ -1,0 +1,13 @@
+# local-nids.rules — product local Suricata rules (change list item 4).
+# Source and live validation: docs/dnscat2-detection-rules.md (2026-09-27:
+# these were the only rules that detected dnscat2; ET Open fired 0).
+# SIDs 9000001-9000003 are reserved locally. Scope: $HOME_NET -> $EXTERNAL_NET:53.
+
+# T1071.004 / T1048.003 — generic encoded-label DNS tunnel (dnscat2-style)
+alert dns $HOME_NET any -> $EXTERNAL_NET 53 (msg:"LOCAL DNS tunnel - long encoded subdomain label (dnscat2-style)"; dns.query; pcre:"/^[a-z0-9]{40,}\./i"; classtype:trojan-activity; sid:9000001; rev:1;)
+
+# DNS tunnel chunking shape: 3+ deep labels, each 15+ chars
+alert dns $HOME_NET any -> $EXTERNAL_NET 53 (msg:"LOCAL DNS tunnel - deep subdomain chain (3+ labels, 15+ chars)"; dns.query; pcre:"/^([a-z0-9]{15,}\.){3,}[a-z]/i"; classtype:trojan-activity; sid:9000002; rev:1;)
+
+# Known-bad tunnel domain IOC (lab)
+alert dns $HOME_NET any -> $EXTERNAL_NET 53 (msg:"LOCAL DNS tunnel domain skynet.test (lab IOC)"; dns.query; content:"skynet.test"; nocase; endswith; classtype:trojan-activity; sid:9000003; rev:1;)

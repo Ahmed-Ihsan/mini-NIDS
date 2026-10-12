@@ -222,6 +222,16 @@ Provenance
 #                flow.decision trace (nids.flow.trace) is guarded by a
 #                boolean cached once in Pipeline.__init__ (spec §8
 #                hot-path rule).
+#           (24) rule channel (2026-10-13, product change list items
+#                2-5): an optional nids.rules.RuleChannel (rules=None
+#                keeps every output byte-identical). Suricata alerts
+#                (LiveTeacher on_alert hook) and Zeek notices that pass
+#                the product policy are written to rule_alerts.jsonl and
+#                submitted to the aggregator as attack records; rule
+#                incidents gain `rule` and `d28_advisory` blocks; the
+#                report gains a `rules` block. d28_role "advisory": D28
+#                attack decisions are still scored and written but never
+#                submitted to the aggregator (no D28-only incident).
 """
 import array
 import json
@@ -531,7 +541,8 @@ class Pipeline:
 
     def __init__(self, mode, scorer, out_dir, teacher=None,
                  record_features=False, known_resolvers=None,
-                 triage=None, syslog=None, gate=None, explain=False):
+                 triage=None, syslog=None, gate=None, explain=False,
+                 rules=None):
         self.mode = mode
         self.scorer = scorer
         self.teacher = teacher if teacher is not None else _DegradedTeacher()
@@ -617,15 +628,38 @@ class Pipeline:
             self.out_dir / "correlation.jsonl",
             runtime_version=RUNTIME_VERSION,
             known_resolvers=known_resolvers)   # B3 (delta 15): None/disabled
+        # Rule channel (delta 24): injected nids.rules.RuleChannel or
+        # None. None = disabled: no rule_alerts.jsonl, no `rules` report
+        # key, D28 attack decisions feed the aggregator as before
+        # (byte-identical outputs). With a channel, Suricata (eve tail
+        # hook) and Zeek (notice tail) alerts that pass the product
+        # policy become incidents; d28_role "advisory" stops D28 attack
+        # decisions from reaching the aggregator — they are still
+        # written to decisions.jsonl and rank rule incidents through
+        # the incident's d28_advisory block.
+        self.rules = rules
+        self._d28_alerting = rules is None or rules.d28_role == "alerting"
         self.aggregator = AlertAggregator(
             self.out_dir / "incidents.jsonl",
             runtime_version=RUNTIME_VERSION,
-            enrich=self.correlation.enrich_incident,
+            enrich=(self._enrich_incident if rules is not None
+                    else self.correlation.enrich_incident),
             # B6 (delta 17): forward every closed incident to the
             # sink — submit() is non-blocking/never-raises, so the
             # aggregator's lock is never held hostage
             on_close=(self.syslog.submit
                       if self.syslog is not None else None))
+        if rules is not None:
+            rules.bind(self.aggregator.submit, self.out_dir)
+            if hasattr(self.teacher, "on_alert"):
+                self.teacher.on_alert = rules.on_suricata_alert
+
+    def _enrich_incident(self, incident):
+        """Correlation enrichment + the rule channel's rule/d28_advisory
+        blocks (rule incidents only)."""
+        extra = dict(self.correlation.enrich_incident(incident) or {})
+        extra.update(self.rules.enrich(incident))
+        return extra
 
     def sink(self, event: dict):
         jappend(self.events_path, event)
@@ -748,9 +782,14 @@ class Pipeline:
         if self.gate is not None and rec["verdict"] == "attack":
             gated = self._gate_after_detection(
                 rec, known_bad=known_bad) is not None
+        # Rule channel (delta 24): every decision near the attack range
+        # feeds the D28 advisory index (bounded) — ranking only.
+        if self.rules is not None:
+            self.rules.observe_decision(rec)
         # Post-detection layer (delta 7): consumes the emitted decision;
         # the raw log above is already on disk and is never altered.
-        if rec["verdict"] == "attack" and not (
+        # d28_role "advisory" (delta 24): D28 never opens an incident.
+        if rec["verdict"] == "attack" and self._d28_alerting and not (
                 gated and self.gate.mode == "enforce"):
             self.aggregator.submit(rec)
         # Post-detection correlation channel (Step 3, delta 8): consumes
@@ -1090,6 +1129,13 @@ class Pipeline:
         # first lets drain-emitted sweep events back-join the end_of_run
         # incidents; the reverse order orphaned them (measured: 3B
         # horizontal event referenced by 0 incidents, 3C joined 62/62).
+        # Rule channel (delta 24): the teacher is already stopped —
+        # consume the eve lines its last poll missed and the final Zeek
+        # notices BEFORE the aggregator closes its incidents.
+        if self.rules is not None:
+            if hasattr(self.teacher, "drain"):
+                self.teacher.drain()
+            self.rules.stop()
         correlation = self.correlation.stop_flush()
         agg = self.aggregator.stop_flush()
         # B6 (delta 17): every close of the run (including the
@@ -1167,6 +1213,10 @@ class Pipeline:
         # when the explainer is enabled. p50/p95 over the copied
         # latency array (None when no attack was explained); explained
         # counts successes, errors the error blocks (spec §5.4/§5.5).
+        # Rule channel (delta 24): same law — the `rules` block exists
+        # ONLY when the channel is enabled.
+        if self.rules is not None:
+            report["rules"] = self.rules.summary()
         if self.explainer is not None:
             lat = np.array(self._explain_latencies, dtype=np.float64)
             report["explain"] = {
@@ -1254,7 +1304,8 @@ class StatsThread(threading.Thread):
 
 
 def run_replay(pcaps, out_dir, scorer, teacher=None, known_resolvers=None,
-               triage=None, syslog=None, gate=None, explain=False):
+               triage=None, syslog=None, gate=None, explain=False,
+               rules=None):
     """Replay assembly (v13 run_replay; scorer/teacher injected). B3
     (delta 15): known_resolvers feeds the correlation channel's DNS
     detector (None = disabled). B4 (delta 16): triage (a TriageRules
@@ -1271,13 +1322,15 @@ def run_replay(pcaps, out_dir, scorer, teacher=None, known_resolvers=None,
     from .capture import run_replay_pcaps
     p = Pipeline("replay", scorer, out_dir, teacher=teacher,
                  known_resolvers=known_resolvers, triage=triage,
-                 syslog=syslog, gate=gate, explain=explain)
+                 syslog=syslog, gate=gate, explain=explain, rules=rules)
     if p.teacher.degraded:
         p.sink({"type": "teacher_warning", "warning": p.teacher.warning})
     p.worker = AuditWorker(p.sink, p.out_dir)
     p.worker.attach_drift(scorer.ref_fused, p.fused_sample)
     p.worker.start()
     p.teacher.start()
+    if rules is not None:
+        rules.start()
     started = time.time()
     log.info("run started", extra=logsetup.ev(
         "run.started", mode="replay", out_dir=str(p.out_dir)))
@@ -1312,7 +1365,7 @@ def run_live_mode(iface, pcap_stream, out_dir, scorer, eve_path,
                   capture_file=None, capture_err_log=None,
                   stop_event=None, checkpoint_s=60, known_resolvers=None,
                   triage=None, syslog=None, gate=None, iface_meta=None,
-                  explain=False):
+                  explain=False, rules=None):
     """Live assembly (v13 run_live_mode; scorer/paths injected). F3:
     capture_file selects the no-drop file-tail producer instead of the
     dumpcap stdout pipe. stop_event (SIGTERM-race fix): when the caller
@@ -1345,13 +1398,15 @@ def run_live_mode(iface, pcap_stream, out_dir, scorer, eve_path,
     p = Pipeline("live", scorer, out_dir, teacher=teacher,
                  record_features=record_features,
                  known_resolvers=known_resolvers, triage=triage,
-                 syslog=syslog, gate=gate, explain=explain)
+                 syslog=syslog, gate=gate, explain=explain, rules=rules)
     if p.teacher.degraded:
         p.sink({"type": "teacher_warning", "warning": p.teacher.warning})
         print(f"WARNING: {p.teacher.warning}")
         log.warning("degraded teacher: %s", p.teacher.warning,
                     extra=logsetup.ev("teacher.degraded"))
     p.teacher.start()
+    if rules is not None:
+        rules.start()
     p.worker = AuditWorker(p.sink, p.out_dir)
     p.worker.attach_drift(scorer.ref_fused, p.fused_sample)
     p.worker.start()

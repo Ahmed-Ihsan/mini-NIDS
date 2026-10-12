@@ -56,6 +56,36 @@ like `--user suricata` are kept), writes the file atomically (one-time
 `.orig` backup) and restarts `suricata`. Idempotent: unchanged or
 unresolvable → no-op. Verify with `journalctl -t suricata-iface`.
 
+## Rules first: Suricata policy + live Zeek notices (2026-10-13)
+
+The unit runs `--rules --d28-role advisory` (CONTRACTS §8.5): incidents
+come from Suricata and Zeek; D28 only ranks them.
+
+1. **Suricata rules (root, once):**
+
+   ```bash
+   sudo sh deploy/suricata/install-rules.sh
+   ```
+
+   Installs the dnscat2 rules (SIDs 9000001-9000003) and a
+   `disable.conf` (INFO/POLICY groups, .to TLD, SimpleHTTP), rebuilds
+   `suricata.rules` from the cached ET Open (`--offline`) and reloads
+   Suricata. The product filters the same policy on its side, so it is
+   correct before this step; only the dnscat2 rules need it.
+
+2. **Zeek notice channel (user service, no root):**
+
+   ```bash
+   cp service/zeek-notice.service ~/.config/systemd/user/
+   systemctl --user daemon-reload
+   systemctl --user enable zeek-notice.service   # WantedBy=nids.service
+   ```
+
+   `dumpcap | zeek -r -` on the NIDS interface; writes only
+   `out/zeek_live/run-<UTC>/notice.log` (+ `current` symlink). It is a
+   separate capture: the zeek-recorder tree is never touched. Bound to
+   `nids.service` (starts, stops and moves interface with it).
+
 ## Install
 
 ```bash
