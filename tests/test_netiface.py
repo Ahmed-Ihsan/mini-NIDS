@@ -721,7 +721,10 @@ class DispatcherScript(unittest.TestCase):
         bin_dir = td / "bin"
         bin_dir.mkdir()
         (bin_dir / "ip").write_text(
-            "#!/bin/sh\nprintf '%s' \"$STUB_IP_ROUTES\"\n")
+            "#!/bin/sh\ncase \"$*\" in\n"
+            "  *route*) printf '%s' \"$STUB_IP_ROUTES\" ;;\n"
+            "  *addr*) printf '%s' \"${STUB_IP_ADDRS:-}\" ;;\n"
+            "esac\n")
         (bin_dir / "systemctl").write_text(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> "
             "\"$STUB_SYSTEMCTL_LOG\"\n")
@@ -733,8 +736,9 @@ class DispatcherScript(unittest.TestCase):
         return td, bin_dir, syscfg
 
     def _run(self, td, bin_dir, syscfg, routes, action="up",
-             dry_run=False):
+             dry_run=False, addrs=""):
         env = os.environ.copy()
+        env["STUB_IP_ADDRS"] = addrs
         env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
         env["SURICATA_SYSCONFIG"] = str(syscfg)
         env["STUB_IP_ROUTES"] = routes
@@ -887,6 +891,78 @@ class DispatcherScript(unittest.TestCase):
                       action="hostname")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(syscfg.read_text(), self.SYSCONFIG_ORIG)
+
+    # ---- HOME_NET follower (2026-10-15, opt-in NIDS_HOME_NET=self)
+
+    HN = "--set vars.address-groups.HOME_NET="
+    ADDR_91 = ("4: enp0s20f0u4u4    inet 10.118.1.91/24 brd 10.118.1.255"
+               " scope global dynamic noprefixroute enp0s20f0u4u4\n")
+
+    def _homenet_sandbox(self, options):
+        td, bin_dir, syscfg = self._sandbox()
+        syscfg.write_text('NIDS_HOME_NET=self\nOPTIONS="%s"\n' % options)
+        return td, bin_dir, syscfg
+
+    def test_homenet_off_without_the_opt_in_line(self):
+        td, bin_dir, syscfg = self._sandbox()
+        r = self._run(td, bin_dir, syscfg, self.ROUTES_USB,
+                      addrs=self.ADDR_91)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("HOME_NET", syscfg.read_text())
+
+    def test_homenet_added_with_the_iface_move(self):
+        td, bin_dir, syscfg = self._homenet_sandbox(
+            "-i wlp0s20f3 --user suricata")
+        r = self._run(td, bin_dir, syscfg, self.ROUTES_USB,
+                      addrs=self.ADDR_91)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(
+            syscfg.read_text(),
+            'NIDS_HOME_NET=self\nOPTIONS="-i enp0s20f0u4u4 --user suricata '
+            + self.HN + '[10.118.1.91]"\n')
+        self.assertEqual((td / "systemctl.log").read_text()
+                         .count("restart suricata"), 1)
+
+    def test_homenet_address_change_on_same_iface_restarts(self):
+        td, bin_dir, syscfg = self._homenet_sandbox(
+            "-i enp0s20f0u4u4 " + self.HN + "[10.118.1.50] --user suricata")
+        r = self._run(td, bin_dir, syscfg, self.ROUTES_USB,
+                      action="dhcp4-change", addrs=self.ADDR_91)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(
+            syscfg.read_text(),
+            'NIDS_HOME_NET=self\nOPTIONS="-i enp0s20f0u4u4 '
+            + self.HN + '[10.118.1.91] --user suricata"\n')
+        self.assertIn("restart suricata",
+                      (td / "systemctl.log").read_text())
+
+    def test_homenet_unchanged_is_a_noop(self):
+        opts = "-i enp0s20f0u4u4 --user suricata " + self.HN + "[10.118.1.91]"
+        td, bin_dir, syscfg = self._homenet_sandbox(opts)
+        before = syscfg.read_text()
+        r = self._run(td, bin_dir, syscfg, self.ROUTES_USB,
+                      addrs=self.ADDR_91)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(syscfg.read_text(), before)
+        self.assertFalse((td / "systemctl.log").exists())
+
+    def test_homenet_kept_when_the_iface_has_no_ipv4(self):
+        opts = "-i enp0s20f0u4u4 " + self.HN + "[10.118.1.91]"
+        td, bin_dir, syscfg = self._homenet_sandbox(opts)
+        before = syscfg.read_text()
+        r = self._run(td, bin_dir, syscfg, self.ROUTES_USB, addrs="")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(syscfg.read_text(), before)
+        self.assertFalse((td / "systemctl.log").exists())
+
+    def test_homenet_lists_every_ipv4_of_the_iface(self):
+        td, bin_dir, syscfg = self._homenet_sandbox("-i enp0s20f0u4u4")
+        two = self.ADDR_91 + ("4: enp0s20f0u4u4    inet 10.118.1.92/24"
+                              " scope global secondary enp0s20f0u4u4\n")
+        r = self._run(td, bin_dir, syscfg, self.ROUTES_USB, addrs=two)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(self.HN + "[10.118.1.91,10.118.1.92]",
+                      syscfg.read_text())
 
     def test_script_is_executable_and_sets_strict_mode(self):
         st = DISPATCHER.stat()

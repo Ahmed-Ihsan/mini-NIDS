@@ -56,6 +56,26 @@ like `--user suricata` are kept), writes the file atomically (one-time
 `.orig` backup) and restarts `suricata`. Idempotent: unchanged or
 unresolvable → no-op. Verify with `journalctl -t suricata-iface`.
 
+**HOME_NET follower (opt-in, 2026-10-15).** Suricata's default
+`HOME_NET` covers every private range, so a LAN attacker is "home" and
+the ET rules that watch `EXTERNAL_NET -> HOME_NET` stay silent (lab:
+2/7 attacks detected; with `HOME_NET` = the laptop only, 6/7 and still
+0 false alarms on 19 h of work traffic — v53/v54). Opt in once:
+
+```bash
+echo 'NIDS_HOME_NET=self' | sudo tee -a /etc/sysconfig/suricata
+sudo install -m 0755 -o root -g root service/suricata-iface-dispatcher.sh /etc/NetworkManager/dispatcher.d/90-suricata-iface
+sudo /etc/NetworkManager/dispatcher.d/90-suricata-iface "" up
+```
+
+The hook then keeps one token
+`--set vars.address-groups.HOME_NET=[<ipv4 of the capture iface>]` in
+`$OPTIONS` (`suricata.yaml` is not edited) and rewrites it + restarts
+Suricata when the interface or its address changes (`dhcp4-change`
+included). An interface without IPv4 leaves the token as it is. Undo:
+delete the `NIDS_HOME_NET=self` line and the `--set ...HOME_NET=...`
+token, then restart `suricata`.
+
 ## Rules first: Suricata policy + live Zeek notices (2026-10-13)
 
 The unit runs `--rules --d28-role advisory` (CONTRACTS §8.5): incidents

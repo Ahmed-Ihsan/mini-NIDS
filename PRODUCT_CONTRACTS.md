@@ -805,6 +805,15 @@ idle link (the service ran on `wlp0s20f3` while the traffic moved to
   are kept), writes atomically (tmp + mv, one-time `.orig` backup)
   and restarts `suricata`. Idempotent: unchanged or unresolvable →
   no-op; logs via `logger -t suricata-iface`.
+  **HOME_NET follower (opt-in, 2026-10-15):** when the sysconfig file
+  carries a line `NIDS_HOME_NET=self` (read as text, never sourced),
+  the hook also keeps exactly one `--set
+  vars.address-groups.HOME_NET=[a,b,...]` token in `$OPTIONS` equal to
+  the IPv4 addresses of the selected interface (`ip -4 -o addr show dev
+  IFACE`, in that order), replacing its value or appending the pair when
+  absent; a difference in the interface OR in that value rewrites +
+  restarts (once); an interface without IPv4 leaves the token
+  untouched. Without the line the behaviour above is byte-identical.
 - **Pre-flight:** `python3 -m nids.cli iface` prints the resolved
   interface (exit 1 with a message when none resolves).
 

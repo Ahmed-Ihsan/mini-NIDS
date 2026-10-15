@@ -18,6 +18,17 @@ set -euf   # -f: word-split lists (EXCLUDES, OPTIONS) must never glob
 # writes the file atomically (tmp + mv, one-time .orig backup) and
 # restarts suricata. Idempotent: unchanged or unresolvable -> no-op.
 #
+# HOME_NET follower (2026-10-15, opt-in): a line NIDS_HOME_NET=self in
+# the sysconfig file makes the hook also keep ONE token
+# `--set vars.address-groups.HOME_NET=[<ipv4>,...]` in $OPTIONS equal to
+# the IPv4 addresses of that interface (suricata.yaml is never edited),
+# so every other LAN host is $EXTERNAL_NET and the ET rules that watch
+# EXTERNAL -> HOME see a LAN attacker (lab: 2/7 -> 6/7 attacks, 0 extra
+# false alarms on 19 h of work traffic; v53/v54). An address change on
+# the same interface (dhcp4-change) also rewrites + restarts; an
+# interface without IPv4 leaves the token as it is. Without the line
+# the hook behaves exactly as before.
+#
 # Env overrides (tests): SURICATA_SYSCONFIG (sysconfig path),
 # SURICATA_IFACE_DRY_RUN=1 (print the restart instead of running it).
 # ip, systemctl and logger are used from PATH.
@@ -26,6 +37,7 @@ SYSCONFIG=${SURICATA_SYSCONFIG:-/etc/sysconfig/suricata}
 DRY_RUN=${SURICATA_IFACE_DRY_RUN:-0}
 TAG=suricata-iface
 EXCLUDES="lo docker* br-* virbr* veth* vnet* tun* tap* wg* tailscale* zt*"
+HN_KEY=vars.address-groups.HOME_NET
 
 LC_ALL=C
 export LC_ALL
@@ -93,12 +105,27 @@ options_value() {
     printf '%s\n' "$_v"
 }
 
-# replace_iface_line LINE NEW_IFACE: print the OPTIONS= assignment with
-# ONLY the token after -i replaced (quoting style preserved; all other
-# tokens and their order untouched).
+# homenet_of IFACE: print "[a,b,...]" — the IPv4 addresses of IFACE in
+# `ip` order — or nothing when it has none.
+homenet_of() {
+    _addrs=$(ip -4 -o addr show dev "$1" 2>/dev/null \
+        | awk '{ for (i = 1; i < NF; i++) if ($i == "inet") {
+                     split($(i + 1), a, "/"); print a[1] } }' \
+        | paste -s -d , -)
+    if [ -n "$_addrs" ]; then
+        printf '[%s]\n' "$_addrs"
+    fi
+}
+
+# replace_iface_line LINE NEW_IFACE [HOME_NET]: print the OPTIONS=
+# assignment with ONLY the token after -i replaced (quoting style
+# preserved; all other tokens and their order untouched). A non-empty
+# HOME_NET also replaces the value of the `--set
+# vars.address-groups.HOME_NET=` token, appending that pair when absent.
 replace_iface_line() {
     _line=$1
     _nif=$2
+    _hn=${3:-}
     _key=${_line%%=*}
     _val=${_line#*=}
     _open=
@@ -119,15 +146,23 @@ replace_iface_line() {
     esac
     _new=
     _prev=
+    _hn_done=0
     # shellcheck disable=SC2086  # intentional word split
     for _word in $_val; do
         if [ "$_prev" = "-i" ]; then
             _new="$_new $_nif"
+        elif [ -n "$_hn" ] && [ "$_prev" = "--set" ] \
+                && [ "${_word%%=*}" = "$HN_KEY" ]; then
+            _new="$_new $HN_KEY=$_hn"
+            _hn_done=1
         else
             _new="$_new $_word"
         fi
         _prev=$_word
     done
+    if [ -n "$_hn" ] && [ "$_hn_done" -eq 0 ]; then
+        _new="$_new --set $HN_KEY=$_hn"
+    fi
     _new=${_new# }
     printf '%s=%s%s%s\n' "$_key" "$_open" "$_new" "$_close"
 }
@@ -154,19 +189,23 @@ fi
 # an unset variable or a command substitution aborted the hook silently
 # (2026-10-07 review fix). Same quote-stripping as replace_iface_line.
 OPTIONS=
+HN_MODE=
 while IFS= read -r line || [ -n "$line" ]; do
     case $line in
         OPTIONS=*) OPTIONS=$(options_value "$line") ;;
+        NIDS_HOME_NET=*) HN_MODE=$(options_value "$line") ;;
     esac
 done < "$SYSCONFIG"
 
 current=
+current_hn=
 prev=
 # shellcheck disable=SC2086  # intentional word split
 for word in $OPTIONS; do
-    if [ "$prev" = "-i" ]; then
+    if [ "$prev" = "-i" ] && [ -z "$current" ]; then
         current=$word
-        break
+    elif [ "$prev" = "--set" ] && [ "${word%%=*}" = "$HN_KEY" ]; then
+        current_hn=${word#*=}
     fi
     prev=$word
 done
@@ -176,8 +215,17 @@ if [ -z "$current" ]; then
     exit 0
 fi
 
-if [ "$current" = "$iface" ]; then
-    exit 0    # already on the default-route interface: idempotent no-op
+want_hn=
+if [ "$HN_MODE" = "self" ]; then
+    want_hn=$(homenet_of "$iface")
+    if [ -z "$want_hn" ]; then
+        log "HOME_NET: $iface has no IPv4 address; HOME_NET left as is"
+    fi
+fi
+
+if [ "$current" = "$iface" ] \
+        && { [ -z "$want_hn" ] || [ "$want_hn" = "$current_hn" ]; }; then
+    exit 0    # interface and HOME_NET already current: idempotent no-op
 fi
 
 tmp=${SYSCONFIG}.tmp.$$
@@ -186,7 +234,7 @@ replaced=0
 while IFS= read -r line || [ -n "$line" ]; do
     case $line in
         OPTIONS=*)
-            replace_iface_line "$line" "$iface" >> "$tmp"
+            replace_iface_line "$line" "$iface" "$want_hn" >> "$tmp"
             replaced=1
             ;;
         *)
@@ -220,12 +268,17 @@ mode=$(stat -c '%a' "$SYSCONFIG" 2>/dev/null || printf '600')
 chmod "$mode" "$tmp"
 mv "$tmp" "$SYSCONFIG"
 
+change="-i $current -> $iface"
+if [ -n "$want_hn" ]; then
+    change="$change, HOME_NET ${current_hn:-unset} -> $want_hn"
+fi
+
 if [ "$DRY_RUN" = "1" ]; then
-    printf '%s: DRY-RUN suricata -i %s -> %s (would restart suricata)\n' \
-        "$TAG" "$current" "$iface"
-    log "DRY-RUN: OPTIONS -i $current -> $iface; restart suppressed"
+    printf '%s: DRY-RUN suricata %s (would restart suricata)\n' \
+        "$TAG" "$change"
+    log "DRY-RUN: OPTIONS $change; restart suppressed"
     exit 0
 fi
 
-log "suricata -i $current -> $iface: restarting suricata"
+log "suricata $change: restarting suricata"
 systemctl restart suricata
