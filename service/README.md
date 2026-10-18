@@ -92,6 +92,10 @@ come from Suricata and Zeek; D28 only ranks them.
    `suricata.rules` from the cached ET Open (`--offline`) and reloads
    Suricata. The product filters the same policy on its side, so it is
    correct before this step; only the dnscat2 rules need it.
+   After a Suricata upgrade `--offline` misses the (version-keyed)
+   cache; the script then rebuilds from the newest cached ET Open
+   tarball. It reloads Suricata only when both dnscat2 SIDs are in
+   `suricata.rules`.
 
 2. **Zeek notice channel (user service, no root):**
 
