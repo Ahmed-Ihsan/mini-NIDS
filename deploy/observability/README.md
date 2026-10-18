@@ -55,6 +55,15 @@ docker compose logs -f shipper
   + `[OUTPUT]` pair in `fluent-bit.conf` with its own `DB`, `Tag` and
   `Index`. New streams start from end-of-file (`Read_from_Head false`) —
   only lines appended after the shipper (re)start are indexed.
+- **Rule alerts (added 2026-10-18):** `rule_alerts.jsonl` (`--rules`
+  runs) → `nids-rule-alerts`, read from the head (a new stream with no
+  history). `rule.id` is a Suricata sid (number) or a Zeek note (string),
+  so `build_dashboard.py` maps it `keyword` with an index template. **Run
+  `build_dashboard.py` before restarting the shipper** with this stream,
+  so the template exists before Fluent Bit creates the index; otherwise
+  the first engine decides the type and the other engine's alerts are
+  rejected. The **Rules** board (rule incidents + D28 priority) appears
+  once a rule incident has been indexed; re-run the script then.
 - **No full-history re-index:** `Read_from_Head false` starts from the end
   of each file on first start; afterwards the fluent-bit offset DB
   (sqlite, persisted in `./state`) resumes from the last cursor.

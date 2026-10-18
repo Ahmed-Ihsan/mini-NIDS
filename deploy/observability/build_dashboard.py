@@ -6,16 +6,18 @@ NOT part of the NIDS V1.9 product (see NOT_PRODUCT.md) — lab tooling only.
 What it does, every run (idempotent: fixed saved-object ids, overwrite=true):
   1. refreshes the field lists of the nids-* index patterns, so new fields
      (e.g. explanation.* from `nids.cli live --explain`) become filterable;
-  2. (re)creates every visualization, saved search and the five linked
-     dashboards: Alarms, Incidents & correlation, Gate review,
-     Engine vs D28, Sensor & runs;
+  2. (re)creates every visualization, saved search and the linked
+     dashboards: Rules, D28 scores, Incidents & correlation, Gate review,
+     Engine vs D28, Sensor & runs (+ Logs);
   3. sets two Dashboards advanced settings: dark theme, and
      ignoreFilterIfFieldNotInIndex (the filter bar uses nids-decisions
      field names; incident/correlation panels must not blank out).
 
 Usage:  python3 build_dashboard.py   (needs Dashboards up on :5601)
+        NIDS_OSD_URL / NIDS_OS_URL point it at another stack (tests).
 Re-run it after the first explained incident closes, so nids-incidents
-learns its explanation.* fields, and after triage first writes data.
+learns its explanation.* fields, after triage first writes data, and
+after the first rule incident closes (the Rules board appears then).
 
 Design rules, shared by every board:
   - one job per board; a tab strip on top names the boards, one sentence
@@ -30,11 +32,13 @@ Design rules, shared by every board:
     of what is measured.
 """
 import json
+import os
 import urllib.error
 import urllib.parse
 import urllib.request
 
-OSD = "http://127.0.0.1:5601"
+OSD = os.environ.get("NIDS_OSD_URL", "http://127.0.0.1:5601")
+OS = os.environ.get("NIDS_OS_URL", "http://127.0.0.1:9200")
 H = {"osd-xsrf": "true", "Content-Type": "application/json"}
 
 PATTERNS = {
@@ -48,6 +52,7 @@ PATTERNS = {
     "nids-run-reports": "47e3d5e7-86b3-4707-9fa2-5b0015bc736c",
     "nids-engine-reports": "bb9e2c68-2f0f-4b4e-bc24-43efddb2dae6",
     "nids-app": "b49c9b4b-b703-4606-b628-23fc2453537a",
+    "nids-rule-alerts": "5c1e0f7a-3d2b-4a8e-9f61-7b2d8c4e1a90",
 }
 DEC = PATTERNS["nids-decisions"]
 INC = PATTERNS["nids-incidents"]
@@ -59,6 +64,7 @@ TRI = PATTERNS["nids-triage"]
 RUNREP = PATTERNS["nids-run-reports"]
 ENGREP = PATTERNS["nids-engine-reports"]
 APP = PATTERNS["nids-app"]
+RAL = PATTERNS["nids-rule-alerts"]
 INDEX_REF = "kibanaSavedObjectMeta.searchSourceJSON.index"
 
 # semantic palette --------------------------------------------------------------
@@ -85,6 +91,9 @@ COLORS = {
     "Shown": ATTACK_RED, "Demoted": GREY[1],
     # gate rules: review items, never alarm-red
     "mm_floor": SLATE, "mcast": GREY[0],
+    # rule engines (neutral), D28 advisory priority of a rule incident
+    "suricata": "#2F5F8A", "zeek": "#2E7D7A",
+    "high": ATTACK_RED, "medium": AMBER, "none": SLATE,
 }
 
 
@@ -102,21 +111,38 @@ def call(method, path, body=None):
 # fields are stored in _source but not indexed. explanation.summary stays
 # searchable. Adding a mapping for a field the index has never seen is allowed.
 def es_put(path, body):
-    req = urllib.request.Request("http://127.0.0.1:9200" + path, data=json.dumps(body).encode(),
+    req = urllib.request.Request(OS + path, data=json.dumps(body).encode(),
                                  method="PUT", headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=30) as r:
         return json.loads(r.read())
 
 
-es_put("/nids-incidents/_mapping", {"properties": {"explanation": {"properties": {
+# Rule records carry rule.id = the Suricata sid (a number) or the Zeek note
+# (a string): dynamic mapping would type it from whichever came first and
+# reject the other engine. Mapped keyword up front — by an index template
+# (indices created later) and on the indices that already exist.
+EXPLAIN_MAP = {"explanation": {"properties": {
     "multimodz_top": {"type": "object", "enabled": False},
-    "ood_top": {"type": "object", "enabled": False}}}}})
-print("nids-incidents: explanation pair lists stored, not indexed")
+    "ood_top": {"type": "object", "enabled": False}}}}
+RULE_MAP = {"rule": {"properties": {"id": {"type": "keyword"}}},
+            "d28_advisory": {"properties": {"max_fused": {"type": "float"}}}}
+es_put("/_index_template/nids-rules", {
+    "index_patterns": ["nids-incidents*", "nids-rule-alerts*"], "priority": 10,
+    "template": {"mappings": {"properties": {**EXPLAIN_MAP, **RULE_MAP}}}})
+for index, props in (("nids-incidents", {**EXPLAIN_MAP, **RULE_MAP}),
+                     ("nids-rule-alerts", RULE_MAP)):
+    try:
+        es_put(f"/{index}/_mapping", {"properties": props})
+    except urllib.error.HTTPError as e:
+        if e.code != 404:     # index not created yet: the template covers it
+            raise
+print("mappings: explanation pair lists stored, not indexed; rule.id keyword")
 
 
 # 1. refresh field lists -------------------------------------------------------
 meta = "&".join(f"meta_fields={m}" for m in ["_source", "_id", "_type", "_index", "_score"])
 AVAIL = set()   # patterns that have data; panels on a missing one are skipped
+FIELDS = {}     # pattern title -> field names, for panels on optional fields
 # create-or-replace with fixed ids, so a wiped .kibana index is rebuilt too;
 for title, pid in PATTERNS.items():
     try:
@@ -138,6 +164,7 @@ for title, pid in PATTERNS.items():
     call("POST", f"/api/saved_objects/index-pattern/{pid}?overwrite=true",
          {"attributes": {"title": title, "timeFieldName": "@timestamp", "fields": json.dumps(fields)}})
     AVAIL.add(title)
+    FIELDS[title] = {f["name"] for f in fields}
     n_exp = sum(f["name"].startswith("explanation") for f in fields)
     print(f"refreshed {title}: {len(fields)} fields, {n_exp} explanation.*")
 
@@ -228,7 +255,17 @@ def donut(legend_pos="right"):
 
 # 3. shared pieces -------------------------------------------------------------
 V, S = "visualization", "search"
-BOARDS = [("nids-alarms", "Alarms"),
+
+
+def has(title, *names):
+    return all(n in FIELDS.get(title, ()) for n in names)
+
+
+# The Rules board appears once a rule incident has been indexed (rules-first
+# runs: --rules --d28-role advisory); before that its fields do not exist.
+RULES_ON = has("nids-incidents", "rule.engine.keyword", "d28_advisory.priority.keyword")
+BOARDS = [("nids-rules", "Rules")] if RULES_ON else []
+BOARDS += [("nids-alarms", "D28 scores"),
           ("nids-incidents-correlation", "Incidents & correlation"),
           ("nids-gate-review", "Gate review"),
           ("nids-engine-compare", "Engine vs D28"),
@@ -309,7 +346,83 @@ def dashboard(did, title, desc, purpose, rows, time_from="now-24h"):
 ATTACK = 'verdict.keyword : "attack"'
 EXPLAINED = "explanation.method : *"
 
-# 4. Alarms --------------------------------------------------------------------
+# 4a. Rules ---------------------------------------------------------------------
+RULE_INC = "rule.engine : *"
+if RULES_ON:
+    tile("nids-ru-k-inc", "Rule incidents", INC, "Suricata + Zeek", RULE_INC, ranges=ACT)
+    tile("nids-ru-k-high", "High priority", INC, "D28 also scored attack",
+         'd28_advisory.priority.keyword : "high"', ranges=ACT)
+    tile("nids-ru-k-sur", "Suricata", INC, "incidents", 'rule.engine.keyword : "suricata"')
+    tile("nids-ru-k-zeek", "Zeek", INC, "incidents", 'rule.engine.keyword : "zeek"')
+    tile("nids-ru-k-d28", "D28 attack scores", DEC, "advisory, no incident", ATTACK)
+    vis("nids-ru-time", "Rule incidents over time, by engine", INC, "histogram",
+        [count(label="Incidents"), date_hist(),
+         terms("3", "rule.engine.keyword", 2, "group", label="Engine")],
+        RULE_INC, xy(y_title="Incidents", legend_pos="top"),
+        desc="Suricata: alerts of severity 1-2, no ET INFO / ET POLICY, plus the local "
+             "dnscat2 rules. Zeek: address / port scans, SSH and FTP brute force.")
+    vis("nids-ru-prio", "D28 priority of rule incidents", INC, "pie",
+        [count(label="Incidents"),
+         terms("2", "d28_advisory.priority.keyword", 3, "segment", label="Priority")],
+        RULE_INC, donut("bottom"),
+        desc="high: D28 scored the same pair (or scanner) >= 0.99 within 120 s of the "
+             "incident. medium: >= 0.95. none: D28 saw nothing unusual. Open high first.")
+    vis("nids-ru-rules", "Rules that opened incidents", INC, "table",
+        [count(label="Incidents"), terms("2", "rule.id", 15, label="Rule"),
+         terms("3", "rule.msg.keyword", 1, label="Message"),
+         metric("4", "sum", "n_decisions", "Alerts"),
+         metric("5", "max", "d28_advisory.max_fused", "Highest D28")],
+        RULE_INC, TABLE,
+        desc="Rule = Suricata sid or Zeek note; Message is one example (a Zeek message "
+             "names the host). Alerts = rule hits grouped into the incidents. Highest "
+             "D28 is empty when D28 scored nothing near the incident.")
+    vis("nids-ru-pairs", "Rule incidents by host pair", INC, "table",
+        [count(label="Incidents"), terms("2", "src_ip.keyword", 10, label="Source"),
+         terms("3", "dst_ip.keyword", 5, label="Destination"),
+         terms("4", "rule.msg.keyword", 3, label="Rule"),
+         metric("5", "max", "d28_advisory.max_fused", "Highest D28")],
+        RULE_INC, TABLE,
+        desc="Destination * is a Zeek address scan: one incident per scanning host.")
+    search("nids-ru-s-inc", "Latest rule incidents", INC,
+           ["incident_id", "rule.engine", "rule.msg", "src_ip", "dst_ip", "dst_ports_seen",
+            "d28_advisory.priority", "d28_advisory.max_fused", "n_decisions", "close_reason"],
+           RULE_INC, desc="Newest first. One row per incident (source, destination, rule).")
+    rule_rows = [
+        ("nids-ru-k-inc", V, 0, 0, 10, 8), ("nids-ru-k-high", V, 10, 0, 10, 8),
+        ("nids-ru-k-sur", V, 20, 0, 9, 8), ("nids-ru-k-zeek", V, 29, 0, 9, 8),
+        ("nids-ru-k-d28", V, 38, 0, 10, 8),
+        ("nids-ru-time", V, 0, 8, 30, 13), ("nids-ru-prio", V, 30, 8, 18, 13),
+        ("nids-ru-rules", V, 0, 21, 28, 14), ("nids-ru-pairs", V, 28, 21, 20, 14),
+    ]
+    y = 35
+    if has("nids-rule-alerts", "rule.engine.keyword", "rule.id", "rule.msg.keyword"):
+        vis("nids-ru-alerts", "Accepted alerts over time, by engine", RAL, "histogram",
+            [count(label="Alerts"), date_hist(),
+             terms("3", "rule.engine.keyword", 2, "group", label="Engine")],
+            "", xy(y_title="Alerts", legend_pos="top"),
+            desc="Every alert that passed the product policy (rule_alerts.jsonl). Rejected "
+                 "alerts are only counted, per run, on Sensor & runs.")
+        vis("nids-ru-alert-rules", "Accepted alerts by rule", RAL, "table",
+            [count(label="Alerts"), terms("2", "rule.id", 15, label="Rule"),
+             terms("5", "rule.msg.keyword", 1, label="Message"),
+             {"id": "3", "enabled": True, "type": "cardinality", "schema": "metric",
+              "params": {"field": "attrs.src_ip.keyword", "customLabel": "Sources"}},
+             {"id": "4", "enabled": True, "type": "cardinality", "schema": "metric",
+              "params": {"field": "attrs.dst_ip.keyword", "customLabel": "Destinations"}}],
+            "", TABLE)
+        rule_rows += [("nids-ru-alerts", V, 0, y, 30, 12),
+                      ("nids-ru-alert-rules", V, 30, y, 18, 12)]
+        y += 12
+    rule_rows.append(("nids-ru-s-inc", S, 0, y, 48, 13))
+    dashboard("nids-rules", "NIDS rules",
+              "Incidents opened by Suricata and Zeek rules, ranked by the D28 advisory score.",
+              "What reaches you: every incident here was opened by a Suricata or Zeek rule. "
+              "D28 does not open incidents; its priority says which to open first.",
+              rule_rows, time_from="now-7d")
+else:
+    print("skipped NIDS rules: no rule incident indexed yet (run again after one closes)")
+
+# 4b. D28 scores ----------------------------------------------------------------
 CONTROL_FIELDS = [("attrs.dst_ip.keyword", "Destination"),
                   ("attrs.dst_port.keyword", "Port"),
                   ("attrs.src_ip.keyword", "Source host"),
@@ -327,23 +440,23 @@ vis("nids-v-controls", "Narrow every panel to", None, "input_control_vis", [], "
      "pinFilters": False}, refs=control_refs,
     desc="Pick a destination, port, source or route; every panel on the board follows.")
 
-tile("nids-v-alarms", "Attack decisions", DEC, "scored as attack", ATTACK, ranges=ACT)
+tile("nids-v-alarms", "Attack scores", DEC, "advisory, no incident", ATTACK)
 tile("nids-v-incidents", "Incidents", INC, "closed")
 tile("nids-v-explained", "Explained", DEC, "with a reason", EXPLAINED)
 tile("nids-v-degraded", "Degraded", DEC, "scored without Suricata", "degraded : true",
      ranges=ACT)
 
-vis("nids-v-timeline", "Attack decisions over time, by route", DEC, "histogram",
-    [count(label="Attack decisions"), date_hist(), terms("3", "route.keyword", 5, "group")],
-    ATTACK, xy(y_title="Attack decisions", legend_pos="top"),
+vis("nids-v-timeline", "Attack scores over time, by route", DEC, "histogram",
+    [count(label="Attack scores"), date_hist(), terms("3", "route.keyword", 5, "group")],
+    ATTACK, xy(y_title="Attack scores", legend_pos="top"),
     desc="confident_attack: fused >= 0.99 or multimodz alarm outside the gray zone. "
          "uncertain: fused 0.95-0.99 or out-of-distribution features.")
-vis("nids-v-services", "Top alarming destinations", DEC, "table",
-    [count(label="Alarms"), terms("2", "attrs.dst_ip.keyword", 15, label="Destination"),
+vis("nids-v-services", "Destinations D28 scored attack", DEC, "table",
+    [count(label="Attack scores"), terms("2", "attrs.dst_ip.keyword", 15, label="Destination"),
      terms("3", "attrs.dst_port.keyword", 3, label="Port"),
      metric("4", "max", "fused", "Highest fused")], ATTACK, TABLE)
-vis("nids-v-heatmap", "When each destination alarmed", DEC, "heatmap",
-    [count(label="Attack decisions"), date_hist("2", "segment"),
+vis("nids-v-heatmap", "When each destination scored attack", DEC, "heatmap",
+    [count(label="Attack scores"), date_hist("2", "segment"),
      terms("3", "attrs.dst_ip.keyword", 12, "group", label="Destination")],
     ATTACK, {"type": "heatmap", "addTooltip": True, "addLegend": True, "enableHover": True,
              "legendPosition": "right", "times": [], "colorsNumber": 5,
@@ -374,13 +487,13 @@ vis("nids-v-terms", "What makes up the fused score", DEC, "histogram",
      for i, d in enumerate(["lof", "gmm_5", "gmm_10", "gmm_50"])],
     EXPLAINED, xy(mode="normal", y_title="Mean weighted term", legend_pos="top"),
     desc="Weights: lof 0.35, gmm_5 0.25, gmm_50 0.20, gmm_10 0.20.")
-vis("nids-v-fused-hist", "Fused score of attack decisions", DEC, "histogram",
-    [count(label="Attack decisions"), fused_hist()],
-    ATTACK, xy(legend=False, y_title="Attack decisions", x_title="Fused score"),
+vis("nids-v-fused-hist", "Fused score of attack scores", DEC, "histogram",
+    [count(label="Attack scores"), fused_hist()],
+    ATTACK, xy(legend=False, y_title="Attack scores", x_title="Fused score"),
     desc="Bars below 0.99 are multimodz-only alarms; the gate's D37 rule targets those "
          "under 0.90.")
 vis("nids-v-sources", "Source hosts", DEC, "table",
-    [count(label="Alarms"), terms("2", "attrs.src_ip.keyword", 15, label="Source host"),
+    [count(label="Attack scores"), terms("2", "attrs.src_ip.keyword", 15, label="Source host"),
      {"id": "3", "enabled": True, "type": "cardinality", "schema": "metric",
       "params": {"field": "attrs.dst_ip.keyword", "customLabel": "Destinations"}}],
     ATTACK, TABLE, desc="Many destinations from one source suggests scanning; see sweep "
@@ -395,10 +508,11 @@ search("nids-s-incidents", "Latest incidents", INC,
         "close_reason", "correlation.background_suspect", "explanation.summary"],
        desc="Newest first. background_suspect true = demoted by the background tagger.")
 
-dashboard("nids-alarms", "NIDS alarms",
-          "Live NIDS attack decisions, their explanations and the hosts involved.",
-          "Live attack decisions from the frozen D28 detector. Read top to bottom: "
-          "what is alarming, why it alarmed, who is involved.", [
+dashboard("nids-alarms", "NIDS D28 scores",
+          "Frozen D28 detector scores, their explanations and the hosts involved.",
+          "What the frozen D28 detector scored as attack and why. Advisory: with "
+          "--d28-role advisory D28 opens no incident on its own; it ranks the rule "
+          "incidents on the Rules board (D28 priority).", [
     ("nids-v-alarms", V, 0, 0, 8, 8), ("nids-v-incidents", V, 8, 0, 8, 8),
     ("nids-v-explained", V, 16, 0, 8, 8), ("nids-v-degraded", V, 24, 0, 8, 8),
     ("nids-v-controls", V, 32, 0, 16, 8),
@@ -599,9 +713,16 @@ vis("nids-sr-runs", "Runs", RUNREP, "table",
      metric("4", "max", "route_counts.uncertain", "Uncertain"),
      metric("5", "max", "aggregation.incidents", "Incidents"),
      metric("6", "max", "ingest_errors.ingest_errors_total", "Errors"),
-     metric("7", "max", "budgets.scoring_p99_ms", "p99 ms")], "", TABLE,
+     metric("7", "max", "budgets.scoring_p99_ms", "p99 ms")] +
+    ([metric("8", "max", "rules.suricata.accepted", "Suricata alerts"),
+      metric("9", "max", "rules.suricata.rejected.severity", "Suricata sev > 2"),
+      metric("10", "max", "rules.zeek.accepted", "Zeek notices")]
+     if has("nids-run-reports", "rules.suricata.accepted", "rules.zeek.accepted") else []),
+    "", TABLE,
     desc="A new run starts at every service restart or network change. Incidents shows - "
-         "while a run is still going; the final report fills it when the run stops.")
+         "while a run is still going; the final report fills it when the run stops. "
+         "The rule columns (--rules runs) are accepted alerts per engine and Suricata "
+         "alerts dropped for severity 3+.")
 vis("nids-v-latency", "Scoring latency over time", DEC, "line",
     [metric("1", "percentiles", "scoring_latency_ms", "Latency", percents=[50, 95]), date_hist()],
     "", xy("line", mode="normal", y_title="ms", legend_pos="top"),
