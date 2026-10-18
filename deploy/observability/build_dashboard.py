@@ -170,7 +170,35 @@ for title, pid in PATTERNS.items():
 
 
 # 2. visualization helpers -----------------------------------------------------
-def vis(vid, title, index_id, vtype, aggs, query="", params=None, refs=None, desc=""):
+TITLE_OF = {pid: t for t, pid in PATTERNS.items()}
+SKIPPED = set()   # panels not built: their index or a field they need has no data
+
+
+def _missing(index_id, fields):
+    """What a panel needs that the data does not have yet ([] = buildable)."""
+    title = TITLE_OF.get(index_id)
+    if title not in AVAIL:
+        return [f"{title} index"]
+    return [f for f in fields if f not in FIELDS[title]]
+
+
+def _skip(oid, title, missing):
+    SKIPPED.add(oid)
+    print(f"  panel '{title}' left out: no {', '.join(missing)} yet")
+
+
+def vis(vid, title, index_id, vtype, aggs, query="", params=None, refs=None, desc="",
+        needs=None):
+    """needs: (index id, [fields]) for panels whose index is not index_id
+    (input controls). A panel whose index or fields have no data yet is not
+    built and left off its board — never a "Could not locate" panel."""
+    if index_id or needs:
+        nid, nfields = needs or (index_id, [a["params"]["field"] for a in aggs
+                                            if a.get("params", {}).get("field")])
+        missing = _missing(nid, nfields)
+        if missing:
+            _skip(vid, title, missing)
+            return vid
     state = {"title": title, "type": vtype, "aggs": aggs, "params": params or {}}
     search = {"query": {"query": query, "language": "kuery"}, "filter": []}
     references = list(refs or [])
@@ -261,6 +289,15 @@ def has(title, *names):
     return all(n in FIELDS.get(title, ()) for n in names)
 
 
+def incident_scores(first_id):
+    """Score columns for incident tables: score.max is set on D28-opened
+    incidents and null on rule incidents, which carry the D28 advisory
+    score instead. Each column only when the index has the field."""
+    cols = [("score.max", "Top D28 score"), ("d28_advisory.max_fused", "D28 near rule")]
+    return [metric(str(first_id + n), "max", f, label)
+            for n, (f, label) in enumerate(c for c in cols if has("nids-incidents", c[0]))]
+
+
 # The Rules board appears once a rule incident has been indexed (rules-first
 # runs: --rules --d28-role advisory); before that its fields do not exist.
 RULES_ON = has("nids-incidents", "rule.engine.keyword", "d28_advisory.priority.keyword")
@@ -290,6 +327,10 @@ def header(board, purpose):
 
 
 def search(sid, title, index_id, columns, query="", desc=""):
+    if TITLE_OF.get(index_id) not in AVAIL:
+        _skip(sid, title, [f"{TITLE_OF.get(index_id)} index"])
+        return sid
+    columns = [c for c in columns if c in FIELDS[TITLE_OF[index_id]]] or ["_source"]
     call("POST", f"/api/saved_objects/search/{sid}?overwrite=true", {
         "attributes": {
             "title": title, "columns": columns,
@@ -320,7 +361,8 @@ def dashboard(did, title, desc, purpose, rows, time_from="now-24h"):
     below the header strip. Panel titles are always shown except on the
     header itself."""
     layout = [(header(did, purpose), V, 0, 0, 48, 5, False)] + \
-             [(o, t, x, y + 5, w, h, True) for (o, t, x, y, w, h) in rows]
+             [(o, t, x, y + 5, w, h, True) for (o, t, x, y, w, h) in rows
+              if o not in SKIPPED]
     panels, refs = [], []
     for n, (oid, otype, x, y, w, h, show_title) in enumerate(layout):
         pid = str(n + 1)
@@ -437,7 +479,7 @@ for n, (field, label) in enumerate(CONTROL_FIELDS):
     control_refs.append({"name": ref, "type": "index-pattern", "id": DEC})
 vis("nids-v-controls", "Narrow every panel to", None, "input_control_vis", [], "",
     {"controls": controls, "updateFiltersOnChange": True, "useTimeFilter": True,
-     "pinFilters": False}, refs=control_refs,
+     "pinFilters": False}, refs=control_refs, needs=(DEC, [f for f, _ in CONTROL_FIELDS]),
     desc="Pick a destination, port, source or route; every panel on the board follows.")
 
 tile("nids-v-alarms", "Attack scores", DEC, "advisory, no incident", ATTACK)
@@ -501,11 +543,12 @@ vis("nids-v-sources", "Source hosts", DEC, "table",
 vis("nids-v-inc-services", "Incidents by destination", INC, "table",
     [count(label="Incidents"), terms("2", "dst_ip.keyword", 15, label="Destination"),
      terms("3", "signature.keyword", 3, label="Signature"),
-     metric("4", "sum", "n_decisions", "Decisions"), metric("5", "max", "score.max", "Top score")],
+     metric("4", "sum", "n_decisions", "Decisions")] + incident_scores(5),
     "", TABLE)
 search("nids-s-incidents", "Latest incidents", INC,
-       ["incident_id", "src_ip", "dst_ip", "signature", "n_decisions", "score.max",
-        "close_reason", "correlation.background_suspect", "explanation.summary"],
+       ["incident_id", "src_ip", "dst_ip", "signature", "rule.msg", "n_decisions", "score.max",
+        "d28_advisory.priority", "close_reason", "correlation.background_suspect",
+        "explanation.summary"],
        desc="Newest first. background_suspect true = demoted by the background tagger.")
 
 dashboard("nids-alarms", "NIDS D28 scores",
@@ -556,7 +599,7 @@ vis("nids-ic-close", "How incidents closed", INC, "pie",
 vis("nids-ic-pairs", "Shown incidents by host pair", INC, "table",
     [count(label="Incidents"), terms("2", "src_ip.keyword", 10, label="Source"),
      terms("3", "dst_ip.keyword", 5, label="Destination"),
-     metric("4", "max", "score.max", "Top score"), metric("5", "sum", "n_decisions", "Decisions")],
+     metric("4", "sum", "n_decisions", "Decisions")] + incident_scores(5),
     SHOWN, TABLE)
 vis("nids-ic-sig", "Incidents over time, by signature", INC, "histogram",
     [count(label="Incidents"), date_hist(),
