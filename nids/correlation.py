@@ -98,6 +98,11 @@ Provenance
 #           2026-10-11 (application logging): each GC beat logs
 #           correlation.gc at DEBUG with the channel's table sizes;
 #           emission, windows and every parameter are unchanged.
+#           2026-12-21 tagger amendment (owner-approved, D30): a group
+#           silent for more than BG_IDLE_S starts a new episode (the
+#           old first_seen demoted every later incident of the group
+#           for the rest of the run), and rule-channel incidents are
+#           never demoted.
 """
 import heapq
 import ipaddress
@@ -120,6 +125,9 @@ K_H = 50                   # distinct dst IPs that arm a horizontal key
 N_BG = 5                   # closed incidents inside W_BG => burst_repeat
 W_BG_S = 600.0             # burst_repeat lookback window
 L_BG_S = 1800.0            # long_persistent persistence bound
+BG_IDLE_S = 1800.0         # silence that ends a group's episode
+# Rule-channel incident signatures (nids.rules): never demoted.
+RULE_SIGNATURE_PREFIXES = ("suricata:", "zeek:")
 QUIET_S = 5.0              # burst quiescence before an armed key emits
 MAX_KEYS_EVIDENCE = 256    # decision_keys cap (aggregator parity)
 MAX_PORTS_SAMPLE = 64      # sample cap on the counted dimension
@@ -844,7 +852,7 @@ class CorrelationChannel:
         # above — pruned on the GC beat; correlation.jsonl and the
         # counter keep everything)
         self._dns_events = []
-        self._bg = {}              # group_key -> {"last_seens","first_seen"}
+        self._bg = {}              # group_key -> current episode state
         self._stopped = False
 
     def submit(self, rec):
@@ -901,6 +909,25 @@ class CorrelationChannel:
             f.write(json.dumps(obj) + "\n")
 
     # -- D30 BackgroundTagger -----------------------------------------
+    def _match_rule_locked(self, incident):
+        """Advance the group's episode with this close and return the
+        first matching tagger rule, or None."""
+        first, last = incident["first_seen"], incident["last_seen"]
+        st = self._bg.get(incident["group_key"])
+        if st is None or first - st["last_seen"] > BG_IDLE_S:
+            st = self._bg[incident["group_key"]] = {
+                "last_seens": [], "first_seen": first, "last_seen": last}
+        st["first_seen"] = min(st["first_seen"], first)
+        st["last_seen"] = max(st["last_seen"], last)
+        st["last_seens"] = [x for x in st["last_seens"]
+                            if x >= last - W_BG_S]
+        st["last_seens"].append(last)
+        if len(st["last_seens"]) >= N_BG:
+            return "burst_repeat"
+        if last - st["first_seen"] >= L_BG_S:
+            return "long_persistent"
+        return None
+
     def enrich_incident(self, incident):
         """Called by AlertAggregator BEFORE the incident line is written;
         the returned dict is merged into the record (additive). Two v1
@@ -924,6 +951,11 @@ class CorrelationChannel:
         "corroborated_by" key (sorted event ids, capped at 16) ONLY
         when a rule was suppressed; with no corroborating events every
         returned dict is byte-identical to the pre-amendment law.
+        2026-12-21 amendment (owner-approved): long_persistent counts
+        from the start of the group's current EPISODE — a gap longer
+        than BG_IDLE_S between the previous last_seen and this
+        first_seen starts a new one. Rule-channel incidents (signature
+        "suricata:..." / "zeek:...") skip both rules.
         The "correlation" object is returned for EVERY incident closed
         while the channel is wired (uniform shape; background_suspect
         true iff a rule matched un-exempted) — with the V1.10
@@ -948,20 +980,11 @@ class CorrelationChannel:
                           and e["protocol"] == incident["protocol"]
                           and e["first_ts"] <= incident["last_seen"]
                           and incident["first_seen"] <= e["last_ts"]]
-            st = self._bg.setdefault(incident["group_key"],
-                                     {"last_seens": [],
-                                      "first_seen": incident["first_seen"]})
-            st["first_seen"] = min(st["first_seen"],
-                                   incident["first_seen"])
             t = incident["last_seen"]
-            st["last_seens"] = [x for x in st["last_seens"]
-                                if x >= t - W_BG_S]
-            st["last_seens"].append(t)
             rule = None
-            if len(st["last_seens"]) >= N_BG:
-                rule = "burst_repeat"
-            elif t - st["first_seen"] >= L_BG_S:
-                rule = "long_persistent"
+            if not str(incident.get("signature", "")).startswith(
+                    RULE_SIGNATURE_PREFIXES):
+                rule = self._match_rule_locked(incident)
             exempt_ids = None
             if rule is not None:
                 # Corroboration exemption (2026-10-06): the channel's
@@ -1042,7 +1065,8 @@ class CorrelationChannel:
                     "params": {"T_V_s": T_V_S, "T_H_s": T_H_S,
                                "K_V": K_V, "K_H": K_H,
                                "N_BG": N_BG, "W_BG_s": W_BG_S,
-                               "L_BG_s": L_BG_S, "QUIET_s": QUIET_S,
+                               "L_BG_s": L_BG_S, "BG_IDLE_s": BG_IDLE_S,
+                               "QUIET_s": QUIET_S,
                                "beacon": {
                                    "MIN_FLOWS": MIN_FLOWS_BEACON,
                                    "BAND_LO": BEACON_BAND_LO,

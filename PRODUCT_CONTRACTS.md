@@ -263,6 +263,13 @@ verdict is created, altered, or suppressed; `decisions.jsonl` and
   below). Without the channel (`enrich=None`) the record is
   byte-identical to §5. Nothing is ever deleted from `incidents.jsonl`.
 
+- **Tagger amendment (D30, owner-approved 2026-12-21):**
+  `long_persistent` counts from the start of the group's current
+  episode; a gap longer than `BG_IDLE_S = 1800 s` (previous
+  `last_seen` → next `first_seen`) starts a new one. Rule incidents
+  (signature `suricata:…` / `zeek:…`) are never tagged.
+  `live_report.json` `correlation.params` gains `BG_IDLE_s`.
+
 - Distilled consumer rule (SOC view): `correlation.jsonl` ∪ {incidents
   with `background_suspect != true`}. Suppression is non-promotion;
   `background_tag` records are the audit trail of what was demoted.

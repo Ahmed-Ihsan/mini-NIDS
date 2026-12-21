@@ -277,11 +277,11 @@ class DnsCorroboration(unittest.TestCase):
             ch = CorrelationChannel(p, known_resolvers=RESOLVERS)
             ch.submit(_flow(1000.0, fused=0.10))   # DNS-000001 [1000]
             ch.enrich_incident(_incident("INC-000001", self.GK,
-                                         first=0.0, last=0.0))
+                                         first=0.0, last=300.0))
             # 2100 - 900 = 1200 > 1000: outside the horizon
             out = ch.enrich_incident(_incident("INC-000002", self.GK,
                                                first=2100.0, last=2100.0))
-            # burst_repeat: last_seens [0, 2100] -> only 2; the rule is
+            # burst_repeat: last_seens [300, 2100] -> only 2; the rule is
             # long_persistent (2100 - 0 >= 1800)
             self.assertEqual(out["correlation"], {
                 "background_suspect": True, "rule": "long_persistent",
@@ -507,8 +507,8 @@ class CorrSim(unittest.TestCase):
 
     def test_exempt_and_span_match(self):
         # Sweep-corroborated long_persistent: i2 [t2, t2] would demote
-        # (t2 - (t2-1900) >= 1800) but COR-000002 [t2, t2+0.001]
-        # overlaps it -> exempt. i1 (t2-1900 ≈ 01:33 local) sits
+        # (t2 - (t2-1800) >= 1800) but COR-000002 [t2, t2+0.001]
+        # overlaps it -> exempt. i1 (t2-1800 = 01:35 local) sits
         # OUTSIDE the 02:00-02:07 span window, so only i2 is
         # known-attack.
         t2 = datetime.strptime("2026-09-24 02:05",
@@ -530,7 +530,7 @@ class CorrSim(unittest.TestCase):
                                 dport="80", proto="tcp", key="sw2q")]
                        + _attack_decisions(
                            "10.9.9.9",
-                           [t2 - 1900.0, t2]))
+                           [t2 - 1800.0, t2]))
             before = _snapshot(td)
             out = io.StringIO()
             with contextlib.redirect_stdout(out):

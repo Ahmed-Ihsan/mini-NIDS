@@ -110,6 +110,18 @@ that matches:
    incidents with `last_seen ∈ [t − W_bg, t]` → `background_suspect`.
 2. `long_persistent`: `t − first_incident_first_seen(group) ≥ L_bg` → tag.
 
+**Amendment (owner-approved 2026-12-21).**
+
+- *Episodes.* `first_incident_first_seen(group)` is the first incident of
+  the group's current episode. A gap longer than `BG_IDLE_S = 1800 s`
+  between the group's latest `last_seen` and the next incident's
+  `first_seen` starts a new episode. Before this, one group older than
+  `L_BG` was demoted for the rest of the run: on 65 recorded service runs
+  8,141 of 15,044 incidents carried `long_persistent`, 2,358 of them after
+  more than 30 minutes of silence.
+- *Rule incidents.* Incidents whose signature starts with `suricata:` or
+  `zeek:` are never tagged by either rule (127 of 243 had been demoted).
+
 Measured grounding: S1's 6,623 unmatched incidents come from a recurring
 substrate (≈1.8 incidents/s over an hour from the same sources), while
 true-attack incidents are short isolated bursts (1–2 per group; the

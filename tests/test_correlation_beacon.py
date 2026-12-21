@@ -125,7 +125,8 @@ class FixtureReplay(unittest.TestCase):
             self.assertEqual(s["background_tags"], 0)
             for k, v in {"T_V_s": 60.0, "T_H_s": 60.0, "K_V": 50,
                          "K_H": 50, "N_BG": 5, "W_BG_s": 600.0,
-                         "L_BG_s": 1800.0, "QUIET_s": 5.0}.items():
+                         "L_BG_s": 1800.0, "BG_IDLE_s": 1800.0,
+                            "QUIET_s": 5.0}.items():
                 self.assertEqual(s["params"][k], v)
 
 
